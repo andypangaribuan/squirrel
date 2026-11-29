@@ -27,6 +27,17 @@ sq docker images [-c|--contains <substring>]
 - Automatically supports both modern Docker CLI output (`IMAGE`, `DISK USAGE`, `EXTRA`) and classic output (`REPOSITORY`, `TAG`, `SIZE`, normalized into `IMAGE` as `repo:tag`).
 - `-c <val>` / `--contains <val>` (also `-c=<val>` / `--contains=<val>`): Case-insensitive substring filter on the `IMAGE` column.
 
+### `sq docker compose`
+
+```bash
+sq docker compose [ps] [-c|--compact] [extra docker compose args...]
+sq docker compose <subcommand> [args...]
+```
+
+- `sq docker compose`, `sq docker compose ps`, `sq docker compose -c`, and `sq docker compose ps -c` automatically run `docker compose ... ps -a` so all containers (including stopped ones) are shown in a clean, port-formatted table (`CREATED`, `IMAGE`, `NAME`, `STATUS`, `PORTS`, or `NAME`, `STATUS`, `PORTS` in compact mode).
+- Supports compose global flags such as `-f <file>` and `-p <project>` before `ps` or `-c`.
+- Any other compose subcommand (e.g. `up -d`, `down`, `logs -f`) is passed directly through to `docker compose`.
+
 ---
 
 ## 2. `sq choose`

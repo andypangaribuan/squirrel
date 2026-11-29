@@ -30,7 +30,7 @@ sq --version
 | Command | Description |
 | :--- | :--- |
 | `sq choose` | Interactive fuzzy item selector with `fzf` |
-| `sq docker` | Clean formatted `docker ps` (`-c/--compact`) and `docker images` (`-c/--contains`) |
+| `sq docker` | Clean formatted `docker ps` (`-c`), `docker images` (`-c`), and `docker compose` (`ps`/`-c` with `-a`) |
 | `sq gitz` | Fetch remote and display rich git status, unpushed/incoming commits, and grouped file changes |
 | `sq gits` | Secret-checked commit all changes (default `"updated"`) and push with up to 3 retries (1s delay) |
 | `sq gitp` | Pull remote commits with `git pull --rebase --autostash` and up to 3 retries |

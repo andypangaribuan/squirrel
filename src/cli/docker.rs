@@ -17,6 +17,7 @@ pub fn run(args: &[String]) {
     }
 
     match args[0].as_str() {
+        "compose" => exec_docker_compose(&args[1..]),
         "images" => exec_docker_images(&args[1..]),
         "ps" => exec_docker_ps(&args[1..]),
         "--help" | "-h" | "help" => print_help(),
@@ -36,8 +37,9 @@ info : execute docker cli
 usage: sq docker
 
 {commands}
-  ps       list container   opt: -c/--compact
-  images   list image       opt: -c/--contains"#
+  ps        list container               opt: -c/--compact
+  images    list image                   opt: -c/--contains
+  compose   execute docker compose cli   opt: ps, -c/--compact (uses -a)"#
     ));
 }
 
@@ -131,6 +133,111 @@ pub fn exec_docker_ps(args: &[String]) {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ComposeAction {
+    Help,
+    Ps { global_args: Vec<String>, ps_args: Vec<String>, is_compact: bool },
+    PassThrough(Vec<String>),
+}
+
+fn is_compose_value_flag(arg: &str) -> bool {
+    matches!(arg, "-f" | "--file" | "-p" | "--project-name" | "--profile" | "--env-file" | "--project-directory" | "--progress" | "--ansi")
+}
+
+fn parse_compose_args(args: &[String]) -> ComposeAction {
+    if args.first().is_some_and(|a| a == "--help" || a == "-h" || a == "help") {
+        return ComposeAction::Help;
+    }
+
+    let mut global_args: Vec<String> = Vec::new();
+    let mut ps_args: Vec<String> = Vec::new();
+    let mut is_compact = false;
+    let mut saw_ps = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if !saw_ps {
+            if arg == "ps" {
+                saw_ps = true;
+                i += 1;
+            } else if arg == "--compact" || arg == "-c" {
+                is_compact = true;
+                i += 1;
+            } else if is_compose_value_flag(arg) && i + 1 < args.len() {
+                global_args.push(arg.clone());
+                global_args.push(args[i + 1].clone());
+                i += 2;
+            } else if arg.starts_with('-') {
+                global_args.push(arg.clone());
+                i += 1;
+            } else {
+                return ComposeAction::PassThrough(args.to_vec());
+            }
+        } else if arg == "--compact" || arg == "-c" {
+            is_compact = true;
+            i += 1;
+        } else if arg == "--help" || arg == "-h" {
+            return ComposeAction::Help;
+        } else {
+            ps_args.push(arg.clone());
+            i += 1;
+        }
+    }
+
+    let has_all = ps_args.iter().any(|a| a == "-a" || a == "--all");
+    if !has_all {
+        ps_args.insert(0, "-a".to_string());
+    }
+
+    ComposeAction::Ps { global_args, ps_args, is_compact }
+}
+
+pub fn exec_docker_compose(args: &[String]) {
+    match parse_compose_args(args) {
+        ComposeAction::Help => {
+            let options = color::bold_green("options:");
+            util::print(format!(
+                r#"
+info : execute docker compose cli (ps defaults to -a to show all containers)
+usage: sq docker compose [ps] [options]
+       sq docker compose <subcommand> [args...]
+
+{options}
+  ps              list all compose containers (adds -a automatically)
+  -c, --compact   compact output (NAME, STATUS, PORTS); implies 'ps'"#
+            ));
+        }
+        ComposeAction::PassThrough(raw_args) => {
+            let cmd = format!("docker compose {}", raw_args.join(" ")).trim().to_string();
+            util::exec(&cmd, true, true);
+        }
+        ComposeAction::Ps { global_args, ps_args, is_compact } => {
+            let mut parts = vec!["docker".to_string(), "compose".to_string()];
+            parts.extend(global_args);
+            parts.push("ps".to_string());
+            parts.extend(ps_args);
+            let cmd = parts.join(" ");
+
+            let (is_error, output) = util::exec(&cmd, true, false);
+            if !is_error {
+                let headers =
+                    if is_compact { vec!["NAME", "STATUS", "PORTS"] } else { vec!["CREATED", "IMAGE", "NAME", "STATUS", "PORTS"] };
+                let mut loaded = util::table_loader(&output, &headers);
+
+                for row in &mut loaded {
+                    if let Some(ports) = row.get_mut("PORTS") {
+                        *ports = format_ports(ports);
+                    }
+                }
+
+                let items = util::table_to_items(&loaded, &headers);
+                util::print(util::table_print(&headers, &items));
+            }
+        }
+    }
+}
+
 fn format_ports(raw_ports: &str) -> String {
     if raw_ports.trim().is_empty() {
         return String::new();
@@ -204,4 +311,28 @@ fn parse_port_range(s: &str) -> Option<(u32, u32)> {
         return Some((port, port));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_compose_args() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            parse_compose_args(&to_vec(&["ps"])),
+            ComposeAction::Ps { global_args: vec![], ps_args: to_vec(&["-a"]), is_compact: false }
+        );
+        assert_eq!(
+            parse_compose_args(&to_vec(&["-c"])),
+            ComposeAction::Ps { global_args: vec![], ps_args: to_vec(&["-a"]), is_compact: true }
+        );
+        assert_eq!(
+            parse_compose_args(&to_vec(&["-f", "compose.yml", "ps", "-c"])),
+            ComposeAction::Ps { global_args: to_vec(&["-f", "compose.yml"]), ps_args: to_vec(&["-a"]), is_compact: true }
+        );
+        assert_eq!(parse_compose_args(&to_vec(&["up", "-d"])), ComposeAction::PassThrough(to_vec(&["up", "-d"])));
+    }
 }
