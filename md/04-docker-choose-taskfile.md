@@ -163,7 +163,7 @@ Interactive foreground SSH port-forward tunnel (`ssh -N -L <local-port>:<remote-
 Displays third-party CLI prerequisites used by `sq`, checks whether each binary is installed on `PATH` (`✓` / `✗`), and prints installation commands **exclusively for the current operating system**:
 
 - **macOS (`target_os = "macos"`):** Shows Homebrew (`brew install ...`) commands and a quick-install one-liner.
-- **Debian Linux (`target_os = "linux"`):** Shows `apt-get` and Linux binary install commands and a quick-install one-liner.
+- **Debian Linux (`target_os = "linux"`):** Shows `apt-get` commands for system tools, flags outdated `fzf` (`< 0.50`), and provides the GitHub latest-release install steps for `fzf` (since Debian's `apt` package ships an older `fzf` lacking `--highlight-line` and `transform:` bindings).
 
 ```bash
 sq prereq
