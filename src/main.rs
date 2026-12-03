@@ -14,7 +14,7 @@ mod util;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-const VERSION: &str = "2.1.21";
+const VERSION: &str = "2.1.22";
 
 const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ("git", &[("git", "interactive git workflow (-z/-d/-s/-p/-r/-b/-l) & encrypted PAT manager")]),
