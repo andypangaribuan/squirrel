@@ -27,6 +27,10 @@ const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("gitr", "hard reset local git repo to upstream (with confirmation)"),
             ("gitb", "interactively switch git branch with fzf"),
             ("gitl", "show compact visual git commit graph log"),
+            ("git-account", "manage encrypted git personal access tokens (ls/add/edit/rm)"),
+            ("git-clone", "clone HTTP(S) repo using a stored encrypted git account"),
+            ("git-edit", "edit username or personal access token of a git account"),
+            ("git-resolve", "refresh expired personal access token on the current repo"),
         ],
     ),
     (
@@ -79,6 +83,10 @@ fn dispatch_command(cmd: &str, args: &[String]) {
     match cmd {
         "choose" => cli::choose::run(args),
         "docker" => cli::docker::run(args),
+        "git-account" => cli::git_account::run_git_account(args),
+        "git-clone" => cli::git_account::run_git_clone(args),
+        "git-edit" => cli::git_account::run_git_edit(args),
+        "git-resolve" => cli::git_account::run_git_resolve(args),
         "gitb" => cli::git::run_gitb(args),
         "gitd" => cli::git::run_gitd(args),
         "gitl" => cli::git::run_gitl(args),
@@ -276,12 +284,12 @@ mod tests {
     fn test_render_interactive_commands_groups_and_separators() {
         let full = render_interactive_commands("");
         let lines: Vec<&str> = full.lines().collect();
-        // 4 headers + 3 separators + 18 commands = 25 lines
-        assert_eq!(lines.len(), 25);
+        // 4 headers + 3 separators + 22 commands = 29 lines
+        assert_eq!(lines.len(), 29);
         assert!(lines[0].starts_with("H\t") && lines[0].contains("git"));
         assert!(lines[1].starts_with("I\t") && lines[1].ends_with("\tgitz"));
-        assert_eq!(lines[8], "S\t \t");
-        assert!(lines[9].starts_with("H\t") && lines[9].contains("ssh & tunnels"));
+        assert_eq!(lines[12], "S\t \t");
+        assert!(lines[13].starts_with("H\t") && lines[13].contains("ssh & tunnels"));
     }
 
     #[test]

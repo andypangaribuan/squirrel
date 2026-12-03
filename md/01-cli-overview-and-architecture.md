@@ -15,6 +15,10 @@
 | `sq gitb` | Interactive `fzf` branch switcher grouped into local & remote branches (or direct checkout with `[branch]`) | `git`, `fzf` |
 | `sq gitd` | Prints full, pager-free, colorized git diff with old/new line numbers and clean per-file headers (`--staged`, `[path...]`) | `git` |
 | `sq gitl` | Compact colored commit graph log (`[count]` or `-n <count>`, default `20`) | `git` |
+| `sq git-account` | Manage AES-256-GCM encrypted Git personal access tokens in `~/.squirrel/git-account/` (`ls`, `add`, `edit`, `rm`) | Built-in (`aes-gcm`) |
+| `sq git-clone` | Clone an HTTP(S) git repository using a stored encrypted account selected via `fzf` | `git`, `fzf` |
+| `sq git-edit` | Update username, email, or personal access token for an existing account in `~/.squirrel/git-account/` | `fzf` |
+| `sq git-resolve` | Refresh an expired personal access token on the current repository's remote URL and verify via `git ls-remote` | `git`, `fzf` |
 | `sq kube` | Kubernetes pod dashboards, YAML templating, secret encryption/diffing, and pod operations | `kubectl`, `stern`, `watch`, `unbuffer` (`expect`), optional `docker` (`--cloud-sdk-container`) |
 | `sq ls` | Colorized tree-formatted directory and file listing with configurable depth (`--d<N>`) and recursive size calculation (`--size`) | Built-in |
 | `sq prereq` | Shows third-party CLI prerequisite status and install instructions for the current OS (macOS or Debian Linux) | Built-in |

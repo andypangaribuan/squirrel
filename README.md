@@ -39,6 +39,10 @@ sq --version
 | `sq gitb` | Interactive `fzf` branch switcher (local & remote) |
 | `sq gitd` | Full, pager-free, colorized git diff with line numbers (`-s`/`--staged`, `[path...]`) |
 | `sq gitl` | Compact colored git commit graph log (`[count]`, default `20`) |
+| `sq git-account` | Manage AES-256-GCM encrypted git personal access tokens (`ls`, `add`, `edit`, `rm`) |
+| `sq git-clone` | Clone HTTP(S) git repository using a stored encrypted git account (`fzf`) |
+| `sq git-edit` | Edit username, email, or personal access token for a stored git account |
+| `sq git-resolve` | Refresh expired personal access token on the current git repo and verify remote access |
 | `sq kube` | Kubernetes pod viewer, YAML template renderer, `apply`/`diff`/`delete`/`conf`/`secret`, and pod ops |
 | `sq ls` | Colorized tree-formatted directory & file listing (`--d<N>` depth, `--size` recursive sizes) |
 | `sq prereq` | Shows third-party CLI prerequisite status and install commands for the current OS (macOS / Debian Linux) |

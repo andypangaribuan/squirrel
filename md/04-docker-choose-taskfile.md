@@ -206,6 +206,17 @@ Implemented in `src/cli/git.rs`:
 ### `sq gitl [count | -n <count>]`
 - Prints a compact, colored visual commit graph log (`git log --graph --decorate --color=always`, default `20` commits) showing short SHA, refs, subject, relative time, and author.
 
+### `sq git-account` / `sq git-clone` / `sq git-edit` / `sq git-resolve`
+
+Implemented in `src/cli/git_account.rs`. Encrypted personal access token storage under `~/.squirrel/git-account/` (`0700` directory, `0600` per-account JSON files containing plaintext metadata `name`, `username`, optional `email`, `updated_at`, plus `token_encrypted` protected with AES-256-GCM + PBKDF2-HMAC-SHA256 `# SQUIRREL:ENCRYPTED:v1:...`):
+
+- **`sq git-account ls`:** Lists all stored accounts (`NAME`, `USERNAME`, `EMAIL`, `PATH`) without requiring decryption.
+- **`sq git-account add`:** Prompts for username, hidden personal access token, account name (filename, e.g. `github-andy`), optional email, and confirmed encryption key.
+- **`sq git-account rm [name]`:** Removes a stored account via `fzf` (or by name) with `[y/N]` confirmation.
+- **`sq git-edit [name]`** *(alias: `sq git-account edit`)*: Picks an account via `fzf`, prefills existing username/email as defaults, prompts for a new PAT (or keeps the current one by decrypting it), prompts for a confirmed encryption key, and updates `~/.squirrel/git-account/<name>`.
+- **`sq git-clone <url> [dir] [-a <account>]`:** Picks a stored account via `fzf`, decrypts the PAT, percent-encodes credentials into the clone URL (redacting the token from any error output), clones the repo, and saves `squirrel.account` (plus optional `user.name`/`user.email`) in `.git/config`.
+- **`sq git-resolve [account] [-c|--choose] [-r <remote>]`:** Inside a git repo whose PAT has expired, auto-detects `squirrel.account` (or opens the `fzf` account picker with `-c`), decrypts the updated PAT, rewrites `remote.<remote>.url` cleanly, and verifies access immediately with `git ls-remote --heads`.
+
 ---
 
 ## 8. Tmux Shortcuts (`sq tmux`)
