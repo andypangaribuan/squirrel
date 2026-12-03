@@ -14,7 +14,7 @@ mod util;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-const VERSION: &str = "2.1.20";
+const VERSION: &str = "2.1.21";
 
 const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
