@@ -20,6 +20,7 @@ Welcome to **Squirrel (`sq`)**, a fast, single-binary Rust CLI toolkit (`v2.1.15
 squirrel/
 ├── AGENTS.md           # Mandatory rules & Devbox Rust 1.100 workflow for AI agents
 ├── Cargo.toml          # Rust 2024 edition crate manifest (binary: `sq`)
+├── build.rs            # macOS linker flags (`-Wl,-dead_strip_dylibs`) for portable binaries
 ├── README.md           # Project overview, quick installation & usage
 ├── .taskfile           # Project task runner (auto-wraps Cargo with global Devbox rust-1.100)
 ├── rustfmt.toml        # Formatting config (max_width = 140, use_small_heuristics = "Max")
@@ -40,7 +41,8 @@ squirrel/
 │       ├── prereq.rs   # `sq prereq` — OS-specific third-party CLI install guide (macOS / Debian Linux)
 │       ├── ssh.rs        # `sq ssh` — fzf-powered SSH host selector grouped by ~/.ssh/config & config.d
 │       ├── ssh_tunnel.rs # `sq ssh-tunnel` — interactive foreground SSH port-forward tunnel with port conflict killer & auto-retry
-│       ├── taskfile.rs # `sq taskfile` — `.taskfile` task parser & bash executor
+│       ├── taskfile.rs   # `sq taskfile` — `.taskfile` task parser & bash executor
+│       ├── tmux.rs       # `sq tmux` — tmux session, split & pane resize shortcuts
 │       ├── y_secret.rs # `sq y-secret` — recursive unencrypted `.secret.yml` scanner & encryptor
 │       ├── kube/       # `sq kube` — pods viewer, YAML template renderer, apply/diff/delete, secret crypto
 │       └── tunnel/     # `sq tunnel` — TUI & background daemon for SSH, GCloud IAP, and Cloud SQL Proxy tunnels

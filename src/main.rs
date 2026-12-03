@@ -49,6 +49,7 @@ const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
         "utilities",
         &[
             ("ls", "show files and directories in a colorized tree list"),
+            ("tmux", "manage tmux sessions, splits & panes with shortcuts"),
             ("choose", "interactive fuzzy item selector with fzf"),
             ("taskfile", "parse and execute .taskfile tasks"),
             ("prereq", "check & show third-party CLI install guide for this OS"),
@@ -91,6 +92,7 @@ fn dispatch_command(cmd: &str, args: &[String]) {
         "ssh" => cli::ssh::run(args),
         "ssh-tunnel" => cli::ssh_tunnel::run(args),
         "taskfile" => cli::taskfile::run(args),
+        "tmux" => cli::tmux::run(args),
         "tunnel" => cli::tunnel::run(args),
         "y-secret" => cli::y_secret::run(args),
         "version" | "--version" | "-v" => println!("{}", VERSION),
@@ -274,8 +276,8 @@ mod tests {
     fn test_render_interactive_commands_groups_and_separators() {
         let full = render_interactive_commands("");
         let lines: Vec<&str> = full.lines().collect();
-        // 4 headers + 3 separators + 17 commands = 24 lines
-        assert_eq!(lines.len(), 24);
+        // 4 headers + 3 separators + 18 commands = 25 lines
+        assert_eq!(lines.len(), 25);
         assert!(lines[0].starts_with("H\t") && lines[0].contains("git"));
         assert!(lines[1].starts_with("I\t") && lines[1].ends_with("\tgitz"));
         assert_eq!(lines[8], "S\t \t");

@@ -80,12 +80,12 @@ fn items_for_os(os: TargetOs) -> (&'static str, &'static str, Vec<PrereqItem>) {
     match os {
         TargetOs::MacOs => (
             "macOS (Homebrew)",
-            "brew install fzf watch expect kubernetes-cli stern",
+            "brew install fzf watch expect kubernetes-cli stern tmux",
             vec![
                 PrereqItem {
                     bin: "fzf",
                     name: "fzf",
-                    used_by: "sq choose, sq ssh, sq ssh-tunnel, sq gitb",
+                    used_by: "sq -i, sq choose, sq ssh, sq ssh-tunnel, sq gitb",
                     install_cmd: "brew install fzf",
                 },
                 PrereqItem { bin: "watch", name: "watch", used_by: "sq kube pods -w, events --watch", install_cmd: "brew install watch" },
@@ -97,6 +97,7 @@ fn items_for_os(os: TargetOs) -> (&'static str, &'static str, Vec<PrereqItem>) {
                 },
                 PrereqItem { bin: "kubectl", name: "kubectl", used_by: "sq kube", install_cmd: "brew install kubernetes-cli" },
                 PrereqItem { bin: "stern", name: "stern", used_by: "sq kube action ... pods logs", install_cmd: "brew install stern" },
+                PrereqItem { bin: "tmux", name: "tmux", used_by: "sq tmux", install_cmd: "brew install tmux" },
                 PrereqItem {
                     bin: "docker",
                     name: "docker",
@@ -113,12 +114,12 @@ fn items_for_os(os: TargetOs) -> (&'static str, &'static str, Vec<PrereqItem>) {
         ),
         TargetOs::DebianLinux => (
             "Debian Linux (apt)",
-            "sudo apt-get update && sudo apt-get install -y fzf procps expect openssh-client docker.io",
+            "sudo apt-get update && sudo apt-get install -y fzf procps expect tmux openssh-client docker.io",
             vec![
                 PrereqItem {
                     bin: "fzf",
                     name: "fzf",
-                    used_by: "sq choose, sq ssh, sq ssh-tunnel, sq gitb",
+                    used_by: "sq -i, sq choose, sq ssh, sq ssh-tunnel, sq gitb",
                     install_cmd: "sudo apt-get update && sudo apt-get install -y fzf",
                 },
                 PrereqItem {
@@ -144,6 +145,12 @@ fn items_for_os(os: TargetOs) -> (&'static str, &'static str, Vec<PrereqItem>) {
                     name: "stern",
                     used_by: "sq kube action ... pods logs",
                     install_cmd: "download from https://github.com/stern/stern/releases (or: go install github.com/stern/stern@latest)",
+                },
+                PrereqItem {
+                    bin: "tmux",
+                    name: "tmux",
+                    used_by: "sq tmux",
+                    install_cmd: "sudo apt-get update && sudo apt-get install -y tmux",
                 },
                 PrereqItem {
                     bin: "docker",

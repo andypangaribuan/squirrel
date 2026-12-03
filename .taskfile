@@ -42,9 +42,10 @@ function main {
     release)
       mkdir -p .releases
       rm -rf .releases/sq-darwin-arm64
-      __run_devbox cargo build --release || exit 1
+      __build_macos_release || exit 1
       mv target/release/sq .releases/sq-darwin-arm64
       chmod +x .releases/sq-darwin-arm64
+      __verify_macos_portable .releases/sq-darwin-arm64 || exit 1
       codesign -s - -f .releases/sq-darwin-arm64
       rm -rf target
       ;;
@@ -74,6 +75,47 @@ function main {
 
     *) echo "unknown option: $selected" ;;
   esac
+}
+
+
+function __build_macos_release {
+  if [[ "$(uname -s)" == "Darwin" && -x /usr/bin/cc && -x /usr/bin/xcrun ]]; then
+    local sdk_path
+    sdk_path="$(env -u DEVELOPER_DIR -u SDKROOT /usr/bin/xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+    if [[ -n "$sdk_path" && "$sdk_path" != /nix/store/* ]]; then
+      __run_devbox env \
+        -u DEVELOPER_DIR \
+        -u LIBRARY_PATH \
+        -u NIX_LDFLAGS \
+        -u NIX_CFLAGS_COMPILE \
+        CC=/usr/bin/cc \
+        CXX=/usr/bin/c++ \
+        SDKROOT="$sdk_path" \
+        MACOSX_DEPLOYMENT_TARGET=11.0 \
+        CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=/usr/bin/cc \
+        CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER=/usr/bin/cc \
+        cargo build --release
+      return $?
+    fi
+  fi
+
+  __run_devbox cargo build --release
+}
+
+
+function __verify_macos_portable {
+  local bin="$1"
+  if [[ "$(uname -s)" != "Darwin" ]] || ! command -v otool >/dev/null 2>&1; then
+    return 0
+  fi
+
+  local bad_libs
+  bad_libs="$(otool -L "$bin" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)' || true)"
+  if [[ -n "$bad_libs" ]]; then
+    echo "❌ Non-portable dynamic libraries linked in $bin:" >&2
+    echo "$bad_libs" >&2
+    return 1
+  fi
 }
 
 

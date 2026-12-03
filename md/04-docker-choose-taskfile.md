@@ -22,10 +22,13 @@ sq docker ps [-c|--compact] [extra docker ps args...]
 
 ```bash
 sq docker images [-c|--contains <substring>]
+sq docker images <image> -gze [-o <output-file>]
+sq docker images <file.tar.gz.enc> -gze
 ```
 
-- Automatically supports both modern Docker CLI output (`IMAGE`, `DISK USAGE`, `EXTRA`) and classic output (`REPOSITORY`, `TAG`, `SIZE`, normalized into `IMAGE` as `repo:tag`).
-- `-c <val>` / `--contains <val>` (also `-c=<val>` / `--contains=<val>`): Case-insensitive substring filter on the `IMAGE` column.
+- **List mode:** Automatically supports both modern Docker CLI output (`IMAGE`, `DISK USAGE`, `EXTRA`) and classic output (`REPOSITORY`, `TAG`, `SIZE`, normalized into `IMAGE` as `repo:tag`), with optional `-c`/`--contains` case-insensitive substring filter.
+- **Encrypted Export (`<image> -gze`):** Verifies the image exists locally, prompts for & confirms a password, streams `docker save <image> | gzip` through chunked authenticated **AES-256-GCM** (PBKDF2-HMAC-SHA256, `100,000` iterations, 64 KiB chunks, `SQGZE1\0\0` magic header) into `<name>.tar.gz.enc` (customizable via `-o`/`--output`), written atomically via temp file + rename.
+- **Encrypted Import (`<file.tar.gz.enc> -gze`):** Verifies the `SQGZE1` magic header, prompts for the password and authenticates chunk 0 *before* launching `gzip -d | docker load` (instant wrong-password rejection without touching Docker), then streams all authenticated chunks into Docker and detects any corruption or truncation.
 
 ### `sq docker compose`
 
@@ -202,3 +205,27 @@ Implemented in `src/cli/git.rs`:
 
 ### `sq gitl [count | -n <count>]`
 - Prints a compact, colored visual commit graph log (`git log --graph --decorate --color=always`, default `20` commits) showing short SHA, refs, subject, relative time, and author.
+
+---
+
+## 8. Tmux Shortcuts (`sq tmux`)
+
+Implemented in `src/cli/tmux.rs`:
+
+| Shortcut | Equivalent `tmux` Command | Notes |
+| :--- | :--- | :--- |
+| `sq tmux` | *(prints help)* | Shows shortcut guide without starting a session |
+| `sq tmux ls [-CC]` | `fzf` session picker -> `attach-session` / `switch-client` | Interactive session selector (uses `switch-client` inside `$TMUX`) |
+| `sq tmux -s` / `--shortcuts` | *(prints cheatsheet)* | Categorized tmux keyboard shortcuts (`Ctrl+b ...`) |
+| `sq tmux ++<session>` | `tmux -CC new-session -A -s <session>` | Control mode (`-CC`) create/attach |
+| `sq tmux +<session>` | `tmux new-session -A -s <session>` | Create or attach to session |
+| `sq tmux -<session>` | `tmux kill-session -t <session>` | Kill specific session (`<session>` 2+ chars) |
+| `sq tmux .` | `tmux detach-client` | Detach from current session (requires `$TMUX`) |
+| `sq tmux -` / `--kill` | `tmux kill-session` | Kill current session (requires `$TMUX`) |
+| `sq tmux --split-b` / `--sb` | `tmux split-window -v` | Split pane to bottom (requires `$TMUX`) |
+| `sq tmux --split-t` / `--st` | `tmux split-window -v -b` | Split pane to top (requires `$TMUX`) |
+| `sq tmux --split-l` / `--sl` | `tmux split-window -h -b` | Split pane to left (requires `$TMUX`) |
+| `sq tmux --split-r` / `--sr` | `tmux split-window -h` | Split pane to right (requires `$TMUX`) |
+| `sq tmux --w<num>` | `tmux resize-pane -x <num>%` | Resize pane width percentage (requires `$TMUX`) |
+| `sq tmux --h<num>` | `tmux resize-pane -y <num>%` | Resize pane height percentage (requires `$TMUX`) |
+| `sq tmux <other...>` | `tmux <other...>` | Direct pass-through to `tmux` |

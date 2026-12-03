@@ -31,7 +31,7 @@ sq --version
 | Command | Description |
 | :--- | :--- |
 | `sq choose` | Interactive fuzzy item selector with `fzf` |
-| `sq docker` | Clean formatted `docker ps` (`-c`), `docker images` (`-c`), and `docker compose` (`ps`/`-c` with `-a`) |
+| `sq docker` | Formatted `docker ps` (`-c`), `docker images` (`-c`, `-gze` encrypted export/import), and `docker compose` (`ps`/`-c` with `-a`) |
 | `sq gitz` | Fetch remote and display rich git status, unpushed/incoming commits, and grouped file changes |
 | `sq gits` | Secret-checked commit all changes (default `"updated"`) and push with up to 3 retries (1s delay) |
 | `sq gitp` | Pull remote commits with `git pull --rebase --autostash` and up to 3 retries |
@@ -45,6 +45,7 @@ sq --version
 | `sq ssh` | Interactive `fzf` SSH host selector grouped by `~/.ssh/config` and `~/.ssh/config.d` |
 | `sq ssh-tunnel` | Foreground auto-retrying SSH port-forward tunnel with port conflict killer & `Ctrl+C` exit |
 | `sq taskfile` | Parses and executes `#: ` documented functions in `.taskfile` |
+| `sq tmux` | Ergonomic `tmux` shortcuts (`+`/`++` session, `.` detach, `-` kill, `--sb`/`--st`/`--sl`/`--sr` split, `--w`/`--h` resize) |
 | `sq tunnel` | Interactive TUI (`--min`) and background daemon for SSH, GCloud IAP, and Cloud SQL Proxy tunnels |
 | `sq y-secret` | Recursively scans for unencrypted `.secret.yml` files (`-x` to encrypt with AES-256-GCM) |
 

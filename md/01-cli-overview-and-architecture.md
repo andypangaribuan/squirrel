@@ -7,7 +7,7 @@
 | Command | Description | Primary Dependencies / External Tools |
 | :--- | :--- | :--- |
 | `sq choose` | Interactive fuzzy item selector for shell scripts & `.taskfile` menus | `fzf` |
-| `sq docker` | Clean, aligned `docker ps` (with smart port formatting) and `docker images` | `docker` |
+| `sq docker` | Clean, aligned `docker ps`, `docker images` (including `-gze` encrypted gzip export/import), and `docker compose` (`ps`/`-c` with `-a`) | `docker`, `gzip` |
 | `sq gitz` | Runs `git fetch --prune` and prints rich status: ahead/behind, unpushed/incoming commits, grouped changes, stashes | `git` |
 | `sq gits` | Scans for unencrypted secrets, stages & commits all (default `"updated"`), and pushes with up to 3 retries (1s delay) | `git` |
 | `sq gitp` | Pulls remote commits with `git pull --rebase --autostash` (up to 3 retries on transient errors; stops immediately on conflicts) | `git` |
@@ -21,6 +21,7 @@
 | `sq ssh` | Interactive `fzf` SSH host selector grouped by `~/.ssh/config` and `~/.ssh/config.d/*` with direct connect support | `ssh`, `fzf` |
 | `sq ssh-tunnel` | Foreground auto-retrying SSH local port-forward tunnel (`ssh -N -L`) with `fzf` host picker, port prompts, local port conflict killer, and instant `Ctrl+C` exit | `ssh`, `fzf`, `lsof`/`ss` |
 | `sq taskfile` | Parses `#: ` annotated functions in `.taskfile` and executes tasks via Bash | `bash` |
+| `sq tmux` | Ergonomic `tmux` wrapper for session attach/create (`+`/`++`), kill (`-`/`--kill`), detach (`.`), pane splits (`--sb`/`--st`/`--sl`/`--sr`), and % resizing (`--w<N>`/`--h<N>`) | `tmux` |
 | `sq tunnel` | Interactive TUI and background auto-reconnecting daemon for SSH, GCloud IAP, and Cloud SQL Proxy tunnels | `ssh`, `docker` (for GCloud IAP / Cloud SQL Proxy) |
 | `sq y-secret` | Recursively scans directories for unencrypted `.secret.yml`/`.secret.yaml` files and optionally encrypts them | Built-in (`aes-gcm`, `pbkdf2`, `sha2`) |
 | `sq version` | Prints the current CLI version (`2.1.17`) — aliases: `--version`, `-v` | Built-in |
@@ -100,7 +101,7 @@ DEVBOX_PROJECT_CWD="${root_dir}" devbox run --config ~/.devbox/global/rust-1.100
 | `./.taskfile check` | Runs `cargo check && cargo build && cargo clippy && cargo fmt --check` via Devbox `rust-1.100` |
 | `./.taskfile test` | Runs `cargo test -q -- --test-threads=1` via Devbox `rust-1.100` |
 | `./.taskfile debug` | Builds debug binary (`target/debug/sq`) |
-| `./.taskfile release` | Builds release binary, moves to `.releases/sq-darwin-arm64`, ad-hoc signs with `codesign`, cleans `target/` |
+| `./.taskfile release` | Builds portable macOS release binary (using native `/usr/bin/cc` + Apple SDK, `MACOSX_DEPLOYMENT_TARGET=11.0`, `-Wl,-dead_strip_dylibs`), verifies system-only dylibs via `otool -L`, moves to `.releases/sq-darwin-arm64`, ad-hoc signs with `codesign`, cleans `target/` |
 | `./.taskfile release-linux` | Cross-compiles static `x86_64-unknown-linux-musl` binary to `.releases/sq-linux-x86_64` via `cross` |
 | `./.taskfile cp-release` | Copies `.releases/sq-darwin-arm64` to `/usr/local/bin/sq` and codesigns |
 | `./.taskfile cp-debug` | Copies `target/debug/sq` to `/usr/local/bin/sq` and codesigns |
