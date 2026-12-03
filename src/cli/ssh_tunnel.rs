@@ -83,19 +83,57 @@ pub fn run(args: &[String]) {
 
     println!("{} {}", color::bold_green("selected host:"), color::cyan(&host));
 
-    let (remote_bind, remote_port) = if let Some(raw) = positional.get(1) {
-        match parse_port(raw) {
-            Some(p) => ("127.0.0.1".to_string(), p),
+    let (remote_bind, remote_port, explicit_local_arg, should_prompt_local) = match positional.get(1).map(|s| s.as_str()) {
+        Some("manual-port") => {
+            let r_port = if let Some(raw) = positional.get(2) {
+                match parse_port(raw) {
+                    Some(p) => p,
+                    None => {
+                        eprintln!("{}", color::bold_red(&format!("Invalid remote port: '{}'", raw)));
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                match prompt_port(&format!("remote port (on {}): ", color::cyan(&host)), None) {
+                    Some(p) => p,
+                    None => return,
+                }
+            };
+            let explicit_local = positional.get(3).cloned();
+            let prompt_local = positional.len() < 3;
+            ("127.0.0.1".to_string(), r_port, explicit_local, prompt_local)
+        }
+        Some("docker-container") => match select_docker_container_port(&host) {
+            Some(entry) => {
+                println!(
+                    "{} {} {}",
+                    color::bold_green("selected port:"),
+                    color::cyan(&entry.container),
+                    color::yellow(&format!(":{} (-> {})", entry.host_port, entry.container_port))
+                );
+                let explicit_local = positional.get(2).cloned();
+                let prompt_local = explicit_local.is_none();
+                (entry.remote_bind, entry.host_port, explicit_local, prompt_local)
+            }
+            None => return,
+        },
+        Some(raw) => match parse_port(raw) {
+            Some(p) => ("127.0.0.1".to_string(), p, positional.get(2).cloned(), false),
             None => {
-                eprintln!("{}", color::bold_red(&format!("Invalid remote port: '{}'", raw)));
+                eprintln!(
+                    "{}",
+                    color::bold_red(&format!(
+                        "Invalid option or remote port: '{}' (expected 'manual-port', 'docker-container', or a port 1-65535)",
+                        raw
+                    ))
+                );
                 std::process::exit(1);
             }
-        }
-    } else {
-        match select_port_source(&host) {
+        },
+        None => match select_port_source(&host) {
             PortSource::Cancel => return,
             PortSource::Manual => match prompt_port(&format!("remote port (on {}): ", color::cyan(&host)), None) {
-                Some(p) => ("127.0.0.1".to_string(), p),
+                Some(p) => ("127.0.0.1".to_string(), p, None, true),
                 None => return,
             },
             PortSource::Docker => match select_docker_container_port(&host) {
@@ -106,28 +144,28 @@ pub fn run(args: &[String]) {
                         color::cyan(&entry.container),
                         color::yellow(&format!(":{} (-> {})", entry.host_port, entry.container_port))
                     );
-                    (entry.remote_bind, entry.host_port)
+                    (entry.remote_bind, entry.host_port, None, true)
                 }
                 None => return,
             },
-        }
+        },
     };
 
-    let local_port = if let Some(raw) = positional.get(2) {
-        match parse_port(raw) {
+    let local_port = if let Some(raw) = explicit_local_arg {
+        match parse_port(&raw) {
             Some(p) => p,
             None => {
                 eprintln!("{}", color::bold_red(&format!("Invalid local port: '{}'", raw)));
                 std::process::exit(1);
             }
         }
-    } else if positional.len() >= 2 {
-        remote_port
-    } else {
+    } else if should_prompt_local {
         match prompt_port(&format!("local port [default: {}]: ", color::yellow(&remote_port.to_string())), Some(remote_port)) {
             Some(p) => p,
             None => return,
         }
+    } else {
+        remote_port
     };
 
     if !ensure_local_port_available(local_port) {
@@ -139,10 +177,10 @@ pub fn run(args: &[String]) {
 
 fn select_port_source(host: &str) -> PortSource {
     let items = format!(
-        "manual\t{}   {}\ndocker\t{}   {}\n",
-        color::cyan("manual port     "),
+        "manual-port\t{}   {}\ndocker-container\t{}   {}\n",
+        color::cyan("manual-port     "),
         color::gray("enter remote port manually"),
-        color::cyan("docker container"),
+        color::cyan("docker-container"),
         color::gray(&format!("select published port from running docker containers on {}", host))
     );
 
@@ -170,8 +208,8 @@ fn select_port_source(host: &str) -> PortSource {
             let sel = String::from_utf8_lossy(&out.stdout);
             let key = sel.trim_end_matches(['\r', '\n']).split('\t').next().unwrap_or("");
             return match key {
-                "manual" => PortSource::Manual,
-                "docker" => PortSource::Docker,
+                "manual-port" => PortSource::Manual,
+                "docker-container" => PortSource::Docker,
                 _ => PortSource::Cancel,
             };
         }
@@ -179,8 +217,8 @@ fn select_port_source(host: &str) -> PortSource {
 
     // Fallback when fzf is not installed
     println!("Select port source:");
-    println!("  [1] manual port (enter remote port manually)");
-    println!("  [2] docker container port (list running containers on {})", host);
+    println!("  [1] manual-port (enter remote port manually)");
+    println!("  [2] docker-container (list running containers on {})", host);
     loop {
         print!("choose [1/2]: ");
         let _ = io::stdout().flush();
@@ -189,8 +227,8 @@ fn select_port_source(host: &str) -> PortSource {
             return PortSource::Cancel;
         }
         match input.trim() {
-            "1" => return PortSource::Manual,
-            "2" => return PortSource::Docker,
+            "1" | "manual-port" => return PortSource::Manual,
+            "2" | "docker-container" => return PortSource::Docker,
             "" => return PortSource::Cancel,
             _ => eprintln!("{}", color::red("Please enter 1 or 2.")),
         }
@@ -986,21 +1024,25 @@ fn print_help() {
     util::print(format!(
         r#"
 info : interactively select an SSH host and open a foreground auto-retrying local port-forward tunnel
-usage: sq ssh-tunnel [host] [remote-port] [local-port]
+usage: sq ssh-tunnel [host] [manual-port|docker-container|<remote-port>] [local-port]
 
 {arguments}
-  host          optional SSH host alias (default: interactive fzf selector from ~/.ssh/config & config.d)
-  remote-port   optional remote port on the SSH server (prompted interactively if omitted)
-  local-port    optional local port to bind (defaults to remote-port)
+  host              optional SSH host alias (default: interactive fzf selector from ~/.ssh/config & config.d)
+  manual-port       jump directly to manual remote/local port prompts
+  docker-container  jump directly to interactive Docker container port selector on host
+  remote-port       optional remote port on the SSH server
+  local-port        optional local port to bind (defaults to remote-port)
 
 {options}
-  -h, --help    show this help message
+  -h, --help        show this help message
 
 {examples}
-  sq ssh-tunnel                        pick host via fzf, prompt for remote & local ports
-  sq ssh-tunnel psg-computer           use host directly, prompt for ports
-  sq ssh-tunnel psg-computer 5241      forward localhost:5241 -> psg-computer:127.0.0.1:5241
-  sq ssh-tunnel psg-computer 5241 8080 forward localhost:8080 -> psg-computer:127.0.0.1:5241"#
+  sq ssh-tunnel                            pick host via fzf, choose port source
+  sq ssh-tunnel computer                   use host directly, choose port source
+  sq ssh-tunnel computer manual-port       prompt directly for remote & local ports
+  sq ssh-tunnel computer docker-container  pick port from running Docker containers on host
+  sq ssh-tunnel computer 5241              forward localhost:5241 -> computer:127.0.0.1:5241
+  sq ssh-tunnel computer 5241 8080         forward localhost:8080 -> computer:127.0.0.1:5241"#
     ));
 }
 
