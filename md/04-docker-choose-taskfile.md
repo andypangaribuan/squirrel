@@ -147,7 +147,9 @@ sq ssh [host] [-h|--help]
 Interactive foreground SSH port-forward tunnel (`ssh -N -L <local-port>:127.0.0.1:<remote-port> <host>`):
 
 - **Host Selection:** Uses the same `fzf` grouped picker (`~/.ssh/config` & `~/.ssh/config.d/*`) as `sq ssh`, or accepts `[host]` directly.
-- **Port Prompts:** Prompts for the remote server port (`1-65535`) and an optional local port (defaults to the remote port when left empty). Both can also be passed as positional arguments.
+- **Port Source Selection:** When no `[remote-port]` is supplied on the CLI, prompts interactively to choose between:
+  - **manual port:** Enter the remote server port (`1-65535`) manually, then an optional local port (defaults to the remote port).
+  - **docker container port:** Queries `docker ps` on the remote SSH host, lists all published ports grouped by container name (with non-selectable headers, blank separators, and live `fzf` search like `sq ssh`), and then prompts for the local port (defaulting to the selected host port).
 - **Local Port Conflict Detection & Process Termination:** Checks both IPv4/IPv6 loopback availability and listening processes (`lsof -nP -iTCP:<port> -sTCP:LISTEN`, with `ss` fallback on Linux). If the local port is occupied, displays the owning process(es) with PID, user, bind addresses, and full command line so you can select one (or all) to terminate (`SIGTERM` -> `SIGKILL` fallback) before connecting.
 - **Synchronous Foreground Tunnel with Auto-Retry & `Ctrl+C`:** Runs `ssh -N` synchronously in the terminal with `ExitOnForwardFailure=yes`, `ServerAliveInterval=15`, `ServerAliveCountMax=3`, and `TCPKeepAlive=yes`. Automatically retries every 3 seconds on connection drop/failure, and handles `SIGINT` (`Ctrl+C`), `SIGTERM`, and `SIGHUP` to cleanly terminate `ssh` and exit immediately.
 

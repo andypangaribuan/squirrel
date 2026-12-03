@@ -11,16 +11,18 @@ use crate::cli::ssh;
 use crate::{color, util};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
 use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RETRY_DELAY_SECS: u64 = 3;
 
@@ -33,7 +35,33 @@ struct PortProcess {
     full_cmd: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DockerPortEntry {
+    container: String,
+    image: String,
+    remote_bind: String,
+    host_port: u16,
+    container_port: String,
+    bind_display: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortSource {
+    Manual,
+    Docker,
+    Cancel,
+}
+
 pub fn run(args: &[String]) {
+    if args.first().is_some_and(|a| a == "_filter-docker") {
+        if let Some(data_file) = args.get(1) {
+            let query = args.get(2..).map(|s| s.join(" ")).unwrap_or_default();
+            let entries = load_docker_entries_file(Path::new(data_file));
+            print!("{}", render_filtered_docker_ports(&entries, &query));
+        }
+        return;
+    }
+
     let mut positional: Vec<String> = Vec::new();
     for arg in args {
         if arg == "-h" || arg == "--help" {
@@ -55,18 +83,33 @@ pub fn run(args: &[String]) {
 
     println!("{} {}", color::bold_green("selected host:"), color::cyan(&host));
 
-    let remote_port = if let Some(raw) = positional.get(1) {
+    let (remote_bind, remote_port) = if let Some(raw) = positional.get(1) {
         match parse_port(raw) {
-            Some(p) => p,
+            Some(p) => ("127.0.0.1".to_string(), p),
             None => {
                 eprintln!("{}", color::bold_red(&format!("Invalid remote port: '{}'", raw)));
                 std::process::exit(1);
             }
         }
     } else {
-        match prompt_port(&format!("remote port (on {}): ", color::cyan(&host)), None) {
-            Some(p) => p,
-            None => return,
+        match select_port_source(&host) {
+            PortSource::Cancel => return,
+            PortSource::Manual => match prompt_port(&format!("remote port (on {}): ", color::cyan(&host)), None) {
+                Some(p) => ("127.0.0.1".to_string(), p),
+                None => return,
+            },
+            PortSource::Docker => match select_docker_container_port(&host) {
+                Some(entry) => {
+                    println!(
+                        "{} {} {}",
+                        color::bold_green("selected port:"),
+                        color::cyan(&entry.container),
+                        color::yellow(&format!(":{} (-> {})", entry.host_port, entry.container_port))
+                    );
+                    (entry.remote_bind, entry.host_port)
+                }
+                None => return,
+            },
         }
     };
 
@@ -91,7 +134,375 @@ pub fn run(args: &[String]) {
         return;
     }
 
-    run_foreground_tunnel(&host, local_port, remote_port);
+    run_foreground_tunnel(&host, local_port, &remote_bind, remote_port);
+}
+
+fn select_port_source(host: &str) -> PortSource {
+    let items = format!(
+        "manual\t{}   {}\ndocker\t{}   {}\n",
+        color::cyan("manual port     "),
+        color::gray("enter remote port manually"),
+        color::cyan("docker container"),
+        color::gray(&format!("select published port from running docker containers on {}", host))
+    );
+
+    let mut cmd = Command::new("fzf");
+    cmd.arg("--ansi")
+        .arg("--no-sort")
+        .arg("--layout=reverse")
+        .arg("--height=~25%")
+        .arg("--highlight-line")
+        .arg("--prompt=port source: ")
+        .arg("--delimiter=\t")
+        .arg("--with-nth=2")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+
+    if let Ok(mut child) = cmd.spawn() {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(items.as_bytes());
+        }
+        if let Ok(out) = child.wait_with_output() {
+            if !out.status.success() {
+                return PortSource::Cancel;
+            }
+            let sel = String::from_utf8_lossy(&out.stdout);
+            let key = sel.trim_end_matches(['\r', '\n']).split('\t').next().unwrap_or("");
+            return match key {
+                "manual" => PortSource::Manual,
+                "docker" => PortSource::Docker,
+                _ => PortSource::Cancel,
+            };
+        }
+    }
+
+    // Fallback when fzf is not installed
+    println!("Select port source:");
+    println!("  [1] manual port (enter remote port manually)");
+    println!("  [2] docker container port (list running containers on {})", host);
+    loop {
+        print!("choose [1/2]: ");
+        let _ = io::stdout().flush();
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input).unwrap_or(0) == 0 {
+            return PortSource::Cancel;
+        }
+        match input.trim() {
+            "1" => return PortSource::Manual,
+            "2" => return PortSource::Docker,
+            "" => return PortSource::Cancel,
+            _ => eprintln!("{}", color::red("Please enter 1 or 2.")),
+        }
+    }
+}
+
+fn fetch_remote_docker_ports(host: &str) -> Result<Vec<DockerPortEntry>, String> {
+    let output = Command::new("ssh")
+        .args(["-o", "ConnectTimeout=10", host, "docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}'"])
+        .output()
+        .map_err(|e| format!("Failed to execute ssh: {}", e))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let msg = if err.is_empty() { format!("ssh/docker exited with status {}", output.status) } else { err };
+        return Err(msg);
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_docker_ps_ports(&stdout))
+}
+
+fn parse_docker_ps_ports(stdout: &str) -> Vec<DockerPortEntry> {
+    let mut entries: Vec<DockerPortEntry> = Vec::new();
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut cols = trimmed.splitn(3, '\t');
+        let container = cols.next().unwrap_or("").trim().to_string();
+        let image = cols.next().unwrap_or("").trim().to_string();
+        let raw_ports = cols.next().unwrap_or("").trim();
+
+        if container.is_empty() || raw_ports.is_empty() {
+            continue;
+        }
+
+        let mut seen: HashSet<(u16, String)> = HashSet::new();
+
+        for part in raw_ports.split(',') {
+            let item = part.trim();
+            let Some((host_side, container_side)) = item.split_once("->") else {
+                continue;
+            };
+            let host_side = host_side.trim();
+            let container_side = container_side.trim();
+
+            let Some((raw_bind, host_port_spec)) = host_side.rsplit_once(':') else {
+                continue;
+            };
+
+            let clean_bind = raw_bind.trim().trim_start_matches('[').trim_end_matches(']');
+            let (remote_bind, bind_display) =
+                if clean_bind.is_empty() || clean_bind == "0.0.0.0" || clean_bind == "::" || clean_bind == "127.0.0.1" {
+                    ("127.0.0.1".to_string(), if clean_bind == "127.0.0.1" { "127.0.0.1" } else { "0.0.0.0" }.to_string())
+                } else {
+                    (clean_bind.to_string(), clean_bind.to_string())
+                };
+
+            let (c_port_spec, proto) = match container_side.split_once('/') {
+                Some((cp, pr)) => (cp.trim(), pr.trim()),
+                None => (container_side, "tcp"),
+            };
+
+            if let (Some((h_start, h_end)), Some((c_start, c_end))) = (parse_port_range(host_port_spec), parse_port_range(c_port_spec)) {
+                let span = h_end.saturating_sub(h_start);
+                if span == c_end.saturating_sub(c_start) && span <= 50 {
+                    for offset in 0..=span {
+                        let hp = h_start + offset;
+                        let cp = format!("{}/{}", c_start + offset, proto);
+                        if seen.insert((hp, cp.clone())) {
+                            entries.push(DockerPortEntry {
+                                container: container.clone(),
+                                image: image.clone(),
+                                remote_bind: remote_bind.clone(),
+                                host_port: hp,
+                                container_port: cp,
+                                bind_display: bind_display.clone(),
+                            });
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            if let Some(hp) = parse_port(host_port_spec) {
+                let cp = format!("{}/{}", c_port_spec, proto);
+                if seen.insert((hp, cp.clone())) {
+                    entries.push(DockerPortEntry {
+                        container: container.clone(),
+                        image: image.clone(),
+                        remote_bind,
+                        host_port: hp,
+                        container_port: cp,
+                        bind_display,
+                    });
+                }
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| a.container.to_lowercase().cmp(&b.container.to_lowercase()).then(a.host_port.cmp(&b.host_port)));
+    entries
+}
+
+fn parse_port_range(s: &str) -> Option<(u16, u16)> {
+    let (a, b) = s.split_once('-')?;
+    let start = parse_port(a)?;
+    let end = parse_port(b)?;
+    if end >= start { Some((start, end)) } else { None }
+}
+
+fn save_docker_entries_file(path: &Path, entries: &[DockerPortEntry]) -> io::Result<()> {
+    let mut content = String::new();
+    for e in entries {
+        content.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            e.container, e.image, e.remote_bind, e.host_port, e.container_port, e.bind_display
+        ));
+    }
+    fs::write(path, content)
+}
+
+fn load_docker_entries_file(path: &Path) -> Vec<DockerPortEntry> {
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let container = cols.next()?.to_string();
+            let image = cols.next()?.to_string();
+            let remote_bind = cols.next()?.to_string();
+            let host_port = cols.next()?.parse::<u16>().ok()?;
+            let container_port = cols.next()?.to_string();
+            let bind_display = cols.next().unwrap_or("0.0.0.0").to_string();
+            Some(DockerPortEntry { container, image, remote_bind, host_port, container_port, bind_display })
+        })
+        .collect()
+}
+
+fn fuzzy_match(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() || hay.contains(needle) {
+        return true;
+    }
+    let mut hay_chars = hay.chars();
+    for nc in needle.chars() {
+        if !hay_chars.any(|hc| hc == nc) {
+            return false;
+        }
+    }
+    true
+}
+
+fn render_filtered_docker_ports(entries: &[DockerPortEntry], query: &str) -> String {
+    let q_lower = query.to_lowercase();
+    let terms: Vec<&str> = q_lower.split_whitespace().collect();
+
+    let mut out = String::new();
+    let mut last_container = "";
+
+    for (idx, e) in entries.iter().enumerate() {
+        let hay = format!("{} {} {} {}", e.container, e.image, e.host_port, e.container_port).to_lowercase();
+        if !terms.iter().all(|t| fuzzy_match(&hay, t)) {
+            continue;
+        }
+
+        if e.container.as_str() != last_container {
+            if !last_container.is_empty() {
+                out.push_str("S\t \t\n");
+            }
+            if e.image.is_empty() {
+                out.push_str(&format!("H\t\x1b[1;96m{}\x1b[0m\t\n", e.container));
+            } else {
+                out.push_str(&format!("H\t\x1b[1;96m{}\x1b[0m \x1b[90m({})\x1b[0m\t\n", e.container, e.image));
+            }
+            last_container = e.container.as_str();
+        }
+
+        out.push_str(&format!(
+            "I\t  \x1b[97m{:<5}\x1b[0m  \x1b[90m-> {:<10} ({})\x1b[0m\t{}\n",
+            e.host_port, e.container_port, e.bind_display, idx
+        ));
+    }
+
+    out
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn select_docker_container_port(host: &str) -> Option<DockerPortEntry> {
+    println!("{}", color::gray(&format!("fetching docker container ports on {}...", host)));
+    let entries = match fetch_remote_docker_ports(host) {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&format!("Failed to list docker containers on {}: {}", host, e)));
+            std::process::exit(1);
+        }
+    };
+
+    if entries.is_empty() {
+        eprintln!("{}", color::yellow(&format!("No running docker containers with published ports found on {}.", host)));
+        return None;
+    }
+
+    let initial_output = render_filtered_docker_ports(&entries, "");
+
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!("sq-docker-ports-{}-{}.tsv", std::process::id(), ts));
+    if let Err(e) = save_docker_entries_file(&tmp_path, &entries) {
+        eprintln!("{}", color::bold_red(&format!("Failed to write temp file: {}", e)));
+        std::process::exit(1);
+    }
+
+    let exe_path = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "sq".to_string());
+    let reload_cmd =
+        format!("{} ssh-tunnel _filter-docker {} {{q}}", shell_single_quote(&exe_path), shell_single_quote(&tmp_path.to_string_lossy()));
+
+    let mut cmd = Command::new("fzf");
+    cmd.arg("--ansi")
+        .arg("--disabled")
+        .arg("--no-sort")
+        .arg("--layout=reverse")
+        .arg("--height=~80%")
+        .arg("--highlight-line")
+        .arg(format!("--prompt=docker port ({}): ", host))
+        .arg("--delimiter=\t")
+        .arg("--with-nth=2")
+        .arg("--bind")
+        .arg(format!("change:reload:{}", reload_cmd))
+        .arg("--bind")
+        .arg("load:pos(2)")
+        .arg("--bind")
+        .arg("down:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
+        .arg("--bind")
+        .arg("ctrl-n:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
+        .arg("--bind")
+        .arg("ctrl-j:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
+        .arg("--bind")
+        .arg("up:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("--bind")
+        .arg("ctrl-p:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("--bind")
+        .arg("ctrl-k:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("--bind")
+        .arg("enter:transform:[ {1} = I ] && echo accept")
+        .arg("--bind")
+        .arg("double-click:transform:[ {1} = I ] && echo accept")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+
+    let result = match cmd.spawn() {
+        Ok(mut child) => {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(initial_output.as_bytes());
+            }
+            match child.wait_with_output() {
+                Ok(out) if out.status.success() => {
+                    let stdout_str = String::from_utf8_lossy(&out.stdout);
+                    let selected_line = stdout_str.trim_end_matches(['\r', '\n']);
+                    let mut parts = selected_line.split('\t');
+                    let kind = parts.next().unwrap_or("");
+                    let _display = parts.next();
+                    let idx_str = parts.next().unwrap_or("").trim();
+                    if kind == "I" { idx_str.parse::<usize>().ok().and_then(|i| entries.get(i).cloned()) } else { None }
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    eprintln!("{}", color::bold_red(&format!("Error running fzf: {}", e)));
+                    None
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            println!("{}", color::bold_green(&format!("Docker container ports on {}:", host)));
+            for (idx, e) in entries.iter().enumerate() {
+                println!("  [{}] {} ({})  {} -> {}", idx + 1, e.container, e.image, e.host_port, e.container_port);
+            }
+            loop {
+                print!("select port [1-{}]: ", entries.len());
+                let _ = io::stdout().flush();
+                let mut input = String::new();
+                if io::stdin().read_line(&mut input).unwrap_or(0) == 0 {
+                    break None;
+                }
+                let trimmed = input.trim();
+                if trimmed.is_empty() {
+                    break None;
+                }
+                if let Ok(num) = trimmed.parse::<usize>()
+                    && num >= 1
+                    && num <= entries.len()
+                {
+                    break Some(entries[num - 1].clone());
+                }
+                eprintln!("{}", color::red("Invalid selection."));
+            }
+        }
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&format!("Error spawning fzf: {}", e)));
+            None
+        }
+    };
+
+    let _ = fs::remove_file(&tmp_path);
+    result
 }
 
 fn parse_port(input: &str) -> Option<u16> {
@@ -420,7 +831,7 @@ fn is_child_listening_on_port(child_pid: u32, port: u16) -> Option<bool> {
     Some(stdout.lines().count() > 1)
 }
 
-fn run_foreground_tunnel(host: &str, local_port: u16, remote_port: u16) {
+fn run_foreground_tunnel(host: &str, local_port: u16, remote_bind: &str, remote_port: u16) {
     let running = Arc::new(AtomicBool::new(true));
     let running_flag = Arc::clone(&running);
 
@@ -440,11 +851,11 @@ fn run_foreground_tunnel(host: &str, local_port: u16, remote_port: u16) {
         }
     };
 
-    let forward_spec = format!("{}:127.0.0.1:{}", local_port, remote_port);
+    let forward_spec = format!("{}:{}:{}", local_port, remote_bind, remote_port);
     println!(
         "{} {} {}",
         color::bold_green("starting tunnel:"),
-        color::cyan(&format!("localhost:{} -> {}:127.0.0.1:{}", local_port, host, remote_port)),
+        color::cyan(&format!("localhost:{} -> {}:{}:{}", local_port, host, remote_bind, remote_port)),
         color::gray("(press Ctrl+C to exit)")
     );
 
@@ -528,7 +939,7 @@ fn run_foreground_tunnel(host: &str, local_port: u16, remote_port: u16) {
                             println!(
                                 "{} {}",
                                 color::bold_green("✓ tunnel connected:"),
-                                color::cyan(&format!("127.0.0.1:{} -> {}:127.0.0.1:{}", local_port, host, remote_port))
+                                color::cyan(&format!("127.0.0.1:{} -> {}:{}:{}", local_port, host, remote_bind, remote_port))
                             );
                         }
                     }
@@ -622,5 +1033,41 @@ node      54321 apangaribuan   22u  IPv4 0x1234567890abcde1      0t0  TCP *:5241
         assert_eq!(procs[0].addrs, vec!["127.0.0.1:5241", "[::1]:5241"]);
         assert_eq!(procs[1].pid, 54321);
         assert_eq!(procs[1].addrs, vec!["*:5241"]);
+    }
+
+    #[test]
+    fn test_parse_docker_ps_ports_and_render_filtered() {
+        let sample = "\
+supervise-pg\tpostgres:18-alpine\t0.0.0.0:15433->5432/tcp, [::]:15433->5432/tcp
+supervise-ch\tclickhouse:26\t9009/tcp, 0.0.0.0:18123->8123/tcp, [::]:18123->8123/tcp, 127.0.0.1:19000->9000/tcp
+no-ports\talpine:latest\t80/tcp
+";
+        let entries = parse_docker_ps_ports(sample);
+        assert_eq!(entries.len(), 3);
+        // Sorted by container name ascending: supervise-ch first, then supervise-pg
+        assert_eq!(entries[0].container, "supervise-ch");
+        assert_eq!(entries[0].host_port, 18123);
+        assert_eq!(entries[0].container_port, "8123/tcp");
+        assert_eq!(entries[1].container, "supervise-ch");
+        assert_eq!(entries[1].host_port, 19000);
+        assert_eq!(entries[2].container, "supervise-pg");
+        assert_eq!(entries[2].host_port, 15433);
+
+        let rendered = render_filtered_docker_ports(&entries, "");
+        let lines: Vec<&str> = rendered.lines().collect();
+        // H(ch), I(18123), I(19000), S, H(pg), I(15433) = 6 lines
+        assert_eq!(lines.len(), 6);
+        assert!(lines[0].starts_with("H\t") && lines[0].contains("supervise-ch"));
+        assert!(lines[1].starts_with("I\t") && lines[1].ends_with("\t0"));
+        assert!(lines[2].starts_with("I\t") && lines[2].ends_with("\t1"));
+        assert_eq!(lines[3], "S\t \t");
+        assert!(lines[4].starts_with("H\t") && lines[4].contains("supervise-pg"));
+        assert!(lines[5].starts_with("I\t") && lines[5].ends_with("\t2"));
+
+        let filtered = render_filtered_docker_ports(&entries, "15433");
+        let f_lines: Vec<&str> = filtered.lines().collect();
+        assert_eq!(f_lines.len(), 2);
+        assert!(f_lines[0].starts_with("H\t") && f_lines[0].contains("supervise-pg"));
+        assert!(f_lines[1].starts_with("I\t") && f_lines[1].ends_with("\t2"));
     }
 }
