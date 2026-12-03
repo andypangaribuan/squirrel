@@ -33,22 +33,25 @@ pub fn run(args: &[String]) {
 
     let mut stdin_data = String::new();
     for item in items {
-        if item.trim().is_empty() {
-            stdin_data.push_str("__SEP__\t \n");
+        let cleaned: String = item.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        if cleaned.trim().is_empty() {
+            stdin_data.push_str("S\t\t \n");
         } else {
-            let key = item.split_whitespace().next().unwrap_or("");
-            stdin_data.push_str(&format!("{}\t{}\n", key, item));
+            let key = cleaned.split_whitespace().next().unwrap_or("");
+            stdin_data.push_str(&format!("I\t{}\t{}\n", key, cleaned));
         }
     }
 
     let mut cmd = Command::new("fzf");
-    cmd.arg(format!("--prompt={}", prompt))
+    cmd.env("SHELL", "/bin/sh")
+        .arg(format!("--prompt={}", prompt))
         .arg("--no-sort")
         .arg("--layout=reverse")
         .arg("--exact")
         .arg("--delimiter=\t")
-        .arg("--with-nth=2..")
-        .arg("--bind=enter:transform:[[ {1} != \"__SEP__\" ]] && echo accept")
+        .arg("--with-nth=3..")
+        .arg("--bind=enter:transform:case {1} in I) echo accept ;; esac")
+        .arg("--bind=double-click:transform:case {1} in I) echo accept ;; esac")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
@@ -73,12 +76,13 @@ pub fn run(args: &[String]) {
         Ok(out) => {
             if out.status.success() {
                 let stdout_str = String::from_utf8_lossy(&out.stdout).to_string();
-                let selected_line = stdout_str.trim_end_matches(&['\r', '\n'][..]);
+                let selected_line = stdout_str.trim_end_matches(['\r', '\n']);
                 if !selected_line.is_empty() {
-                    if let Some((key, _)) = selected_line.split_once('\t') {
+                    let mut parts = selected_line.splitn(3, '\t');
+                    let kind = parts.next().unwrap_or("");
+                    let key = parts.next().unwrap_or("");
+                    if kind == "I" && !key.is_empty() {
                         println!("{}", key);
-                    } else {
-                        println!("{}", selected_line);
                     }
                 }
             }

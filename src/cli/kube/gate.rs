@@ -91,14 +91,14 @@ pub(super) fn cli_kube_action(args: &[String]) {
             i += 1;
         } else if arg == "--yml" {
             if i + 1 < args.len() {
-                ymls = args[i + 1].split(',').map(|s| s.trim().to_string()).collect();
+                ymls = args[i + 1].split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
                 i += 2;
             } else {
                 eprintln!("{}", more_info);
                 std::process::exit(1);
             }
         } else if let Some(val) = arg.strip_prefix("--yml=") {
-            ymls = val.split(',').map(|s| s.trim().to_string()).collect();
+            ymls = val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
             i += 1;
         } else if arg == "--namespace" {
             if i + 1 < args.len() {
@@ -172,15 +172,33 @@ pub(super) fn cli_kube_action(args: &[String]) {
     }
 
     if cloud_sdk_container.starts_with("KYML_") {
-        cloud_sdk_container = envs.get(&cloud_sdk_container).cloned().unwrap_or_default();
+        cloud_sdk_container = envs.get(&cloud_sdk_container).map(|s| s.trim().to_string()).unwrap_or_default();
     }
 
     if cluster_name.starts_with("KYML_") {
-        cluster_name = envs.get(&cluster_name).cloned().unwrap_or_default();
+        let key = cluster_name.clone();
+        match envs.get(&key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(v) => cluster_name = v.to_string(),
+            None => {
+                eprintln!(
+                    "{}",
+                    color::yellow(&format!(
+                        "Warning: --cluster-name '{}' is not set in .env or environment; skipping cluster context check",
+                        key
+                    ))
+                );
+                cluster_name.clear();
+            }
+        }
     }
 
     if kubeconfig_path.starts_with("KYML_") {
-        kubeconfig_path = envs.get(&kubeconfig_path).cloned().unwrap_or_default();
+        kubeconfig_path = envs.get(&kubeconfig_path).map(|s| s.trim().to_string()).unwrap_or_default();
+    }
+
+    if !cloud_sdk_container.is_empty() && !util::is_valid_container_name(&cloud_sdk_container) {
+        eprintln!("{}", color::bold_red(&format!("Error: invalid --cloud-sdk-container '{}'", cloud_sdk_container)));
+        std::process::exit(1);
     }
 
     if let Some(timeout_val) = envs.get("KYML_KUBE_TIMEOUT")
@@ -226,6 +244,11 @@ pub(super) fn cli_kube_action(args: &[String]) {
         std::process::exit(1);
     }
 
+    help::validate_kube_ident("app name", &app_name);
+    if !namespace.is_empty() {
+        help::validate_kube_ident("namespace", &namespace);
+    }
+
     match remains[0].as_str() {
         "apply" | "yml" | "diff" | "delete" => {
             let mut targets = Vec::new();
@@ -256,7 +279,9 @@ pub(super) fn cli_kube_action(args: &[String]) {
                 match action {
                     "apply" => actions::exec_kube_action_apply(opt_val, &yml_templates, &yml_version, &cloud_sdk_container),
                     "yml" => actions::exec_kube_action_yml(opt_val, &yml_templates, &yml_version),
-                    "diff" => actions::exec_kube_action_diff(opt_val, &yml_templates, &yml_version, &cloud_sdk_container),
+                    "diff" => {
+                        actions::exec_kube_action_diff(opt_val, &yml_templates, &yml_version, &app_name, &namespace, &cloud_sdk_container)
+                    }
                     "delete" => actions::exec_kube_action_delete(opt_val, &yml_templates, &yml_version, &cloud_sdk_container),
                     _ => {}
                 }
@@ -267,13 +292,16 @@ pub(super) fn cli_kube_action(args: &[String]) {
         "secret" => {
             let is_x = remains.iter().any(|arg| arg == "-x" || arg == "--secret-x");
             if is_x {
-                let working_dir = help::get_working_directory();
-                let (file_path, _) = help::get_yml_file_path(&yml_templates, &yml_version, &working_dir, ".secret", 1);
-                let target_file = if file_path.is_empty() {
-                    let fallback = format!("{}/.secret.yml", working_dir);
-                    if std::path::Path::new(&fallback).exists() { fallback } else { format!("{}/.secret.yaml", working_dir) }
+                // Only target .secret.yml or .secret.yaml in CWD (never climb parent dirs or fetch remote templates)
+                let yml_in_cwd = format!("{}/.secret.yml", working_dir);
+                let yaml_in_cwd = format!("{}/.secret.yaml", working_dir);
+                let target_file = if std::path::Path::new(&yml_in_cwd).exists() {
+                    yml_in_cwd
+                } else if std::path::Path::new(&yaml_in_cwd).exists() {
+                    yaml_in_cwd
                 } else {
-                    file_path
+                    eprintln!("{}", color::bold_red("Error: .secret.yml or .secret.yaml not found in current directory"));
+                    std::process::exit(1);
                 };
 
                 match secret_crypto::toggle_encrypt_decrypt_file(&target_file) {
@@ -602,10 +630,12 @@ fn exec_kube_action_conf(namespace: &str, app_name: &str, ymls: &[String], cloud
 
                 if out1.is_empty() && envs_map.contains_key(var::KEY_KYML_PV_NAME) {
                     let pv_name = &envs_map[var::KEY_KYML_PV_NAME];
-                    let script3 = format!("kubectl get pv --field-selector metadata.name={}", pv_name);
-                    let (e3, o3) = util::exec_kube(&script3, &cloud_container, false, false);
-                    if !e3 && !is_kube_not_found(&o3) {
-                        out1 = o3;
+                    if help::is_valid_kube_ident(pv_name) {
+                        let script3 = format!("kubectl get pv --field-selector metadata.name={}", util::shell_single_quote(pv_name));
+                        let (e3, o3) = util::exec_kube(&script3, &cloud_container, false, false);
+                        if !e3 && !is_kube_not_found(&o3) {
+                            out1 = o3;
+                        }
                     }
                 }
             }
@@ -623,14 +653,16 @@ fn exec_kube_action_conf(namespace: &str, app_name: &str, ymls: &[String], cloud
 
                 if out1.is_empty() && envs_map.contains_key(var::KEY_KYML_PVC_NAME) {
                     let pvc_name = &envs_map[var::KEY_KYML_PVC_NAME];
-                    let script3 = if ns.is_empty() {
-                        format!("kubectl get pvc --field-selector metadata.name={}", pvc_name)
-                    } else {
-                        format!("kubectl get pvc --field-selector metadata.name={} -n {}", pvc_name, ns)
-                    };
-                    let (e3, o3) = util::exec_kube(&script3, &cloud_container, false, false);
-                    if !e3 && !is_kube_not_found(&o3) {
-                        out1 = o3;
+                    if help::is_valid_kube_ident(pvc_name) {
+                        let script3 = if ns.is_empty() {
+                            format!("kubectl get pvc --field-selector metadata.name={}", util::shell_single_quote(pvc_name))
+                        } else {
+                            format!("kubectl get pvc --field-selector metadata.name={} -n {}", util::shell_single_quote(pvc_name), ns)
+                        };
+                        let (e3, o3) = util::exec_kube(&script3, &cloud_container, false, false);
+                        if !e3 && !is_kube_not_found(&o3) {
+                            out1 = o3;
+                        }
                     }
                 }
             }
@@ -639,7 +671,7 @@ fn exec_kube_action_conf(namespace: &str, app_name: &str, ymls: &[String], cloud
                 out1 = nil_msg.clone();
             }
 
-            let mut guard = res_clone.lock().unwrap();
+            let mut guard = res_clone.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(key, (has_err, out1, out2));
         }));
     }
@@ -648,7 +680,7 @@ fn exec_kube_action_conf(namespace: &str, app_name: &str, ymls: &[String], cloud
         let _ = h.join();
     }
 
-    let map_res = Arc::try_unwrap(results).unwrap().into_inner().unwrap();
+    let map_res = results.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let mut output_blocks = Vec::new();
 
     for yml_code in ymls {

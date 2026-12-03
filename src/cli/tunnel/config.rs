@@ -7,7 +7,9 @@
  * All Rights Reserved.
  */
 
+use crate::cli::kube::secret_crypto;
 use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -141,6 +143,23 @@ fn default_remote_bind() -> String {
     "127.0.0.1".to_string()
 }
 
+pub fn safe_name_for_id(id: &str) -> String {
+    let cleaned: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+
+    if cleaned == id && !cleaned.is_empty() {
+        return cleaned;
+    }
+
+    let digest = Sha256::digest(id.as_bytes());
+    let short_hex: String = digest.iter().take(4).map(|b| format!("{:02x}", b)).collect();
+    if cleaned.is_empty() { format!("t-{}", short_hex) } else { format!("{}-{}", cleaned, short_hex) }
+}
+
 impl TunnelItem {
     pub fn item_id(&self) -> &str {
         if let Some(ref id) = self.id {
@@ -196,12 +215,7 @@ impl TunnelItem {
     }
 
     pub fn safe_name(&self) -> String {
-        self.item_id()
-            .chars()
-            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-            .collect::<String>()
-            .trim_matches('-')
-            .to_string()
+        safe_name_for_id(self.item_id())
     }
 
     pub fn matches_query(&self, query: &str) -> bool {
@@ -220,7 +234,7 @@ impl TunnelItem {
             || self.local_bind.to_lowercase().contains(&q)
             || self.remote_bind.to_lowercase().contains(&q)
             || self.local_port.to_string().contains(&q)
-            || self.remote_port.to_string().contains(&q)
+            || self.remote_port().to_string().contains(&q)
     }
 }
 
@@ -232,6 +246,8 @@ pub struct ActiveRecord {
     pub worker_pid: u32,
     #[serde(default)]
     pub tunnel_pid: Option<u32>,
+    #[serde(default)]
+    pub is_docker: bool,
     pub status: TunnelStatus,
     #[serde(default)]
     pub updated_at: u64,
@@ -306,34 +322,63 @@ pub fn trim_log_file<P: AsRef<Path>>(path: P, max_lines: usize, keep_lines: usiz
     use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
     let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
 
-    let mut reader = BufReader::new(&file);
-    let mut lines: Vec<Vec<u8>> = Vec::new();
-    let mut buf = Vec::new();
-    while reader.read_until(b'\n', &mut buf)? > 0 {
-        lines.push(std::mem::take(&mut buf));
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        loop {
+            let ret = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if ret == 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break;
+            }
+        }
     }
 
-    if lines.len() <= max_lines {
-        return Ok(false);
+    let result = (|| -> std::io::Result<bool> {
+        let mut reader = BufReader::new(&file);
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        let mut buf = Vec::new();
+        while reader.read_until(b'\n', &mut buf)? > 0 {
+            lines.push(std::mem::take(&mut buf));
+        }
+
+        if lines.len() <= max_lines {
+            return Ok(false);
+        }
+
+        let start_idx = lines.len().saturating_sub(keep_lines);
+        let trimmed = &lines[start_idx..];
+
+        file.seek(SeekFrom::Start(0))?;
+        let mut writer = std::io::BufWriter::new(&mut file);
+        for line in trimmed {
+            writer.write_all(line)?;
+        }
+        writer.flush()?;
+        drop(writer);
+
+        let new_len = file.stream_position()?;
+        file.set_len(new_len)?;
+        file.flush()?;
+
+        Ok(true)
+    })();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
     }
 
-    let start_idx = lines.len().saturating_sub(keep_lines);
-    let trimmed = &lines[start_idx..];
-
-    file.seek(SeekFrom::Start(0))?;
-    let mut writer = std::io::BufWriter::new(file);
-    for line in trimmed {
-        writer.write_all(line)?;
-    }
-    let mut file = writer.into_inner().map_err(|e| e.into_error())?;
-
-    let new_len = file.stream_position()?;
-    file.set_len(new_len)?;
-    file.flush()?;
-
-    Ok(true)
+    result
 }
 
+#[allow(dead_code)]
 pub fn trim_all_log_files(max_lines: usize, keep_lines: usize) -> std::io::Result<usize> {
     let dir = logs_dir();
     if !dir.exists() {
@@ -359,21 +404,77 @@ pub fn current_timestamp() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+pub fn validate_signal_pid(pid: u32) -> Option<i32> {
+    if pid <= 1 {
+        return None;
+    }
+    let raw = i32::try_from(pid).ok()?;
+    if raw <= 1 { None } else { Some(raw) }
+}
+
 pub fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
+    let Some(raw) = validate_signal_pid(pid) else {
+        return false;
+    };
+    // Only treat kill(pid, 0) == 0 as alive (never treat EPERM from another user's PID or init as our worker!)
+    let res = unsafe { libc::kill(raw, 0) };
+    if res != 0 {
         return false;
     }
-    let res = unsafe { libc::kill(pid as i32, 0) };
-    if res == 0 { true } else { std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+
+    // Exclude zombie ('Z') processes so unreaped exited workers are not treated as live
+    #[cfg(unix)]
+    if pid != std::process::id()
+        && let Ok(out) = std::process::Command::new("ps").args(["-p", &pid.to_string(), "-o", "stat="]).output()
+        && out.status.success()
+    {
+        let stat = String::from_utf8_lossy(&out.stdout);
+        let trimmed = stat.trim();
+        if trimmed.is_empty() || trimmed.starts_with('Z') {
+            return false;
+        }
+    }
+
+    true
 }
 
 pub fn ensure_dirs_and_templates() -> Result<(), String> {
-    let dir = tunnel_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create directory {}: {}", dir.display(), e))?;
+    let home = std::env::var("HOME").map_err(|_| "HOME environment variable is not set".to_string())?;
+    let home_path = PathBuf::from(home.trim());
+    if home.trim().is_empty() || !home_path.is_absolute() {
+        return Err("HOME environment variable must be an absolute path".to_string());
+    }
 
-    let ldir = logs_dir();
+    let sq_dir = home_path.join(".squirrel");
+    let dir = sq_dir.join("tunnel");
+    let ldir = dir.join("logs");
+
+    for p in [&sq_dir, &dir, &ldir] {
+        if let Ok(meta) = fs::symlink_metadata(p)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!("Refusing to use symlinked tunnel directory '{}'", p.display()));
+        }
+    }
+
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create directory {}: {}", dir.display(), e))?;
     fs::create_dir_all(&ldir).map_err(|e| format!("Failed to create logs directory {}: {}", ldir.display(), e))?;
-    let _ = trim_all_log_files(MAX_LOG_LINES, TRIM_LOG_LINES);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let my_uid = unsafe { libc::getuid() };
+        for p in [&sq_dir, &dir, &ldir] {
+            let meta = fs::symlink_metadata(p).map_err(|e| format!("Failed to inspect {}: {}", p.display(), e))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!("Refusing to use non-directory or symlink '{}'", p.display()));
+            }
+            if meta.uid() != my_uid {
+                return Err(format!("Refusing to use '{}' owned by uid {} (expected {})", p.display(), meta.uid(), my_uid));
+            }
+            let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
+        }
+    }
 
     let ssh_cfg = ssh_config_path();
     if !ssh_cfg.exists() {
@@ -387,7 +488,8 @@ pub fn ensure_dirs_and_templates() -> Result<(), String> {
 #     IdentitiesOnly yes
 #     ProxyCommand /opt/homebrew/bin/cloudflared access ssh --hostname %h
 "#;
-        let _ = fs::write(&ssh_cfg, content);
+        let _ = secret_crypto::atomic_write_file(&ssh_cfg, content.as_bytes(), Some(0o600));
+    } else {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -411,12 +513,12 @@ pub fn ensure_dirs_and_templates() -> Result<(), String> {
   }
 ]
 "#;
-        let _ = fs::write(&items_file, sample_items);
+        let _ = secret_crypto::atomic_write_file(&items_file, sample_items.as_bytes(), Some(0o600));
     }
 
     let active_file = active_path();
     if !active_file.exists() {
-        let _ = fs::write(&active_file, "{}\n");
+        let _ = secret_crypto::atomic_write_file(&active_file, b"{}\n", Some(0o600));
     }
 
     Ok(())
@@ -474,9 +576,16 @@ impl FileLock {
 
         use std::os::unix::io::AsRawFd;
         let fd = file.as_raw_fd();
-        let ret = unsafe { libc::flock(fd, libc::LOCK_EX) };
-        if ret != 0 {
-            return Err(format!("Failed to acquire exclusive lock on {}: {}", path.display(), std::io::Error::last_os_error()));
+        loop {
+            let ret = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if ret == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(format!("Failed to acquire exclusive lock on {}: {}", path.display(), err));
         }
         Ok(Self { file })
     }
@@ -492,9 +601,16 @@ impl FileLock {
 
         use std::os::unix::io::AsRawFd;
         let fd = file.as_raw_fd();
-        let ret = unsafe { libc::flock(fd, libc::LOCK_SH) };
-        if ret != 0 {
-            return Err(format!("Failed to acquire shared lock on {}: {}", path.display(), std::io::Error::last_os_error()));
+        loop {
+            let ret = unsafe { libc::flock(fd, libc::LOCK_SH) };
+            if ret == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(format!("Failed to acquire shared lock on {}: {}", path.display(), err));
         }
         Ok(Self { file })
     }
@@ -524,16 +640,12 @@ impl FileLock {
 }
 
 fn load_active_unlocked() -> Result<BTreeMap<String, ActiveRecord>, String> {
-    ensure_dirs_and_templates()?;
     let path = active_path();
     if !path.exists() {
         return Ok(BTreeMap::new());
     }
 
-    let content = match fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => return Ok(BTreeMap::new()),
-    };
+    let content = fs::read_to_string(&path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
 
     let trimmed = content.trim();
     if trimmed.is_empty() {
@@ -547,23 +659,20 @@ fn load_active_unlocked() -> Result<BTreeMap<String, ActiveRecord>, String> {
         List(Vec<ActiveRecord>),
     }
 
-    let records: BTreeMap<String, ActiveRecord> = match serde_json::from_str::<ActiveFormat>(trimmed) {
-        Ok(ActiveFormat::Map(m)) => m,
-        Ok(ActiveFormat::List(l)) => l
+    match serde_json::from_str::<ActiveFormat>(trimmed) {
+        Ok(ActiveFormat::Map(m)) => Ok(m),
+        Ok(ActiveFormat::List(l)) => Ok(l
             .into_iter()
             .map(|r| {
                 let key = if !r.id.is_empty() { r.id.clone() } else { r.name.clone() };
                 (key, r)
             })
-            .collect(),
-        Err(_) => BTreeMap::new(),
-    };
-
-    Ok(records)
+            .collect()),
+        Err(e) => Err(format!("Failed to parse {}: {}", path.display(), e)),
+    }
 }
 
 fn save_active_unlocked(records: &BTreeMap<String, ActiveRecord>) -> Result<(), String> {
-    ensure_dirs_and_templates()?;
     let path = active_path();
     let mut json = serde_json::to_string_pretty(records).map_err(|e| format!("Failed to serialize active records: {}", e))?;
     json.push('\n');
@@ -575,10 +684,7 @@ fn save_active_unlocked(records: &BTreeMap<String, ActiveRecord>) -> Result<(), 
         return Ok(());
     }
 
-    let tmp_path = tunnel_dir().join(format!(".active.json.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, &json).map_err(|e| format!("Failed to write {}: {}", tmp_path.display(), e))?;
-    fs::rename(&tmp_path, &path).map_err(|e| format!("Failed to rename {} to {}: {}", tmp_path.display(), path.display(), e))?;
-    Ok(())
+    secret_crypto::atomic_write_file(&path, json.as_bytes(), Some(0o600))
 }
 
 pub fn modify_active<F, R>(f: F) -> Result<R, String>
@@ -587,7 +693,7 @@ where
 {
     ensure_dirs_and_templates()?;
     let _lock = FileLock::acquire_exclusive(&active_lock_path())?;
-    let mut records = load_active_unlocked().unwrap_or_default();
+    let mut records = load_active_unlocked()?;
     let res = f(&mut records);
     save_active_unlocked(&records)?;
     Ok(res)
@@ -595,7 +701,7 @@ where
 
 pub fn load_active() -> Result<BTreeMap<String, ActiveRecord>, String> {
     ensure_dirs_and_templates()?;
-    let _lock = FileLock::acquire_shared(&active_lock_path()).ok();
+    let _lock = FileLock::acquire_shared(&active_lock_path())?;
     load_active_unlocked()
 }
 
@@ -651,7 +757,21 @@ mod tests {
         assert_eq!(item.remote_bind, "192.168.1.10");
         assert_eq!(item.remote_port, 5432);
         assert!(item.is_ssh());
-        assert_eq!(item.safe_name(), "db-gate-main");
+        assert!(item.safe_name().starts_with("db-gate-main-"));
+        assert_ne!(safe_name_for_id("db gate main"), safe_name_for_id("db-gate-main"));
+        assert_ne!(safe_name_for_id("db/gate/main"), safe_name_for_id("db gate main"));
+        assert_eq!(safe_name_for_id("db_v3_id_stg_01"), "db_v3_id_stg_01");
+        assert!(!safe_name_for_id("../../etc/passwd").contains('/'));
+        assert!(!safe_name_for_id("../../etc/passwd").contains(".."));
+    }
+
+    #[test]
+    fn test_validate_signal_pid_rejects_dangerous_pids() {
+        assert_eq!(validate_signal_pid(0), None);
+        assert_eq!(validate_signal_pid(1), None);
+        assert_eq!(validate_signal_pid(u32::MAX), None);
+        assert_eq!(validate_signal_pid((i32::MAX as u32) + 1), None);
+        assert_eq!(validate_signal_pid(424242), Some(424242));
     }
 
     #[test]
@@ -724,6 +844,7 @@ mod tests {
                 name: "v3-db id".to_string(),
                 worker_pid: 999999,
                 tunnel_pid: Some(1000000),
+                is_docker: false,
                 status: TunnelStatus::Connected,
                 updated_at: 1728891234,
                 connected_at: Some(1728891200),
@@ -752,8 +873,9 @@ mod tests {
             ActiveRecord {
                 id: "z_tunnel".to_string(),
                 name: "z tunnel".to_string(),
-                worker_pid: 1,
+                worker_pid: 1001,
                 tunnel_pid: None,
+                is_docker: false,
                 status: TunnelStatus::Connected,
                 updated_at: 100,
                 connected_at: Some(100),
@@ -766,8 +888,9 @@ mod tests {
             ActiveRecord {
                 id: "a_tunnel".to_string(),
                 name: "a tunnel".to_string(),
-                worker_pid: 2,
+                worker_pid: 1002,
                 tunnel_pid: None,
+                is_docker: false,
                 status: TunnelStatus::Connecting,
                 updated_at: 100,
                 connected_at: None,
@@ -854,6 +977,7 @@ mod tests {
                 name: "db2 prod main".to_string(),
                 worker_pid: std::process::id(),
                 tunnel_pid: None,
+                is_docker: true,
                 status: TunnelStatus::Connected,
                 updated_at: 1000,
                 connected_at: Some(1000),

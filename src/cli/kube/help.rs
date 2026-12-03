@@ -9,7 +9,9 @@
 
 use super::{secret_crypto, var};
 use crate::{color, util};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::collections::HashMap;
+use std::process::Command;
 
 pub(super) fn print_help() {
     let commands = color::bold_green("commands:");
@@ -75,8 +77,32 @@ pub(super) fn print_two_center(items: &[(&str, String)], max_cmd_len: usize) -> 
     lines.join("\n")
 }
 
+pub(super) fn is_valid_kube_ident(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+pub(super) fn validate_kube_ident(label: &str, value: &str) {
+    if !is_valid_kube_ident(value) {
+        eprintln!("{}", color::bold_red(&format!("Error: invalid {} '{}'", label, value)));
+        std::process::exit(1);
+    }
+}
+
+fn is_valid_template_segment(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s.contains("..")
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 pub(super) fn get_working_directory() -> String {
-    std::env::current_dir().unwrap().to_string_lossy().to_string()
+    match std::env::current_dir() {
+        Ok(p) => p.to_string_lossy().to_string(),
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&format!("Error reading current working directory: {}", e)));
+            std::process::exit(1);
+        }
+    }
 }
 
 fn find_file_in_dir(dir: &str, file_name: &str) -> Option<String> {
@@ -107,6 +133,16 @@ fn format_kyml_data(content: &str) -> String {
     formatted
 }
 
+fn unquote_env_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"')) || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        return trimmed[1..trimmed.len() - 1].to_string();
+    }
+    trimmed.to_string()
+}
+
 pub(super) fn get_envs(working_dir: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let env_file = format!("{}/.env", working_dir);
@@ -118,7 +154,10 @@ pub(super) fn get_envs(working_dir: &str) -> HashMap<String, String> {
             }
             if let Some((k, v)) = trimmed.split_once('=') {
                 let key = k.trim().to_string();
-                let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                if key.is_empty() {
+                    continue;
+                }
+                let val = unquote_env_value(v);
                 map.insert(key, val);
             }
         }
@@ -170,6 +209,59 @@ fn get_kyml_os_envs() -> HashMap<String, String> {
     map
 }
 
+fn resolve_template_fallback(yml_templates: &[String], yml_version: &str, opt_val: &str) -> (String, String) {
+    // Prefer exact match before `<opt_val>-` prefix so e.g. `pv` does not collide with `pvc`
+    let prefix = format!("{}-", opt_val);
+    let yml_template = yml_templates
+        .iter()
+        .find(|t| t.as_str() == opt_val)
+        .or_else(|| yml_templates.iter().find(|t| t.starts_with(&prefix)))
+        .cloned()
+        .unwrap_or_default();
+
+    if yml_template.is_empty() || !is_valid_template_segment(&yml_template) {
+        return (String::new(), String::new());
+    }
+    if !yml_version.is_empty() && !is_valid_template_segment(yml_version) {
+        return (String::new(), String::new());
+    }
+
+    // Check SQ_CLI_TEMPLATE_DIR first if configured
+    if let Ok(tpl_dir) = std::env::var("SQ_CLI_TEMPLATE_DIR")
+        && !tpl_dir.trim().is_empty()
+    {
+        let base = std::path::Path::new(tpl_dir.trim());
+        let local_tpl = if yml_version.is_empty() {
+            base.join(format!("{}.yml", yml_template))
+        } else {
+            base.join(yml_version).join(format!("{}.yml", yml_template))
+        };
+        if local_tpl.is_file() {
+            return (local_tpl.to_string_lossy().to_string(), String::new());
+        }
+    }
+
+    let base_urls = [var::GITHUB_TEMPLATE_DIRECTORY, var::GITHUB_TEMPLATE_DIRECTORY_MAIN];
+    for base_url in base_urls {
+        let url = if yml_version.is_empty() {
+            format!("{}{}.yml", base_url, yml_template)
+        } else {
+            format!("{}{}/{}.yml", base_url, yml_version, yml_template)
+        };
+
+        if let Ok(output) = Command::new("curl").args(["-fsSL", "--connect-timeout", "5", "--max-time", "15", "--", &url]).output()
+            && output.status.success()
+        {
+            let out = String::from_utf8_lossy(&output.stdout).to_string();
+            if !out.trim().is_empty() {
+                return (String::new(), out);
+            }
+        }
+    }
+
+    (String::new(), String::new())
+}
+
 pub(super) fn get_yml_file_path(
     yml_templates: &[String],
     yml_version: &str,
@@ -178,32 +270,7 @@ pub(super) fn get_yml_file_path(
     level: usize,
 ) -> (String, String) {
     if level > var::SEARCH_FILE_MAX_LEVEL_ABOVE {
-        let mut yml_template = String::new();
-        for template in yml_templates {
-            if template == opt_val || template.starts_with(opt_val) {
-                yml_template = template.clone();
-                break;
-            }
-        }
-
-        if !yml_template.is_empty() {
-            let base_urls = [var::GITHUB_TEMPLATE_DIRECTORY, var::GITHUB_TEMPLATE_DIRECTORY_MAIN];
-            for base_url in base_urls {
-                let url = if yml_version.is_empty() {
-                    format!("{}{}.yml", base_url, yml_template)
-                } else {
-                    format!("{}{}/{}.yml", base_url, yml_version, yml_template)
-                };
-
-                let cmd = format!("curl -s {}", url);
-                let (err, out) = util::exec(&cmd, false, false);
-                if !err && !out.is_empty() && !out.starts_with("400") && !out.starts_with("403") && !out.starts_with("404") {
-                    return (String::new(), out);
-                }
-            }
-        }
-
-        return (String::new(), String::new());
+        return resolve_template_fallback(yml_templates, yml_version, opt_val);
     }
 
     let file_path = format!("{}/{}.yml", working_dir, opt_val);
@@ -225,94 +292,105 @@ pub(super) fn get_yml_file_path(
 
     let parent_dir = match std::path::Path::new(working_dir).parent() {
         Some(p) => p.to_string_lossy().to_string(),
-        None => return (String::new(), String::new()),
+        None => return resolve_template_fallback(yml_templates, yml_version, opt_val),
     };
 
     get_yml_file_path(yml_templates, yml_version, &parent_dir, opt_val, level + 1)
 }
 
-pub(super) fn replace_with_env(mut lines: String) -> String {
-    let envs = get_envs(&get_working_directory());
-    let mut keys: Vec<&String> = envs.keys().collect();
-    keys.sort_by_key(|b| std::cmp::Reverse(b.len()));
+fn replace_env_vars_in_text(lines: String, envs: &HashMap<String, String>) -> String {
+    if envs.is_empty() || !lines.contains('$') {
+        return lines;
+    }
 
-    for key in keys {
-        if let Some(val) = envs.get(key) {
-            let var1 = format!("${}", key);
-            let var2 = format!("${{{}}}", key);
-            if lines.contains(&var1) || lines.contains(&var2) || lines.contains(key.as_str()) {
-                let effective_val = if key == "KYML_SECRET_DATA" && secret_crypto::is_encrypted(val) {
-                    let decrypted = secret_crypto::prompt_and_decrypt(val, ".secret.yml");
-                    format_kyml_data(&decrypted)
-                } else if key == "KYML_SECRET_DATA" {
-                    format_kyml_data(val)
-                } else {
-                    val.clone()
-                };
+    let bytes = lines.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut cached_secret: Option<String> = None;
+    let mut i = 0;
 
-                lines = lines.replace(&var1, &effective_val);
-                lines = lines.replace(key.as_str(), &effective_val);
+    while i < len {
+        if bytes[i] == b'$' {
+            // 1. ${KEY} form
+            if i + 1 < len && bytes[i + 1] == b'{' {
+                if let Some(rel_end) = lines[i + 2..].find('}') {
+                    let key = &lines[i + 2..i + 2 + rel_end];
+                    if !key.is_empty()
+                        && !key.contains('\n')
+                        && let Some(val) = envs.get(key)
+                    {
+                        if key == "KYML_SECRET_DATA" {
+                            let resolved = cached_secret.get_or_insert_with(|| {
+                                if secret_crypto::is_encrypted(val) {
+                                    let decrypted = secret_crypto::prompt_and_decrypt(val, ".secret.yml");
+                                    format_kyml_data(&decrypted)
+                                } else {
+                                    format_kyml_data(val)
+                                }
+                            });
+                            out.push_str(resolved);
+                        } else {
+                            out.push_str(val);
+                        }
+                        i = i + 2 + rel_end + 1;
+                        continue;
+                    }
+                }
+            }
+            // 2. $KEY form (maximal ASCII identifier so $APP never clobbers $APP_PORT)
+            else if i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+                let mut end = i + 2;
+                while end < len && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                    end += 1;
+                }
+                let key = &lines[i + 1..end];
+                if let Some(val) = envs.get(key) {
+                    if key == "KYML_SECRET_DATA" {
+                        let resolved = cached_secret.get_or_insert_with(|| {
+                            if secret_crypto::is_encrypted(val) {
+                                let decrypted = secret_crypto::prompt_and_decrypt(val, ".secret.yml");
+                                format_kyml_data(&decrypted)
+                            } else {
+                                format_kyml_data(val)
+                            }
+                        });
+                        out.push_str(resolved);
+                    } else {
+                        out.push_str(val);
+                    }
+                    i = end;
+                    continue;
+                }
             }
         }
+
+        let ch = lines[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    lines
+
+    out
 }
 
-pub(super) fn replace_with_kyml_os_envs(mut lines: String) -> String {
-    let kyml_envs = get_kyml_os_envs();
-    for (key, val) in &kyml_envs {
-        let var1 = format!("${}", key);
-        let var2 = format!("${{{}}}", key);
-        if lines.contains(&var1) || lines.contains(&var2) || lines.contains(key.as_str()) {
-            let effective_val = if key == "KYML_SECRET_DATA" && secret_crypto::is_encrypted(val) {
-                let decrypted = secret_crypto::prompt_and_decrypt(val, ".secret.yml");
-                format_kyml_data(&decrypted)
-            } else if key == "KYML_SECRET_DATA" {
-                format_kyml_data(val)
-            } else {
-                val.clone()
-            };
+pub(super) fn replace_with_env(lines: String) -> String {
+    let envs = get_envs(&get_working_directory());
+    replace_env_vars_in_text(lines, &envs)
+}
 
-            lines = lines.replace(&var1, &effective_val);
-            lines = lines.replace(key.as_str(), &effective_val);
-        }
-    }
-    lines
+pub(super) fn replace_with_kyml_os_envs(lines: String) -> String {
+    let kyml_envs = get_kyml_os_envs();
+    replace_env_vars_in_text(lines, &kyml_envs)
 }
 
 pub(super) fn parse_secret_data(json: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let data_idx = match json.find("\"data\"") {
-        Some(idx) => idx,
-        None => return map,
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
+        return map;
     };
-    let rest = &json[data_idx + 6..];
-    let start_brace = match rest.find('{') {
-        Some(idx) => idx,
-        None => return map,
-    };
-    let data_content = &rest[start_brace + 1..];
-    let mut depth = 1;
-    let mut end_brace = 0;
-    for (i, c) in data_content.char_indices() {
-        if c == '{' {
-            depth += 1;
-        } else if c == '}' {
-            depth -= 1;
-            if depth == 0 {
-                end_brace = i;
-                break;
-            }
-        }
-    }
-
-    let inner = &data_content[..end_brace];
-    for part in inner.split(',') {
-        if let Some((k, v)) = part.split_once(':') {
-            let key = k.trim().trim_matches('"').trim();
-            let val = v.trim().trim_matches('"').trim();
-            if !key.is_empty() && !val.is_empty() {
-                map.insert(key.to_string(), val.to_string());
+    if let Some(obj) = val.get("data").and_then(|d| d.as_object()) {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                map.insert(k.clone(), s.to_string());
             }
         }
     }
@@ -320,28 +398,8 @@ pub(super) fn parse_secret_data(json: &str) -> HashMap<String, String> {
 }
 
 pub(super) fn base64_decode(input: &str) -> Vec<u8> {
-    let input = input.trim().trim_end_matches('=');
-    let mut buffer = Vec::new();
-    let mut bits = 0u32;
-    let mut count = 0;
-
-    for b in input.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => continue,
-        };
-        bits = (bits << 6) | (val as u32);
-        count += 6;
-        if count >= 8 {
-            count -= 8;
-            buffer.push((bits >> count) as u8);
-        }
-    }
-    buffer
+    let compact: String = input.chars().filter(|c| !c.is_whitespace()).collect();
+    BASE64.decode(&compact).unwrap_or_default()
 }
 
 struct Directive {
@@ -476,35 +534,71 @@ fn get_indent(line: &str) -> usize {
     count
 }
 
-pub(super) fn exec_kube_secret_diff(local_yaml: &str, cloud_sdk_container: &str) {
+fn strip_indent_cols(line: &str, target_cols: usize) -> &str {
+    let mut cols = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        if cols >= target_cols {
+            return &line[byte_idx..];
+        }
+        match ch {
+            ' ' => cols += 1,
+            '\t' => cols += 4,
+            _ => return &line[byte_idx..],
+        }
+    }
+    ""
+}
+
+pub(super) fn exec_kube_secret_diff(local_yaml: &str, cli_app_name: &str, cli_namespace: &str, cloud_sdk_container: &str) {
     let local_map = parse_yaml_secret_map(local_yaml);
 
-    let mut app_name = String::new();
-    let mut namespace = String::new();
+    let mut app_name = cli_app_name.to_string();
+    let mut namespace = cli_namespace.to_string();
 
-    let envs = get_envs(&get_working_directory());
-    if let Some(app) = envs.get("KYML_APP_NAME") {
-        app_name = app.clone();
-    }
-    if let Some(ns) = envs.get("KYML_NAMESPACE") {
-        namespace = ns.clone();
+    if app_name.is_empty() || namespace.is_empty() {
+        let envs = get_envs(&get_working_directory());
+        if app_name.is_empty()
+            && let Some(app) = envs.get("KYML_APP_NAME")
+        {
+            app_name = app.clone();
+        }
+        if namespace.is_empty()
+            && let Some(ns) = envs.get("KYML_NAMESPACE")
+        {
+            namespace = ns.clone();
+        }
     }
 
     if app_name.is_empty() || namespace.is_empty() {
+        let mut in_metadata = false;
         for line in local_yaml.lines() {
             let t = line.trim();
-            if t.starts_with("name:") && app_name.is_empty() {
-                app_name = t.split_once(':').map(|(_, v)| v.trim().trim_matches('"').to_string()).unwrap_or_default();
-            } else if t.starts_with("namespace:") && namespace.is_empty() {
-                namespace = t.split_once(':').map(|(_, v)| v.trim().trim_matches('"').to_string()).unwrap_or_default();
+            if t == "metadata:" {
+                in_metadata = true;
+                continue;
+            }
+            if in_metadata && !t.is_empty() && !line.starts_with(' ') && !line.starts_with('\t') {
+                in_metadata = false;
+            }
+            if in_metadata {
+                if t.starts_with("name:") && app_name.is_empty() {
+                    app_name = t.split_once(':').map(|(_, v)| unquote_env_value(v)).unwrap_or_default();
+                } else if t.starts_with("namespace:") && namespace.is_empty() {
+                    namespace = t.split_once(':').map(|(_, v)| unquote_env_value(v)).unwrap_or_default();
+                }
             }
         }
     }
 
+    validate_kube_ident("secret name", &app_name);
+    if !namespace.is_empty() {
+        validate_kube_ident("namespace", &namespace);
+    }
+
     let script = if namespace.is_empty() {
-        format!("kubectl get secret {} -o json", app_name)
+        format!("kubectl get secret {} -o json", util::shell_single_quote(&app_name))
     } else {
-        format!("kubectl get secret {} -n {} -o json", app_name, namespace)
+        format!("kubectl get secret {} -n {} -o json", util::shell_single_quote(&app_name), util::shell_single_quote(&namespace))
     };
 
     let (err, out) = util::exec_kube(&script, cloud_sdk_container, false, false);
@@ -555,6 +649,10 @@ pub(super) fn exec_kube_secret_diff(local_yaml: &str, cloud_sdk_container: &str)
                 let c_lines: Vec<&str> = cluster_text.lines().collect();
                 let l_lines: Vec<&str> = local_text.lines().collect();
                 let ops = compute_line_diff(&c_lines, &l_lines);
+                let has_diff = ops.iter().any(|op| !matches!(op, DiffOp::Equal(_)));
+                if !has_diff {
+                    continue;
+                }
 
                 let mut lines = vec![color::bold_red(&key)];
                 for op in ops {
@@ -604,11 +702,12 @@ pub(super) fn parse_yaml_secret_map(yaml_content: &str) -> HashMap<String, Strin
                 }
 
                 if let Some((k, v)) = curr_trim.split_once(':') {
-                    let key = k.trim().trim_matches('"').trim_matches('\'').to_string();
+                    let key = unquote_env_value(k);
                     let val_str = v.trim();
 
                     if val_str == "|" || val_str == "|-" || val_str == ">" || val_str == ">-" {
                         let key_indent = curr_indent;
+                        let strip_trailing_nl = val_str.ends_with('-');
                         i += 1;
                         let mut block_lines = Vec::new();
                         let mut block_indent = None;
@@ -628,16 +727,23 @@ pub(super) fn parse_yaml_secret_map(yaml_content: &str) -> HashMap<String, Strin
                                 block_indent = Some(b_indent);
                             }
                             let b_indent_val = block_indent.unwrap();
-                            let content_line = if b_line.len() >= b_indent_val { &b_line[b_indent_val..] } else { b_line.trim() };
+                            let content_line = strip_indent_cols(b_line, b_indent_val);
                             block_lines.push(content_line);
                             i += 1;
                         }
 
-                        let text = block_lines.join("\n");
+                        // Trim trailing blank lines for standard YAML clip/strip chomping
+                        while block_lines.last().is_some_and(|l| l.is_empty()) {
+                            block_lines.pop();
+                        }
+                        let mut text = block_lines.join("\n");
+                        if !strip_trailing_nl && !text.is_empty() {
+                            text.push('\n');
+                        }
                         map.insert(key, text);
                         continue;
                     } else {
-                        let clean_val = val_str.trim_matches('"').trim_matches('\'').to_string();
+                        let clean_val = unquote_env_value(val_str);
                         map.insert(key, clean_val);
                         i += 1;
                         continue;
@@ -727,4 +833,67 @@ fn compute_line_diff<'a>(before: &[&'a str], after: &[&'a str]) -> Vec<DiffOp<'a
 
     ops.reverse();
     ops
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_replace_env_vars_single_pass_no_secret_corruption() {
+        let mut envs = HashMap::new();
+        envs.insert("APP".to_string(), "billing".to_string());
+        envs.insert("SECRET".to_string(), "p@ss$APP/123".to_string());
+        envs.insert("KYML_NAMESPACE".to_string(), "prod".to_string());
+
+        let template = "name: ${APP}\nns: $KYML_NAMESPACE\nkeep_bare: APP\nkeep_longer: $APP_PORT\nval: $SECRET\nutf8: café\n";
+        let rendered = replace_env_vars_in_text(template.to_string(), &envs);
+        assert_eq!(rendered, "name: billing\nns: prod\nkeep_bare: APP\nkeep_longer: $APP_PORT\nval: p@ss$APP/123\nutf8: café\n");
+    }
+
+    #[test]
+    fn test_parse_secret_data_ignores_last_applied_annotation() {
+        let json = r#"{
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": "my-app",
+                "annotations": {
+                    "kubectl.kubernetes.io/last-applied-configuration": "{\"data\":{\"STALE\":\"c3RhbGU=\"}}"
+                }
+            },
+            "data": {
+                "DB_PASS": "c2VjcmV0",
+                "API_KEY": "a2V5MTIz"
+            }
+        }"#;
+        let data = parse_secret_data(json);
+        assert_eq!(data.len(), 2);
+        assert_eq!(data.get("DB_PASS").map(String::as_str), Some("c2VjcmV0"));
+        assert_eq!(data.get("API_KEY").map(String::as_str), Some("a2V5MTIz"));
+        assert!(!data.contains_key("STALE"));
+    }
+
+    #[test]
+    fn test_parse_yaml_secret_map_utf8_tabs_and_chomping() {
+        let yaml = "apiVersion: v1\nkind: Secret\nstringData:\n\tUTF8_KEY: \"café-🔑\"\n  BLOCK_KEEP: |\n\t\tline1-é\n\t\tline2\n  BLOCK_STRIP: |-\n    exact-no-nl\n";
+        let map = parse_yaml_secret_map(yaml);
+        assert_eq!(map.get("UTF8_KEY").map(String::as_str), Some("café-🔑"));
+        assert_eq!(map.get("BLOCK_KEEP").map(String::as_str), Some("line1-é\nline2\n"));
+        assert_eq!(map.get("BLOCK_STRIP").map(String::as_str), Some("exact-no-nl"));
+    }
+
+    #[test]
+    fn test_kube_ident_and_template_segment_validation() {
+        assert!(is_valid_kube_ident("my-app_01.prod"));
+        assert!(!is_valid_kube_ident(""));
+        assert!(!is_valid_kube_ident("-evil"));
+        assert!(!is_valid_kube_ident("app;rm -rf /"));
+        assert!(!is_valid_kube_ident("app$(id)"));
+
+        assert!(is_valid_template_segment("svc-rest"));
+        assert!(!is_valid_template_segment("../etc/passwd"));
+        assert!(!is_valid_template_segment("a/b"));
+        assert!(!is_valid_template_segment("-flag"));
+    }
 }

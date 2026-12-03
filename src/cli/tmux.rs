@@ -16,11 +16,13 @@ enum TmuxAction {
     Help,
     Shortcuts,
     ListInteractive { control_mode: bool },
+    CreateOrAttach { session: String, control_mode: bool, extra_args: Vec<String> },
     Exec { tmux_args: Vec<String>, require_inside_tmux: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TmuxSession {
+    id: String,
     name: String,
     windows: usize,
     attached: bool,
@@ -31,6 +33,9 @@ pub fn run(args: &[String]) {
         TmuxAction::Help => print_help(),
         TmuxAction::Shortcuts => print_shortcuts(),
         TmuxAction::ListInteractive { control_mode } => run_interactive_ls(control_mode),
+        TmuxAction::CreateOrAttach { session, control_mode, extra_args } => {
+            exec_create_or_attach(&session, control_mode, &extra_args);
+        }
         TmuxAction::Exec { tmux_args, require_inside_tmux } => {
             if require_inside_tmux && !is_inside_tmux() {
                 eprintln!("tmux: not currently inside a tmux session.");
@@ -43,6 +48,15 @@ pub fn run(args: &[String]) {
 
 fn is_inside_tmux() -> bool {
     std::env::var("TMUX").is_ok_and(|v| !v.is_empty())
+}
+
+fn is_known_tmux_flag(arg: &str) -> bool {
+    // Common single-dash tmux client flags that must pass through untouched rather than being treated as `-<session>` kill shortcuts
+    matches!(arg, "-CC" | "-C" | "-2" | "-8" | "-D" | "-l" | "-N" | "-u" | "-v" | "-V")
+        || arg.starts_with("-L")
+        || arg.starts_with("-S")
+        || arg.starts_with("-f")
+        || arg.starts_with("-T")
 }
 
 fn resolve_tmux_action(args: &[String]) -> TmuxAction {
@@ -68,32 +82,38 @@ fn resolve_tmux_action(args: &[String]) -> TmuxAction {
         }
     }
 
+    // Bare '+' or '++' is invalid — show help rather than creating a session named "+"
+    if first == "+" || first == "++" {
+        return TmuxAction::Help;
+    }
+
     // ++{session_name} -> create or attach in control mode (-CC)
     if let Some(session) = first.strip_prefix("++")
         && !session.is_empty()
     {
-        let mut out = vec!["-CC".into(), "new-session".into(), "-A".into(), "-s".into(), session.to_string()];
-        out.extend_from_slice(rest);
-        return TmuxAction::Exec { tmux_args: out, require_inside_tmux: false };
+        return TmuxAction::CreateOrAttach { session: session.to_string(), control_mode: true, extra_args: rest.to_vec() };
     }
 
     // +{session_name} -> create or attach
     if let Some(session) = first.strip_prefix('+')
         && !session.is_empty()
     {
-        let mut out = vec!["new-session".into(), "-A".into(), "-s".into(), session.to_string()];
-        out.extend_from_slice(rest);
-        return TmuxAction::Exec { tmux_args: out, require_inside_tmux: false };
+        return TmuxAction::CreateOrAttach { session: session.to_string(), control_mode: false, extra_args: rest.to_vec() };
     }
 
-    // . -> detach from current session
+    // . -> detach from current session (forwarding any extra flags like -s/-a)
     if first == "." {
-        return TmuxAction::Exec { tmux_args: vec!["detach-client".into()], require_inside_tmux: true };
+        let mut out = vec!["detach-client".into()];
+        out.extend_from_slice(rest);
+        return TmuxAction::Exec { tmux_args: out, require_inside_tmux: !rest.iter().any(|a| a == "-t" || a == "-s") };
     }
 
-    // - or --kill -> kill current session
+    // - or --kill -> kill current session (or targeted session if -t is supplied)
     if first == "-" || first == "--kill" {
-        return TmuxAction::Exec { tmux_args: vec!["kill-session".into()], require_inside_tmux: true };
+        let mut out = vec!["kill-session".into()];
+        out.extend_from_slice(rest);
+        let has_explicit_target = rest.iter().any(|a| a == "-t" || a.starts_with("-t"));
+        return TmuxAction::Exec { tmux_args: out, require_inside_tmux: !has_explicit_target };
     }
 
     // --split-[btlr] or --s[btlr] -> split pane
@@ -116,26 +136,23 @@ fn resolve_tmux_action(args: &[String]) -> TmuxAction {
         return TmuxAction::Exec { tmux_args: out, require_inside_tmux: true };
     }
 
-    // --w{num} or --h{num} -> resize pane percentage
-    if let Some(flag) = first.strip_prefix("--")
-        && flag.len() >= 2
+    // --w{num} or --h{num} -> resize pane percentage (UTF-8 safe prefix check)
+    if let Some((dim_flag, pct)) = first.strip_prefix("--w").map(|p| ("-x", p)).or_else(|| first.strip_prefix("--h").map(|p| ("-y", p)))
+        && !pct.is_empty()
+        && pct.chars().all(|c| c.is_ascii_digit())
     {
-        let axis = flag.as_bytes()[0] as char;
-        let pct = &flag[1..];
-        if (axis == 'w' || axis == 'h') && pct.chars().all(|c| c.is_ascii_digit()) {
-            let dim_flag = if axis == 'w' { "-x" } else { "-y" };
-            let mut out = vec!["resize-pane".into(), dim_flag.into(), format!("{}%", pct)];
-            out.extend_from_slice(rest);
-            return TmuxAction::Exec { tmux_args: out, require_inside_tmux: true };
-        }
+        let mut out = vec!["resize-pane".into(), dim_flag.into(), format!("{}%", pct)];
+        out.extend_from_slice(rest);
+        return TmuxAction::Exec { tmux_args: out, require_inside_tmux: true };
     }
 
-    // -{session_name} (2+ chars after '-', and not starting with '--') -> kill specific session
+    // -{session_name} (2+ chars after '-', not '--', and not a known tmux client flag) -> exact-match kill-session
     if let Some(session) = first.strip_prefix('-')
         && !first.starts_with("--")
-        && session.len() >= 2
+        && !is_known_tmux_flag(first)
+        && session.chars().count() >= 2
     {
-        let mut out = vec!["kill-session".into(), "-t".into(), session.to_string()];
+        let mut out = vec!["kill-session".into(), "-t".into(), format!("={}", session)];
         out.extend_from_slice(rest);
         return TmuxAction::Exec { tmux_args: out, require_inside_tmux: false };
     }
@@ -144,51 +161,103 @@ fn resolve_tmux_action(args: &[String]) -> TmuxAction {
     TmuxAction::Exec { tmux_args: args.to_vec(), require_inside_tmux: false }
 }
 
+fn exec_create_or_attach(session: &str, control_mode: bool, extra_args: &[String]) {
+    if is_inside_tmux() && !control_mode {
+        let exact = format!("={}", session);
+        let exists = Command::new("tmux")
+            .args(["has-session", "-t", &exact])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !exists {
+            let mut create_args = vec!["new-session".to_string(), "-d".to_string(), "-s".to_string(), session.to_string()];
+            create_args.extend_from_slice(extra_args);
+            exec_tmux(&create_args);
+        }
+        exec_tmux(&["switch-client".to_string(), "-t".to_string(), exact]);
+        return;
+    }
+
+    let mut out = Vec::new();
+    if control_mode {
+        out.push("-CC".to_string());
+    }
+    out.extend(["new-session".to_string(), "-A".to_string(), "-s".to_string(), session.to_string()]);
+    out.extend_from_slice(extra_args);
+    exec_tmux(&out);
+}
+
+fn sanitize_display(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 fn parse_sessions(output: &str) -> Vec<TmuxSession> {
     output
         .lines()
         .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+            let line = line.trim_end_matches('\r');
+            if line.trim().is_empty() {
                 return None;
             }
-            let mut cols = trimmed.split('\t');
-            let name = cols.next()?.trim().to_string();
-            if name.is_empty() {
-                return None;
+            let mut cols = line.splitn(4, '\t');
+            let first = cols.next()?;
+            let second = cols.next()?;
+            let third = cols.next()?;
+            if let Some(fourth) = cols.next() {
+                // New format: id \t windows \t attached \t name
+                let id = first.trim().to_string();
+                let name = fourth.to_string();
+                if id.is_empty() || name.is_empty() {
+                    return None;
+                }
+                let windows = second.trim().parse::<usize>().unwrap_or(1);
+                let attached = third.trim().parse::<usize>().unwrap_or(0) > 0;
+                Some(TmuxSession { id, name, windows, attached })
+            } else {
+                // Legacy/test format: name \t windows \t attached
+                let name = first.to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                let windows = second.trim().parse::<usize>().unwrap_or(1);
+                let attached = third.trim().parse::<usize>().unwrap_or(0) > 0;
+                let id = format!("={}", name);
+                Some(TmuxSession { id, name, windows, attached })
             }
-            let windows = cols.next().and_then(|w| w.trim().parse::<usize>().ok()).unwrap_or(1);
-            let attached = cols.next().and_then(|a| a.trim().parse::<usize>().ok()).unwrap_or(0) > 0;
-            Some(TmuxSession { name, windows, attached })
         })
         .collect()
 }
 
 fn format_sessions_for_fzf(sessions: &[TmuxSession]) -> String {
-    let max_name = sessions.iter().map(|s| s.name.len()).max().unwrap_or(8);
+    let safe_names: Vec<String> = sessions.iter().map(|s| sanitize_display(&s.name)).collect();
+    let max_name = safe_names.iter().map(|n| n.chars().count()).max().unwrap_or(8);
     let mut out = String::new();
-    for s in sessions {
-        let pad = " ".repeat(max_name - s.name.len() + 3);
+    for (s, safe_name) in sessions.iter().zip(safe_names.iter()) {
+        let pad = " ".repeat(max_name.saturating_sub(safe_name.chars().count()) + 3);
         let win_label = if s.windows == 1 { "1 window ".to_string() } else { format!("{} windows", s.windows) };
         let status = if s.attached { color::green("(attached)") } else { color::gray("(detached)") };
-        out.push_str(&format!("{}\t\x1b[97m{}\x1b[0m{}{}  {}\n", s.name, s.name, pad, color::cyan(&win_label), status));
+        out.push_str(&format!("{}\t\x1b[97m{}\x1b[0m{}{}  {}\n", s.id, safe_name, pad, color::cyan(&win_label), status));
     }
     out
 }
 
 fn run_interactive_ls(control_mode: bool) {
-    let output =
-        match Command::new("tmux").args(["list-sessions", "-F", "#{session_name}\t#{session_windows}\t#{session_attached}"]).output() {
-            Ok(o) => o,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("{}", color::bold_red("Error: tmux is not installed. Run 'sq prereq' for install instructions."));
-                std::process::exit(1);
-            }
-            Err(e) => {
-                eprintln!("{}", color::bold_red(&format!("Error running tmux: {}", e)));
-                std::process::exit(1);
-            }
-        };
+    let output = match Command::new("tmux")
+        .args(["list-sessions", "-F", "#{session_id}\t#{session_windows}\t#{session_attached}\t#{session_name}"])
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("{}", color::bold_red("Error: tmux is not installed. Run 'sq prereq' for install instructions."));
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&format!("Error running tmux: {}", e)));
+            std::process::exit(1);
+        }
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -211,7 +280,8 @@ fn run_interactive_ls(control_mode: bool) {
     let fzf_input = format_sessions_for_fzf(&sessions);
 
     let mut cmd = Command::new("fzf");
-    cmd.arg("--ansi")
+    cmd.env("SHELL", "/bin/sh")
+        .arg("--ansi")
         .arg("--no-sort")
         .arg("--layout=reverse")
         .arg("--height=~50%")
@@ -256,17 +326,17 @@ fn run_interactive_ls(control_mode: bool) {
     }
 
     let selected = String::from_utf8_lossy(&sel_out.stdout);
-    let session_name = selected.trim_end_matches(['\r', '\n']).split('\t').next().unwrap_or("").trim();
-    if session_name.is_empty() {
+    let session_target = selected.trim_end_matches(['\r', '\n']).split('\t').next().unwrap_or("").trim();
+    if session_target.is_empty() {
         return;
     }
 
     let attach_args: Vec<String> = if is_inside_tmux() {
-        vec!["switch-client".into(), "-t".into(), session_name.to_string()]
+        vec!["switch-client".into(), "-t".into(), session_target.to_string()]
     } else if control_mode {
-        vec!["-CC".into(), "attach-session".into(), "-t".into(), session_name.to_string()]
+        vec!["-CC".into(), "attach-session".into(), "-t".into(), session_target.to_string()]
     } else {
-        vec!["attach-session".into(), "-t".into(), session_name.to_string()]
+        vec!["attach-session".into(), "-t".into(), session_target.to_string()]
     };
 
     exec_tmux(&attach_args);
@@ -378,7 +448,7 @@ usage: sq tmux <shortcut | tmux-args...>
   -s, --shortcuts      show tmux keyboard shortcut cheatsheet (Ctrl+b ...)
   ++<session>          create or attach to session in control mode (-CC)
   +<session>           create or attach to session
-  -<session>           kill specific session by name (2+ chars)
+  -<session>           kill specific session by exact name (2+ chars)
   .                    detach from current session (leave running)
   -, --kill            terminate (kill) current session
   --split-b, --sb      split new pane to bottom
@@ -405,25 +475,36 @@ mod tests {
     fn test_resolve_tmux_shortcuts() {
         assert_eq!(resolve_tmux_action(&[]), TmuxAction::Help);
         assert_eq!(resolve_tmux_action(&s(&["--help"])), TmuxAction::Help);
+        assert_eq!(resolve_tmux_action(&s(&["+"])), TmuxAction::Help);
+        assert_eq!(resolve_tmux_action(&s(&["++"])), TmuxAction::Help);
         assert_eq!(resolve_tmux_action(&s(&["-s"])), TmuxAction::Shortcuts);
         assert_eq!(resolve_tmux_action(&s(&["--shortcuts"])), TmuxAction::Shortcuts);
         assert_eq!(resolve_tmux_action(&s(&["ls"])), TmuxAction::ListInteractive { control_mode: false });
         assert_eq!(resolve_tmux_action(&s(&["ls", "-CC"])), TmuxAction::ListInteractive { control_mode: true });
         assert_eq!(
             resolve_tmux_action(&s(&["++work"])),
-            TmuxAction::Exec { tmux_args: s(&["-CC", "new-session", "-A", "-s", "work"]), require_inside_tmux: false }
+            TmuxAction::CreateOrAttach { session: "work".into(), control_mode: true, extra_args: vec![] }
         );
         assert_eq!(
             resolve_tmux_action(&s(&["+dev"])),
-            TmuxAction::Exec { tmux_args: s(&["new-session", "-A", "-s", "dev"]), require_inside_tmux: false }
+            TmuxAction::CreateOrAttach { session: "dev".into(), control_mode: false, extra_args: vec![] }
         );
         assert_eq!(
             resolve_tmux_action(&s(&["-dev"])),
-            TmuxAction::Exec { tmux_args: s(&["kill-session", "-t", "dev"]), require_inside_tmux: false }
+            TmuxAction::Exec { tmux_args: s(&["kill-session", "-t", "=dev"]), require_inside_tmux: false }
         );
+        // Standard tmux flags like -CC / -Lmysock must NOT be hijacked as kill-session
+        assert_eq!(resolve_tmux_action(&s(&["-CC"])), TmuxAction::Exec { tmux_args: s(&["-CC"]), require_inside_tmux: false });
+        assert_eq!(resolve_tmux_action(&s(&["-Lmysock"])), TmuxAction::Exec { tmux_args: s(&["-Lmysock"]), require_inside_tmux: false });
+        // Non-ASCII `--é` must never panic
+        assert_eq!(resolve_tmux_action(&s(&["--é"])), TmuxAction::Exec { tmux_args: s(&["--é"]), require_inside_tmux: false });
         assert_eq!(resolve_tmux_action(&s(&["."])), TmuxAction::Exec { tmux_args: s(&["detach-client"]), require_inside_tmux: true });
         assert_eq!(resolve_tmux_action(&s(&["-"])), TmuxAction::Exec { tmux_args: s(&["kill-session"]), require_inside_tmux: true });
         assert_eq!(resolve_tmux_action(&s(&["--kill"])), TmuxAction::Exec { tmux_args: s(&["kill-session"]), require_inside_tmux: true });
+        assert_eq!(
+            resolve_tmux_action(&s(&["--kill", "-t", "other"])),
+            TmuxAction::Exec { tmux_args: s(&["kill-session", "-t", "other"]), require_inside_tmux: false }
+        );
         assert_eq!(
             resolve_tmux_action(&s(&["--sb"])),
             TmuxAction::Exec { tmux_args: s(&["split-window", "-v"]), require_inside_tmux: true }
@@ -453,13 +534,13 @@ mod tests {
 
     #[test]
     fn test_parse_sessions() {
-        let sample = "work\t3\t1\ndev\t1\t0\n";
+        let sample = "$0\t3\t1\twork\n$1\t1\t0\tdev\n";
         let parsed = parse_sessions(sample);
         assert_eq!(
             parsed,
             vec![
-                TmuxSession { name: "work".to_string(), windows: 3, attached: true },
-                TmuxSession { name: "dev".to_string(), windows: 1, attached: false },
+                TmuxSession { id: "$0".to_string(), name: "work".to_string(), windows: 3, attached: true },
+                TmuxSession { id: "$1".to_string(), name: "dev".to_string(), windows: 1, attached: false },
             ]
         );
     }

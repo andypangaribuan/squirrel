@@ -8,11 +8,11 @@
  */
 
 use crate::{color, util};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io::IsTerminal;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const RESET: &str = "\x1b[0m";
@@ -42,46 +42,56 @@ pub fn run(args: &[String]) {
         } else if arg == "--size" {
             calc_size = true;
         } else if let Some(rest) = arg.strip_prefix("--d") {
-            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-                max_depth = rest.parse::<usize>().unwrap_or(1);
-            } else {
-                eprintln!("ls: invalid depth option '{}' (expected --d<number>, e.g. --d2)", arg);
-                std::process::exit(1);
+            match rest.parse::<usize>() {
+                Ok(n) if n >= 1 => max_depth = n,
+                _ => {
+                    eprintln!("ls: invalid depth option '{}' (expected --d<number>, e.g. --d2)", arg);
+                    std::process::exit(1);
+                }
             }
+        } else if arg.starts_with('-') {
+            eprintln!("ls: unknown option '{}'\nrun 'sq ls --help' for usage", arg);
+            std::process::exit(1);
         } else if !has_positional {
             target = arg.clone();
             has_positional = true;
+        } else {
+            eprintln!("ls: unexpected extra argument '{}'", arg);
+            std::process::exit(1);
         }
-    }
-
-    if max_depth < 1 {
-        max_depth = 1;
     }
 
     let target_path = Path::new(&target);
     let target_lstat = match fs::symlink_metadata(target_path) {
         Ok(m) => m,
-        Err(_) => {
-            eprintln!("ls: cannot access '{}': No such file or directory", target);
+        Err(e) => {
+            eprintln!("ls: cannot access '{}': {}", target, e);
             std::process::exit(1);
         }
     };
 
+    // Follow top-level symlink if it points to a directory (e.g. /tmp -> /private/tmp on macOS)
+    let is_root_dir = target_path.is_dir();
     let use_color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
 
-    let display_path = if target_path.is_dir() {
+    let display_path = if is_root_dir {
         let abs = fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
-        let abs_str = abs.to_string_lossy().to_string();
-        if let Ok(home) = std::env::var("HOME")
-            && !home.is_empty()
-            && let Some(stripped) = abs_str.strip_prefix(&home)
-        {
-            if stripped.is_empty() || stripped.starts_with('/') { format!("~{}", stripped) } else { abs_str }
+        let abs_str = sanitize_display(&abs.to_string_lossy());
+        if let Ok(home) = std::env::var("HOME") {
+            let home_trimmed = home.trim_end_matches('/');
+            if !home_trimmed.is_empty()
+                && let Some(stripped) = abs_str.strip_prefix(home_trimmed)
+                && (stripped.is_empty() || stripped.starts_with('/'))
+            {
+                format!("~{}", stripped)
+            } else {
+                abs_str
+            }
         } else {
             abs_str
         }
     } else {
-        target.clone()
+        sanitize_display(&target)
     };
 
     let mut ctx = WalkContext {
@@ -93,13 +103,17 @@ pub fn run(args: &[String]) {
         dir_count: 0,
         file_count: 0,
         total_bytes: 0,
+        root_failed: false,
     };
 
-    if target_path.is_dir() && !target_lstat.file_type().is_symlink() {
+    if is_root_dir {
         if calc_size {
-            ctx.total_bytes = ctx.get_dir_size(target_path);
+            ctx.total_bytes = ctx.get_dir_size(target_path, 0);
         }
         ctx.walk_dir(target_path, 1, "");
+        if ctx.root_failed {
+            std::process::exit(1);
+        }
         if calc_size && let Some(&cached) = ctx.dir_size_cache.get(target_path) {
             ctx.total_bytes = cached;
         }
@@ -142,41 +156,106 @@ struct WalkContext {
     dir_count: usize,
     file_count: usize,
     total_bytes: u64,
+    root_failed: bool,
 }
 
 impl WalkContext {
-    fn get_dir_size(&mut self, path: &Path) -> u64 {
-        if let Some(&cached) = self.dir_size_cache.get(path) {
+    /// Iterative post-order directory size calculation: closes each ReadDir immediately (zero FD exhaustion)
+    /// and tracks visited (dev, ino) pairs on Unix to avoid bind-mount loops and hardlink double-counting.
+    fn get_dir_size(&mut self, root: &Path, root_depth: usize) -> u64 {
+        if let Some(&cached) = self.dir_size_cache.get(root) {
             return cached;
         }
-        let mut total: u64 = 0;
-        if let Ok(entries) = fs::read_dir(path) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&p) else {
-                    continue;
-                };
-                if meta.file_type().is_dir() {
-                    total = total.saturating_add(self.get_dir_size(&p));
-                } else {
-                    total = total.saturating_add(meta.len());
+
+        enum Frame {
+            Enter(PathBuf, usize),
+            Exit(PathBuf, usize, Vec<PathBuf>, u64),
+        }
+
+        #[cfg(unix)]
+        let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
+        #[cfg(unix)]
+        let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+
+        let mut local_sizes: HashMap<PathBuf, u64> = HashMap::new();
+        let mut stack: Vec<Frame> = vec![Frame::Enter(root.to_path_buf(), root_depth)];
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(dir, depth) => {
+                    if let Some(&cached) = self.dir_size_cache.get(&dir) {
+                        local_sizes.insert(dir, cached);
+                        continue;
+                    }
+                    #[cfg(unix)]
+                    if let Ok(meta) = fs::metadata(&dir)
+                        && !visited_dirs.insert((meta.dev(), meta.ino()))
+                    {
+                        local_sizes.insert(dir, 0);
+                        continue;
+                    }
+
+                    let mut direct_bytes: u64 = 0;
+                    let mut child_dirs: Vec<PathBuf> = Vec::new();
+
+                    if let Ok(entries) = fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            let Ok(meta) = fs::symlink_metadata(&p) else {
+                                continue;
+                            };
+                            if meta.file_type().is_dir() {
+                                child_dirs.push(p);
+                            } else {
+                                #[cfg(unix)]
+                                if meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino())) {
+                                    continue;
+                                }
+                                direct_bytes = direct_bytes.saturating_add(meta.len());
+                            }
+                        }
+                    }
+
+                    // Drop ReadDir before descending into children
+                    let children_for_exit = child_dirs.clone();
+                    stack.push(Frame::Exit(dir, depth, children_for_exit, direct_bytes));
+                    for child in child_dirs {
+                        stack.push(Frame::Enter(child, depth + 1));
+                    }
+                }
+                Frame::Exit(dir, depth, child_dirs, direct_bytes) => {
+                    let mut total = direct_bytes;
+                    for child in child_dirs {
+                        let csz = local_sizes.remove(&child).or_else(|| self.dir_size_cache.get(&child).copied()).unwrap_or(0);
+                        total = total.saturating_add(csz);
+                    }
+                    if depth <= self.max_depth {
+                        self.dir_size_cache.insert(dir.clone(), total);
+                    }
+                    local_sizes.insert(dir, total);
                 }
             }
         }
-        self.dir_size_cache.insert(path.to_path_buf(), total);
-        total
+
+        local_sizes.get(root).copied().or_else(|| self.dir_size_cache.get(root).copied()).unwrap_or(0)
     }
 
     fn walk_dir(&mut self, dir_path: &Path, depth: usize, prefix: &str) {
         let entries = match fs::read_dir(dir_path) {
             Ok(rd) => rd,
-            Err(_) => {
-                let connector = if depth > 1 { "└── " } else { "" };
+            Err(e) => {
+                if depth == 1 {
+                    eprintln!("ls: cannot open directory '{}': {}", dir_path.display(), e);
+                    self.root_failed = true;
+                    return;
+                }
+                let connector = "└── ";
                 let dash = paint(LIGHT_GRAY, &format!("{:>8}", "-"), self.use_color);
+                let reason = format!("({})", e.kind());
                 let msg = format!(
                     "{}{}",
                     paint(LIGHT_GRAY, &format!("{}{}", prefix, connector), self.use_color),
-                    paint(LIGHT_GRAY, "(permission denied)", self.use_color)
+                    paint(LIGHT_GRAY, &reason, self.use_color)
                 );
                 self.rows.push((dash, msg));
                 return;
@@ -199,8 +278,8 @@ impl WalkContext {
             }
         }
 
-        dirs.sort_by_key(|(name, _, _)| name.to_lowercase());
-        files.sort_by_key(|(name, _, _)| name.to_lowercase());
+        dirs.sort_by_cached_key(|(name, _, _)| (name.to_lowercase(), name.clone()));
+        files.sort_by_cached_key(|(name, _, _)| (name.to_lowercase(), name.clone()));
 
         let mut ordered = dirs;
         ordered.extend(files);
@@ -213,7 +292,7 @@ impl WalkContext {
             let sz_str = if is_dir {
                 self.dir_count += 1;
                 if self.calc_size {
-                    let dsz = self.get_dir_size(&path);
+                    let dsz = self.get_dir_size(&path, depth);
                     format_size(dsz, self.use_color)
                 } else {
                     paint(LIGHT_GRAY, &format!("{:>8}", "-"), self.use_color)
@@ -243,6 +322,10 @@ impl WalkContext {
     }
 }
 
+fn sanitize_display(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
+}
+
 fn paint(code: &str, text: &str, use_color: bool) -> String {
     if use_color { format!("{}{}{}", code, text, RESET) } else { text.to_string() }
 }
@@ -250,14 +333,20 @@ fn paint(code: &str, text: &str, use_color: bool) -> String {
 fn human_size_parts(num: u64) -> (String, &'static str) {
     let mut val = num as f64;
     let units = ["B", "KB", "MB", "GB", "TB", "PB"];
-    for &unit in &units {
-        if val < 1024.0 || unit == "PB" {
-            if unit == "B" {
-                return (format!("{} B", val as u64), unit);
+    for (idx, &unit) in units.iter().enumerate() {
+        let is_last = idx + 1 == units.len();
+        if unit == "B" {
+            if num < 1024 {
+                return (format!("{} B", num), unit);
             }
-            if val < 10.0 {
-                return (format!("{:.1} {}", val, unit), unit);
-            }
+            val /= 1024.0;
+            continue;
+        }
+        // Promote to the next unit if rounding to integer would print "1024 <unit>"
+        if val < 9.95 {
+            return (format!("{:.1} {}", val, unit), unit);
+        }
+        if val < 1023.5 || is_last {
             return (format!("{:.0} {}", val, unit), unit);
         }
         val /= 1024.0;
@@ -297,30 +386,32 @@ fn is_executable(meta: &Metadata) -> bool {
 }
 
 fn format_name(name: &str, meta: &Metadata, path: &Path, use_color: bool) -> String {
+    let safe_name = sanitize_display(name);
     let is_hidden = name.starts_with('.');
     let ft = meta.file_type();
     if ft.is_dir() {
         let code = if is_hidden { BRIGHT_BLUE } else { BOLD_BLUE };
-        return paint(code, &format!("{}/", name), use_color);
+        return paint(code, &format!("{}/", safe_name), use_color);
     }
     if ft.is_symlink() {
         if let Ok(target) = fs::read_link(path) {
+            let safe_target = sanitize_display(&target.to_string_lossy());
             return format!(
                 "{} {} {}",
-                paint(BRIGHT_MAGENTA, name, use_color),
+                paint(BRIGHT_MAGENTA, &safe_name, use_color),
                 paint(LIGHT_GRAY, "->", use_color),
-                paint(BRIGHT_WHITE, &target.to_string_lossy(), use_color)
+                paint(BRIGHT_WHITE, &safe_target, use_color)
             );
         }
-        return paint(BRIGHT_MAGENTA, name, use_color);
+        return paint(BRIGHT_MAGENTA, &safe_name, use_color);
     }
     if is_executable(meta) {
-        return paint(BRIGHT_GREEN, name, use_color);
+        return paint(BRIGHT_GREEN, &safe_name, use_color);
     }
     if is_hidden {
-        return paint(LIGHT_GRAY, name, use_color);
+        return paint(LIGHT_GRAY, &safe_name, use_color);
     }
-    paint(BRIGHT_WHITE, name, use_color)
+    paint(BRIGHT_WHITE, &safe_name, use_color)
 }
 
 fn print_help() {
@@ -361,7 +452,14 @@ mod tests {
         assert_eq!(human_size_parts(1024), ("1.0 KB".to_string(), "KB"));
         assert_eq!(human_size_parts(1536), ("1.5 KB".to_string(), "KB"));
         assert_eq!(human_size_parts(10 * 1024), ("10 KB".to_string(), "KB"));
+        // Must promote instead of displaying "1024 KB"
+        assert_eq!(human_size_parts(1_048_452), ("1.0 MB".to_string(), "MB"));
         assert_eq!(human_size_parts(5 * 1024 * 1024), ("5.0 MB".to_string(), "MB"));
         assert_eq!(human_size_parts(2 * 1024 * 1024 * 1024), ("2.0 GB".to_string(), "GB"));
+    }
+
+    #[test]
+    fn test_sanitize_display_strips_ansi_control_chars() {
+        assert_eq!(sanitize_display("evil\x1b]52;c;abc\x07.txt"), "evil?]52;c;abc?.txt");
     }
 }

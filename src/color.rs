@@ -7,6 +7,8 @@
  * All Rights Reserved.
  */
 
+use std::io::IsTerminal;
+
 pub fn bold_green(text: &str) -> String {
     format!("\x1b[1;32m{}\x1b[0m", text)
 }
@@ -35,7 +37,46 @@ pub fn gray(text: &str) -> String {
     format!("\x1b[90m{}\x1b[0m", text)
 }
 
+fn is_yaml_scalar_number_or_bool(s: &str) -> bool {
+    s == "true" || s == "false" || s.parse::<f64>().is_ok_and(|n| n.is_finite())
+}
+
+fn split_yaml_key_val(rest: &str) -> Option<(&str, &str)> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == ':' && !in_single && !in_double {
+            let after = &rest[idx + 1..];
+            if after.is_empty() || after.starts_with(' ') || after.starts_with('\t') {
+                return Some((&rest[..idx], after));
+            }
+        }
+    }
+    None
+}
+
 pub fn colorize_yaml(yaml_content: &str) -> String {
+    if !std::io::stdout().is_terminal() || std::env::var_os("NO_COLOR").is_some() {
+        return yaml_content.to_string();
+    }
+    colorize_yaml_ansi(yaml_content)
+}
+
+pub fn colorize_yaml_ansi(yaml_content: &str) -> String {
     let mut result = Vec::new();
     for line in yaml_content.lines() {
         let trimmed_start = line.trim_start();
@@ -70,16 +111,18 @@ pub fn colorize_yaml(yaml_content: &str) -> String {
             continue;
         }
 
-        if let Some((key_part, val_part)) = rest.split_once(':') {
+        if let Some((key_part, val_part)) = split_yaml_key_val(rest) {
             let colored_key = cyan(key_part);
             let colored_val = if val_part.is_empty() {
                 String::new()
             } else {
-                let trimmed_val = val_part.trim();
                 let leading_space_count = val_part.len() - val_part.trim_start().len();
                 let leading_spaces = &val_part[..leading_space_count];
+                let val_no_lead = &val_part[leading_space_count..];
+                let trimmed_val = val_no_lead.trim_end();
+                let trailing_spaces = &val_no_lead[trimmed_val.len()..];
 
-                let colored_v = if trimmed_val == "true" || trimmed_val == "false" || trimmed_val.parse::<f64>().is_ok() {
+                let colored_v = if is_yaml_scalar_number_or_bool(trimmed_val) {
                     red(trimmed_val)
                 } else if trimmed_val.starts_with('#') {
                     gray(trimmed_val)
@@ -87,15 +130,31 @@ pub fn colorize_yaml(yaml_content: &str) -> String {
                     green(trimmed_val)
                 };
 
-                format!("{}{}", leading_spaces, colored_v)
+                format!("{}{}{}", leading_spaces, colored_v, trailing_spaces)
             };
 
-            result.push(format!("{}{}{}:{}{}", indent, dash_str, colored_key, "", colored_val));
+            result.push(format!("{}{}{}:{}", indent, dash_str, colored_key, colored_val));
         } else {
-            let colored_rest = if rest == "true" || rest == "false" || rest.parse::<f64>().is_ok() { red(rest) } else { green(rest) };
+            let colored_rest = if is_yaml_scalar_number_or_bool(rest.trim()) { red(rest) } else { green(rest) };
             result.push(format!("{}{}{}", indent, dash_str, colored_rest));
         }
     }
 
     result.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_colorize_yaml_preserves_urls_and_finite_numbers() {
+        let yaml = "url: http://example.com:8080\nflag: true\nword: infinity\nlist:\n  - http://localhost:3000\n";
+        let colored = colorize_yaml_ansi(yaml);
+        assert!(colored.contains("http://example.com:8080"));
+        assert!(colored.contains(&red("true")));
+        // "infinity" must not be colored red as a float
+        assert!(colored.contains(&green("infinity")));
+        assert!(colored.contains(&green("http://localhost:3000")));
+    }
 }

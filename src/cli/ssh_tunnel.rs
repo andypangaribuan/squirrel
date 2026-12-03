@@ -9,22 +9,25 @@
 
 use crate::cli::ssh;
 use crate::{color, util};
+use rand::RngCore;
+use rand::rngs::OsRng;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::net::{IpAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const RETRY_DELAY_SECS: u64 = 3;
+const MAX_RETRY_DELAY_SECS: u64 = 30;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PortProcess {
@@ -67,12 +70,20 @@ pub fn run(args: &[String]) {
         if arg == "-h" || arg == "--help" {
             print_help();
             return;
+        } else if arg.starts_with('-') {
+            eprintln!("{}", color::bold_red(&format!("Unknown option: {}", arg)));
+            print_help();
+            std::process::exit(1);
         } else {
             positional.push(arg.clone());
         }
     }
 
     let host = if let Some(h) = positional.first() {
+        if h.starts_with('-') {
+            eprintln!("{}", color::bold_red(&format!("Invalid SSH host: '{}'", h)));
+            std::process::exit(1);
+        }
         h.clone()
     } else {
         match ssh::select_ssh_host("ssh-tunnel: ") {
@@ -185,7 +196,8 @@ fn select_port_source(host: &str) -> PortSource {
     );
 
     let mut cmd = Command::new("fzf");
-    cmd.arg("--ansi")
+    cmd.env("SHELL", "/bin/sh")
+        .arg("--ansi")
         .arg("--no-sort")
         .arg("--layout=reverse")
         .arg("--height=~25%")
@@ -235,9 +247,16 @@ fn select_port_source(host: &str) -> PortSource {
     }
 }
 
+fn sanitize_field(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 fn fetch_remote_docker_ports(host: &str) -> Result<Vec<DockerPortEntry>, String> {
+    if host.is_empty() || host.starts_with('-') {
+        return Err(format!("Invalid SSH host: '{}'", host));
+    }
     let output = Command::new("ssh")
-        .args(["-o", "ConnectTimeout=10", host, "docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}'"])
+        .args(["-o", "ConnectTimeout=10", "--", host, "docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}'"])
         .output()
         .map_err(|e| format!("Failed to execute ssh: {}", e))?;
 
@@ -260,15 +279,15 @@ fn parse_docker_ps_ports(stdout: &str) -> Vec<DockerPortEntry> {
             continue;
         }
         let mut cols = trimmed.splitn(3, '\t');
-        let container = cols.next().unwrap_or("").trim().to_string();
-        let image = cols.next().unwrap_or("").trim().to_string();
+        let container = sanitize_field(cols.next().unwrap_or("").trim());
+        let image = sanitize_field(cols.next().unwrap_or("").trim());
         let raw_ports = cols.next().unwrap_or("").trim();
 
         if container.is_empty() || raw_ports.is_empty() {
             continue;
         }
 
-        let mut seen: HashSet<(u16, String)> = HashSet::new();
+        let mut seen: HashSet<(String, u16, String)> = HashSet::new();
 
         for part in raw_ports.split(',') {
             let item = part.trim();
@@ -282,26 +301,36 @@ fn parse_docker_ps_ports(stdout: &str) -> Vec<DockerPortEntry> {
                 continue;
             };
 
-            let clean_bind = raw_bind.trim().trim_start_matches('[').trim_end_matches(']');
+            let clean_bind = sanitize_field(raw_bind.trim().trim_start_matches('[').trim_end_matches(']'));
             let (remote_bind, bind_display) =
                 if clean_bind.is_empty() || clean_bind == "0.0.0.0" || clean_bind == "::" || clean_bind == "127.0.0.1" {
                     ("127.0.0.1".to_string(), if clean_bind == "127.0.0.1" { "127.0.0.1" } else { "0.0.0.0" }.to_string())
                 } else {
-                    (clean_bind.to_string(), clean_bind.to_string())
+                    // Strictly validate remote_bind as an IP address to prevent host/option injection in ssh -L
+                    let Ok(ip) = clean_bind.parse::<IpAddr>() else {
+                        continue;
+                    };
+                    let ip_str = ip.to_string();
+                    (ip_str.clone(), ip_str)
                 };
 
             let (c_port_spec, proto) = match container_side.split_once('/') {
-                Some((cp, pr)) => (cp.trim(), pr.trim()),
-                None => (container_side, "tcp"),
+                Some((cp, pr)) => (sanitize_field(cp.trim()), sanitize_field(pr.trim())),
+                None => (sanitize_field(container_side), "tcp".to_string()),
             };
 
-            if let (Some((h_start, h_end)), Some((c_start, c_end))) = (parse_port_range(host_port_spec), parse_port_range(c_port_spec)) {
+            // SSH -L only forwards TCP; skip UDP/SCTP published ports
+            if !proto.eq_ignore_ascii_case("tcp") {
+                continue;
+            }
+
+            if let (Some((h_start, h_end)), Some((c_start, c_end))) = (parse_port_range(host_port_spec), parse_port_range(&c_port_spec)) {
                 let span = h_end.saturating_sub(h_start);
                 if span == c_end.saturating_sub(c_start) && span <= 50 {
                     for offset in 0..=span {
                         let hp = h_start + offset;
                         let cp = format!("{}/{}", c_start + offset, proto);
-                        if seen.insert((hp, cp.clone())) {
+                        if seen.insert((remote_bind.clone(), hp, cp.clone())) {
                             entries.push(DockerPortEntry {
                                 container: container.clone(),
                                 image: image.clone(),
@@ -318,7 +347,7 @@ fn parse_docker_ps_ports(stdout: &str) -> Vec<DockerPortEntry> {
 
             if let Some(hp) = parse_port(host_port_spec) {
                 let cp = format!("{}/{}", c_port_spec, proto);
-                if seen.insert((hp, cp.clone())) {
+                if seen.insert((remote_bind.clone(), hp, cp.clone())) {
                     entries.push(DockerPortEntry {
                         container: container.clone(),
                         image: image.clone(),
@@ -343,15 +372,57 @@ fn parse_port_range(s: &str) -> Option<(u16, u16)> {
     if end >= start { Some((start, end)) } else { None }
 }
 
-fn save_docker_entries_file(path: &Path, entries: &[DockerPortEntry]) -> io::Result<()> {
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn create_secure_docker_entries_file(entries: &[DockerPortEntry]) -> io::Result<TempFileGuard> {
     let mut content = String::new();
     for e in entries {
         content.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\t{}\n",
-            e.container, e.image, e.remote_bind, e.host_port, e.container_port, e.bind_display
+            sanitize_field(&e.container),
+            sanitize_field(&e.image),
+            sanitize_field(&e.remote_bind),
+            e.host_port,
+            sanitize_field(&e.container_port),
+            sanitize_field(&e.bind_display)
         ));
     }
-    fs::write(path, content)
+
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let mut rnd = [0u8; 8];
+        OsRng.fill_bytes(&mut rnd);
+        let hex: String = rnd.iter().map(|b| format!("{:02x}", b)).collect();
+        let path = std::env::temp_dir().join(format!("sq-docker-ports-{}-{}.tsv", pid, hex));
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        match opts.open(&path) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(content.as_bytes()) {
+                    let _ = fs::remove_file(&path);
+                    return Err(e);
+                }
+                return Ok(TempFileGuard(path));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "failed to allocate temporary docker ports file"))
 }
 
 fn load_docker_entries_file(path: &Path) -> Vec<DockerPortEntry> {
@@ -420,10 +491,6 @@ fn render_filtered_docker_ports(entries: &[DockerPortEntry], query: &str) -> Str
     out
 }
 
-fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
 fn select_docker_container_port(host: &str) -> Option<DockerPortEntry> {
     println!("{}", color::gray(&format!("fetching docker container ports on {}...", host)));
     let entries = match fetch_remote_docker_ports(host) {
@@ -435,25 +502,27 @@ fn select_docker_container_port(host: &str) -> Option<DockerPortEntry> {
     };
 
     if entries.is_empty() {
-        eprintln!("{}", color::yellow(&format!("No running docker containers with published ports found on {}.", host)));
+        eprintln!("{}", color::yellow(&format!("No running docker containers with published TCP ports found on {}.", host)));
         return None;
     }
 
     let initial_output = render_filtered_docker_ports(&entries, "");
 
-    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let tmp_path = std::env::temp_dir().join(format!("sq-docker-ports-{}-{}.tsv", std::process::id(), ts));
-    if let Err(e) = save_docker_entries_file(&tmp_path, &entries) {
-        eprintln!("{}", color::bold_red(&format!("Failed to write temp file: {}", e)));
-        std::process::exit(1);
-    }
+    let tmp_guard = match create_secure_docker_entries_file(&entries) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&format!("Failed to write temp file: {}", e)));
+            std::process::exit(1);
+        }
+    };
 
-    let exe_path = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "sq".to_string());
-    let reload_cmd =
-        format!("{} ssh-tunnel _filter-docker {} {{q}}", shell_single_quote(&exe_path), shell_single_quote(&tmp_path.to_string_lossy()));
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sq"));
 
     let mut cmd = Command::new("fzf");
-    cmd.arg("--ansi")
+    cmd.env("SHELL", "/bin/sh")
+        .env("SQ_BIN", &exe_path)
+        .env("SQ_DATA", &tmp_guard.0)
+        .arg("--ansi")
         .arg("--disabled")
         .arg("--no-sort")
         .arg("--layout=reverse")
@@ -463,7 +532,7 @@ fn select_docker_container_port(host: &str) -> Option<DockerPortEntry> {
         .arg("--delimiter=\t")
         .arg("--with-nth=2")
         .arg("--bind")
-        .arg(format!("change:reload:{}", reload_cmd))
+        .arg("change:reload:\"$SQ_BIN\" ssh-tunnel _filter-docker \"$SQ_DATA\" {q}")
         .arg("--bind")
         .arg("load:pos(2)")
         .arg("--bind")
@@ -473,11 +542,11 @@ fn select_docker_container_port(host: &str) -> Option<DockerPortEntry> {
         .arg("--bind")
         .arg("ctrl-j:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
         .arg("--bind")
-        .arg("up:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("up:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
         .arg("--bind")
-        .arg("ctrl-p:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("ctrl-p:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
         .arg("--bind")
-        .arg("ctrl-k:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("ctrl-k:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
         .arg("--bind")
         .arg("enter:transform:[ {1} = I ] && echo accept")
         .arg("--bind")
@@ -539,7 +608,7 @@ fn select_docker_container_port(host: &str) -> Option<DockerPortEntry> {
         }
     };
 
-    let _ = fs::remove_file(&tmp_path);
+    drop(tmp_guard);
     result
 }
 
@@ -576,16 +645,25 @@ fn prompt_port(prompt: &str, default_port: Option<u16>) -> Option<u16> {
     }
 }
 
-fn is_port_free(port: u16) -> bool {
-    let ipv4_free = TcpListener::bind(("127.0.0.1", port)).is_ok();
-    if !ipv4_free {
-        return false;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortAvailability {
+    Free,
+    InUse,
+    PermissionDenied,
+}
+
+fn check_port_availability(port: u16) -> PortAvailability {
+    match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return PortAvailability::PermissionDenied,
+        Err(_) => return PortAvailability::InUse,
     }
     // Check IPv6 loopback too if IPv6 is enabled; ignore EADDRNOTAVAIL when IPv6 is disabled.
     match TcpListener::bind(("::1", port)) {
-        Ok(_) => true,
-        Err(e) if e.kind() == io::ErrorKind::AddrInUse => false,
-        Err(_) => true,
+        Ok(_) => PortAvailability::Free,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => PortAvailability::PermissionDenied,
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => PortAvailability::InUse,
+        Err(_) => PortAvailability::Free,
     }
 }
 
@@ -598,21 +676,83 @@ fn find_port_processes(port: u16) -> Vec<PortProcess> {
 
 fn find_port_processes_lsof(port: u16) -> Option<Vec<PortProcess>> {
     let filter = format!("-iTCP:{}", port);
-    let output = Command::new("lsof").args(["-nP", &filter, "-sTCP:LISTEN"]).output().ok()?;
+    let output = Command::new("lsof").args(["-nP", "-F", "pcun", &filter, "-sTCP:LISTEN"]).output().ok()?;
+    if !output.status.success() && !output.stderr.is_empty() {
+        return None;
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut procs = parse_lsof_output(&stdout);
+    let mut procs = parse_lsof_field_output(&stdout);
     for p in &mut procs {
         p.full_cmd = get_full_command(p.pid).unwrap_or_else(|| p.command.clone());
     }
     Some(procs)
 }
 
+fn parse_lsof_field_output(stdout: &str) -> Vec<PortProcess> {
+    let mut by_pid: BTreeMap<u32, PortProcess> = BTreeMap::new();
+    let mut cur_pid: Option<u32> = None;
+
+    for line in stdout.lines() {
+        let mut chars = line.chars();
+        let Some(tag) = chars.next() else {
+            continue;
+        };
+        let val = chars.as_str().trim();
+        match tag {
+            'p' => {
+                if let Ok(pid) = val.parse::<u32>()
+                    && validate_killable_pid(pid).is_ok()
+                {
+                    cur_pid = Some(pid);
+                    by_pid.entry(pid).or_insert_with(|| PortProcess {
+                        pid,
+                        user: String::new(),
+                        command: String::new(),
+                        addrs: Vec::new(),
+                        full_cmd: String::new(),
+                    });
+                } else {
+                    cur_pid = None;
+                }
+            }
+            'c' => {
+                if let Some(pid) = cur_pid
+                    && let Some(entry) = by_pid.get_mut(&pid)
+                {
+                    entry.command = sanitize_field(val);
+                }
+            }
+            'u' => {
+                if let Some(pid) = cur_pid
+                    && let Some(entry) = by_pid.get_mut(&pid)
+                {
+                    entry.user = sanitize_field(val);
+                }
+            }
+            'n' => {
+                if let Some(pid) = cur_pid
+                    && let Some(entry) = by_pid.get_mut(&pid)
+                {
+                    let addr = sanitize_field(val.strip_suffix("(LISTEN)").unwrap_or(val).trim());
+                    if !addr.is_empty() && !entry.addrs.contains(&addr) {
+                        entry.addrs.push(addr);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    by_pid.into_values().collect()
+}
+
+#[cfg(test)]
 fn parse_lsof_output(stdout: &str) -> Vec<PortProcess> {
     let mut by_pid: BTreeMap<u32, PortProcess> = BTreeMap::new();
 
     for line in stdout.lines().skip(1) {
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 9 {
+        if cols.len() < 8 {
             continue;
         }
         let command = cols[0].to_string();
@@ -620,8 +760,8 @@ fn parse_lsof_output(stdout: &str) -> Vec<PortProcess> {
             continue;
         };
         let user = cols[2].to_string();
-        // NAME column starts at index 8; strip trailing "(LISTEN)" if present
-        let raw_name = cols[8..].join(" ");
+        let name_start = if cols.get(7).is_some_and(|c| *c == "TCP" || *c == "UDP") { 8 } else { 7 };
+        let raw_name = cols[name_start..].join(" ");
         let addr = raw_name.strip_suffix("(LISTEN)").unwrap_or(&raw_name).trim().to_string();
 
         let entry =
@@ -654,6 +794,9 @@ fn find_port_processes_ss(port: u16) -> Vec<PortProcess> {
             let Ok(pid) = pid_str.parse::<u32>() else {
                 continue;
             };
+            if validate_killable_pid(pid).is_err() {
+                continue;
+            }
             let full_cmd = get_full_command(pid).unwrap_or_else(|| "unknown".to_string());
             let command = full_cmd.split_whitespace().next().unwrap_or("unknown").to_string();
             let entry = by_pid.entry(pid).or_insert_with(|| PortProcess { pid, user: String::new(), command, addrs: Vec::new(), full_cmd });
@@ -671,24 +814,41 @@ fn get_full_command(pid: u32) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let cmd = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let cmd = sanitize_field(String::from_utf8_lossy(&output.stdout).trim());
     if cmd.is_empty() { None } else { Some(cmd) }
 }
 
-fn is_pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
+fn validate_killable_pid(pid: u32) -> Result<libc::pid_t, String> {
+    if pid <= 1 || pid == std::process::id() {
+        return Err(format!("Refusing to signal protected PID {}", pid));
     }
-    let res = unsafe { libc::kill(pid as i32, 0) };
-    if res == 0 { true } else { io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+    let raw = i32::try_from(pid).map_err(|_| format!("Refusing out-of-range PID {}", pid))?;
+    if raw <= 1 {
+        return Err(format!("Refusing invalid PID {}", pid));
+    }
+    Ok(raw)
 }
 
-fn terminate_pid(pid: u32) -> Result<(), String> {
-    if !is_pid_alive(pid) {
+fn is_pid_alive(pid: u32) -> bool {
+    let Ok(raw_pid) = validate_killable_pid(pid) else {
+        return false;
+    };
+    let res = unsafe { libc::kill(raw_pid, 0) };
+    if res == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn terminate_pid_on_port(pid: u32, port: u16) -> Result<(), String> {
+    let raw_pid = validate_killable_pid(pid)?;
+
+    // Re-verify right before signaling to guard against PID reuse after user prompt delay
+    if !find_port_processes(port).iter().any(|p| p.pid == pid) {
         return Ok(());
     }
 
-    let term_res = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    let term_res = unsafe { libc::kill(raw_pid, libc::SIGTERM) };
     if term_res != 0 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() != Some(libc::ESRCH) {
@@ -698,28 +858,58 @@ fn terminate_pid(pid: u32) -> Result<(), String> {
     }
 
     for _ in 0..30 {
+        if !is_pid_alive(pid) || !find_port_processes(port).iter().any(|p| p.pid == pid) {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Re-verify still bound to port before escalating to SIGKILL
+    if !find_port_processes(port).iter().any(|p| p.pid == pid) {
+        return Ok(());
+    }
+
+    let kill_res = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
+    if kill_res != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            return Err(format!("Failed to force-kill PID {}: {}", pid, err));
+        }
+        return Ok(());
+    }
+
+    for _ in 0..10 {
         if !is_pid_alive(pid) {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(50));
     }
 
-    let kill_res = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-    if kill_res != 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::ESRCH) {
-            return Err(format!("Failed to force-kill PID {}: {}", pid, err));
+    Err(format!("PID {} remained alive after SIGKILL", pid))
+}
+
+fn terminate_child(child: &mut Child) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+
+    if let Ok(raw_pid) = i32::try_from(child.id())
+        && raw_pid > 1
+    {
+        unsafe {
+            libc::kill(raw_pid, libc::SIGTERM);
         }
     }
 
-    for _ in 0..10 {
-        if !is_pid_alive(pid) {
-            break;
+    for _ in 0..30 {
+        if let Ok(Some(_)) = child.try_wait() {
+            return;
         }
         thread::sleep(Duration::from_millis(50));
     }
 
-    Ok(())
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 enum KillChoice {
@@ -742,7 +932,8 @@ fn select_process_to_kill(port: u16, procs: &[PortProcess]) -> KillChoice {
     fzf_lines.push_str(&format!("CANCEL\t{}\n", color::yellow("Cancel (do not terminate)")));
 
     let mut cmd = Command::new("fzf");
-    cmd.arg("--ansi")
+    cmd.env("SHELL", "/bin/sh")
+        .arg("--ansi")
         .arg("--no-sort")
         .arg("--layout=reverse")
         .arg("--height=~40%")
@@ -768,7 +959,10 @@ fn select_process_to_kill(port: u16, procs: &[PortProcess]) -> KillChoice {
             return match key {
                 "ALL" => KillChoice::All,
                 "CANCEL" | "" => KillChoice::Cancel,
-                pid_str => pid_str.parse::<u32>().map(KillChoice::One).unwrap_or(KillChoice::Cancel),
+                pid_str => match pid_str.parse::<u32>() {
+                    Ok(pid) if procs.iter().any(|p| p.pid == pid) => KillChoice::One(pid),
+                    _ => KillChoice::Cancel,
+                },
             };
         }
     }
@@ -810,8 +1004,20 @@ fn select_process_to_kill(port: u16, procs: &[PortProcess]) -> KillChoice {
 
 fn ensure_local_port_available(port: u16) -> bool {
     loop {
+        let avail = check_port_availability(port);
+        if avail == PortAvailability::PermissionDenied {
+            eprintln!(
+                "{}",
+                color::bold_red(&format!(
+                    "Permission denied binding local port {} (privileged ports < 1024 require elevated privileges).",
+                    port
+                ))
+            );
+            return false;
+        }
+
         let procs = find_port_processes(port);
-        if procs.is_empty() && is_port_free(port) {
+        if procs.is_empty() && avail == PortAvailability::Free {
             return true;
         }
 
@@ -833,7 +1039,7 @@ fn ensure_local_port_available(port: u16) -> bool {
             }
             KillChoice::One(pid) => {
                 println!("{}", color::yellow(&format!("terminating PID {}...", pid)));
-                if let Err(e) = terminate_pid(pid) {
+                if let Err(e) = terminate_pid_on_port(pid, port) {
                     eprintln!("{}", color::bold_red(&e));
                     return false;
                 }
@@ -842,7 +1048,7 @@ fn ensure_local_port_available(port: u16) -> bool {
             KillChoice::All => {
                 for p in &procs {
                     println!("{}", color::yellow(&format!("terminating PID {}...", p.pid)));
-                    if let Err(e) = terminate_pid(p.pid) {
+                    if let Err(e) = terminate_pid_on_port(p.pid, port) {
                         eprintln!("{}", color::bold_red(&e));
                         return false;
                     }
@@ -853,7 +1059,7 @@ fn ensure_local_port_available(port: u16) -> bool {
 
         // Wait briefly for the OS to release the socket before re-checking
         for _ in 0..15 {
-            if is_port_free(port) && find_port_processes(port).is_empty() {
+            if check_port_availability(port) == PortAvailability::Free && find_port_processes(port).is_empty() {
                 println!("{}", color::green(&format!("✓ local port {} is now available", port)));
                 return true;
             }
@@ -864,9 +1070,26 @@ fn ensure_local_port_available(port: u16) -> bool {
 
 fn is_child_listening_on_port(child_pid: u32, port: u16) -> Option<bool> {
     let filter = format!("-iTCP:{}", port);
-    let output = Command::new("lsof").args(["-nP", "-a", "-p", &child_pid.to_string(), &filter, "-sTCP:LISTEN"]).output().ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Some(stdout.lines().count() > 1)
+    if let Ok(output) = Command::new("lsof").args(["-nP", "-a", "-p", &child_pid.to_string(), &filter, "-sTCP:LISTEN"]).output() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Some(stdout.lines().count() > 1);
+    }
+    let ss_filter = format!("sport = :{}", port);
+    if let Ok(output) = Command::new("ss").args(["-ltn", &ss_filter]).output()
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Some(stdout.lines().count() > 1);
+    }
+    None
+}
+
+fn format_forward_spec(local_port: u16, remote_bind: &str, remote_port: u16) -> String {
+    if remote_bind.contains(':') && !remote_bind.starts_with('[') {
+        format!("{}:[{}]:{}", local_port, remote_bind, remote_port)
+    } else {
+        format!("{}:{}:{}", local_port, remote_bind, remote_port)
+    }
 }
 
 fn run_foreground_tunnel(host: &str, local_port: u16, remote_bind: &str, remote_port: u16) {
@@ -889,7 +1112,7 @@ fn run_foreground_tunnel(host: &str, local_port: u16, remote_bind: &str, remote_
         }
     };
 
-    let forward_spec = format!("{}:{}:{}", local_port, remote_bind, remote_port);
+    let forward_spec = format_forward_spec(local_port, remote_bind, remote_port);
     println!(
         "{} {} {}",
         color::bold_green("starting tunnel:"),
@@ -898,17 +1121,22 @@ fn run_foreground_tunnel(host: &str, local_port: u16, remote_bind: &str, remote_
     );
 
     let mut attempt: u32 = 0;
+    let mut consecutive_quick_failures: u32 = 0;
 
     while running.load(Ordering::SeqCst) {
         attempt += 1;
         if attempt == 1 {
-            println!("{}", color::gray(&format!("connecting via ssh -N -L {} {}...", forward_spec, host)));
+            println!("{}", color::gray(&format!("connecting via ssh -N -L {} -- {}...", forward_spec, host)));
         } else {
             println!("{}", color::yellow(&format!("reconnecting (attempt #{}) to {}...", attempt, host)));
         }
 
         let mut cmd = Command::new("ssh");
         cmd.arg("-N")
+            .arg("-o")
+            .arg("ControlMaster=no")
+            .arg("-o")
+            .arg("ControlPath=none")
             .arg("-o")
             .arg("ExitOnForwardFailure=yes")
             .arg("-o")
@@ -919,6 +1147,7 @@ fn run_foreground_tunnel(host: &str, local_port: u16, remote_bind: &str, remote_
             .arg("TCPKeepAlive=yes")
             .arg("-L")
             .arg(&forward_spec)
+            .arg("--")
             .arg(host)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -926,6 +1155,10 @@ fn run_foreground_tunnel(host: &str, local_port: u16, remote_bind: &str, remote_
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                eprintln!("{}", color::bold_red("Error: ssh binary not found on PATH."));
+                break;
+            }
             Err(e) => {
                 eprintln!("{}", color::bold_red(&format!("Error spawning ssh: {}", e)));
                 if !wait_for_retry(&running, RETRY_DELAY_SECS) {
@@ -938,12 +1171,11 @@ fn run_foreground_tunnel(host: &str, local_port: u16, remote_bind: &str, remote_
         let child_pid = child.id();
         let start = Instant::now();
         let mut connected_announced = false;
-        let mut last_probe = Instant::now() - Duration::from_secs(1);
+        let mut last_probe: Option<Instant> = None;
 
         loop {
             if !running.load(Ordering::SeqCst) {
-                let _ = terminate_pid(child_pid);
-                let _ = child.wait();
+                terminate_child(&mut child);
                 break;
             }
 
@@ -952,28 +1184,42 @@ fn run_foreground_tunnel(host: &str, local_port: u16, remote_bind: &str, remote_
                     if !running.load(Ordering::SeqCst) {
                         break;
                     }
+                    if connected_announced {
+                        consecutive_quick_failures = 0;
+                    } else {
+                        consecutive_quick_failures = consecutive_quick_failures.saturating_add(1);
+                    }
+                    let delay = (RETRY_DELAY_SECS << consecutive_quick_failures.saturating_sub(1).min(4)).min(MAX_RETRY_DELAY_SECS);
                     let code_str = status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
                     eprintln!(
                         "{}",
                         color::yellow(&format!(
                             "⚠ tunnel disconnected (exit: {}). retrying in {}s... (press Ctrl+C to exit)",
-                            code_str, RETRY_DELAY_SECS
+                            code_str, delay
                         ))
                     );
+                    if !wait_for_retry(&running, delay) {
+                        break;
+                    }
                     break;
                 }
                 Ok(None) => {
-                    if !connected_announced && last_probe.elapsed() >= Duration::from_millis(300) {
-                        last_probe = Instant::now();
+                    if !connected_announced && last_probe.is_none_or(|t| t.elapsed() >= Duration::from_millis(300)) {
+                        last_probe = Some(Instant::now());
                         let ready = match is_child_listening_on_port(child_pid, local_port) {
                             Some(listening) => listening,
                             None => {
                                 start.elapsed() >= Duration::from_secs(1)
-                                    && TcpStream::connect_timeout(&([127, 0, 0, 1], local_port).into(), Duration::from_millis(200)).is_ok()
+                                    && std::net::TcpStream::connect_timeout(
+                                        &([127, 0, 0, 1], local_port).into(),
+                                        Duration::from_millis(200),
+                                    )
+                                    .is_ok()
                             }
                         };
                         if ready {
                             connected_announced = true;
+                            consecutive_quick_failures = 0;
                             println!(
                                 "{} {}",
                                 color::bold_green("✓ tunnel connected:"),
@@ -985,17 +1231,13 @@ fn run_foreground_tunnel(host: &str, local_port: u16, remote_bind: &str, remote_
                 }
                 Err(e) => {
                     eprintln!("{}", color::red(&format!("Error monitoring ssh process: {}", e)));
+                    terminate_child(&mut child);
+                    if !wait_for_retry(&running, RETRY_DELAY_SECS) {
+                        break;
+                    }
                     break;
                 }
             }
-        }
-
-        if !running.load(Ordering::SeqCst) {
-            break;
-        }
-
-        if !wait_for_retry(&running, RETRY_DELAY_SECS) {
-            break;
         }
     }
 

@@ -27,10 +27,10 @@ const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("gitr", "hard reset local git repo to upstream (with confirmation)"),
             ("gitb", "interactively switch git branch with fzf"),
             ("gitl", "show compact visual git commit graph log"),
-            ("git-account", "manage encrypted git personal access tokens (ls/add/edit/rm)"),
+            ("git-account", "manage encrypted git personal access tokens (ls/add/edit/rm/lock)"),
             ("git-clone", "clone HTTP(S) repo using a stored encrypted git account"),
-            ("git-edit", "edit username or personal access token of a git account"),
-            ("git-resolve", "refresh expired personal access token on the current repo"),
+            ("git-edit", "edit username, display name, email, or PAT of a git account"),
+            ("git-resolve", "refresh expired PAT / bind encrypted auth on the current repo"),
         ],
     ),
     (
@@ -111,11 +111,12 @@ fn dispatch_command(cmd: &str, args: &[String]) {
 
 fn run_interactive() {
     let initial_output = render_interactive_commands("");
-    let exe_path = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "sq".to_string());
-    let reload_cmd = format!("'{}' _filter-cmd {{q}}", exe_path.replace('\'', "'\\''"));
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("sq"));
 
     let mut cmd = Command::new("fzf");
-    cmd.arg("--ansi")
+    cmd.env("SHELL", "/bin/sh")
+        .env("SQ_BIN", &exe_path)
+        .arg("--ansi")
         .arg("--disabled")
         .arg("--no-sort")
         .arg("--layout=reverse")
@@ -125,7 +126,7 @@ fn run_interactive() {
         .arg("--delimiter=\t")
         .arg("--with-nth=2")
         .arg("--bind")
-        .arg(format!("change:reload:{}", reload_cmd))
+        .arg("change:reload:\"$SQ_BIN\" _filter-cmd {q}")
         .arg("--bind")
         .arg("load:pos(2)")
         .arg("--bind")
@@ -135,11 +136,11 @@ fn run_interactive() {
         .arg("--bind")
         .arg("ctrl-j:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
         .arg("--bind")
-        .arg("up:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("up:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
         .arg("--bind")
-        .arg("ctrl-p:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("ctrl-p:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
         .arg("--bind")
-        .arg("ctrl-k:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("ctrl-k:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
         .arg("--bind")
         .arg("enter:transform:[ {1} = I ] && echo accept")
         .arg("--bind")

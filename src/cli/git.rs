@@ -7,7 +7,7 @@
  * All Rights Reserved.
  */
 
-use crate::cli::y_secret;
+use crate::cli::{git_account, y_secret};
 use crate::{color, util};
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -37,7 +37,8 @@ pub fn run_gitz(args: &[String]) {
     if !no_fetch {
         let (ok, _out, err) = git_cmd(&["fetch", "--prune", "--quiet"]);
         if !ok {
-            let reason = err.lines().next().unwrap_or("remote unreachable").trim().to_string();
+            let safe_err = git_account::redact_url_creds_in_text(&err);
+            let reason = safe_err.lines().next().unwrap_or("remote unreachable").trim().to_string();
             fetch_warning = Some(reason);
         }
     }
@@ -107,7 +108,7 @@ pub fn run_gitz(args: &[String]) {
         }
     }
 
-    let (_, status_out, _) = git_cmd(&["status", "--porcelain=v1", "-uall"]);
+    let (_, status_out, _) = git_cmd_readonly(&["-c", "core.quotePath=false", "status", "--porcelain=v1"]);
     let parsed = parse_porcelain_status(&status_out);
 
     lines.push(String::new());
@@ -167,6 +168,22 @@ pub fn run_gits(args: &[String]) {
 
     ensure_git_repo();
 
+    let Some(branch) = get_symbolic_branch() else {
+        eprintln!("{}", color::bold_red("✗ aborted: HEAD is detached — checkout a branch before running 'sq gits'"));
+        std::process::exit(1);
+    };
+
+    let (_, status_out, _) = git_cmd_readonly(&["-c", "core.quotePath=false", "status", "--porcelain=v1"]);
+    let parsed_status = parse_porcelain_status(&status_out);
+    if !parsed_status.conflicts.is_empty() {
+        eprintln!("{}", color::bold_red("✗ aborted: unresolved merge conflict(s) detected:"));
+        for path in &parsed_status.conflicts {
+            eprintln!("  {}", color::red(path));
+        }
+        eprintln!("{}", color::yellow("Resolve conflicts before running 'sq gits'."));
+        std::process::exit(1);
+    }
+
     if !allow_secret {
         let repo_root = get_repo_root();
         let unencrypted = y_secret::find_unencrypted_secrets(&repo_root);
@@ -181,11 +198,8 @@ pub fn run_gits(args: &[String]) {
     }
 
     let message = resolve_commit_message(&msg_parts);
-    let branch = get_current_branch();
     let upstream = get_upstream_ref();
-
-    let (_, status_out, _) = git_cmd(&["status", "--porcelain"]);
-    let has_changes = !status_out.trim().is_empty();
+    let has_changes = !parsed_status.is_clean();
 
     if has_changes {
         let (add_ok, _, add_err) = git_cmd(&["add", "-A"]);
@@ -204,6 +218,12 @@ pub fn run_gits(args: &[String]) {
         let summary = commit_out.lines().next().unwrap_or("committed").trim();
         println!("{} {}", color::green("✓ committed:"), summary);
     } else {
+        let (has_head, _, _) = git_cmd_readonly(&["rev-parse", "--verify", "HEAD"]);
+        if !has_head {
+            println!("{}", color::green("✓ nothing to commit (repository has no commits yet)"));
+            return;
+        }
+
         let has_unpushed = match &upstream {
             Some(up) => get_ahead_behind(up).0 > 0,
             None => true,
@@ -220,7 +240,11 @@ pub fn run_gits(args: &[String]) {
     let push_args: Vec<String> = if upstream.is_some() {
         vec!["push".to_string()]
     } else {
-        vec!["push".to_string(), "-u".to_string(), "origin".to_string(), branch.clone()]
+        let Some(remote) = resolve_default_remote() else {
+            eprintln!("{}", color::bold_red("✗ no git remote configured; add one before pushing"));
+            std::process::exit(1);
+        };
+        vec!["push".to_string(), "-u".to_string(), "--".to_string(), remote, format!("refs/heads/{}", branch)]
     };
     let push_arg_refs: Vec<&str> = push_args.iter().map(|s| s.as_str()).collect();
 
@@ -235,11 +259,17 @@ pub fn run_gits(args: &[String]) {
             return;
         }
 
-        let err_msg = if !err.trim().is_empty() { err.trim() } else { out.trim() };
-        eprintln!("{}", color::red(err_msg));
+        let combined = format!("{}\n{}", err.trim(), out.trim());
+        let raw_err = if !err.trim().is_empty() { err.trim() } else { out.trim() };
+        let err_msg = git_account::redact_url_creds_in_text(raw_err);
+        eprintln!("{}", color::red(&err_msg));
+
+        if !is_transient_git_error(&combined) {
+            std::process::exit(1);
+        }
 
         if attempt < RETRY_MAX_ATTEMPTS {
-            eprintln!("{}", color::yellow(&format!("push failed, retrying in {}s...", RETRY_DELAY_SECS)));
+            eprintln!("{}", color::yellow(&format!("push failed (transient), retrying in {}s...", RETRY_DELAY_SECS)));
             thread::sleep(Duration::from_secs(RETRY_DELAY_SECS));
         }
     }
@@ -263,7 +293,7 @@ pub fn run_gitp(args: &[String]) {
         let (ok, out, err) = git_cmd(&["pull", "--rebase", "--autostash"]);
         if ok {
             let trimmed = out.trim();
-            if trimmed.to_lowercase().contains("already up to date") {
+            if trimmed.lines().any(|l| l.trim().eq_ignore_ascii_case("already up to date.")) {
                 println!("{}", color::green("✓ already up to date"));
             } else {
                 println!("{}", color::bold_green("✓ pulled successfully"));
@@ -275,16 +305,21 @@ pub fn run_gitp(args: &[String]) {
         }
 
         let combined = format!("{}\n{}", err.trim(), out.trim());
-        let err_msg = if !err.trim().is_empty() { err.trim() } else { out.trim() };
-        eprintln!("{}", color::red(err_msg));
+        let raw_err = if !err.trim().is_empty() { err.trim() } else { out.trim() };
+        let err_msg = git_account::redact_url_creds_in_text(raw_err);
+        eprintln!("{}", color::red(&err_msg));
 
-        if is_rebase_conflict(&combined) {
+        if is_rebase_in_progress() || is_rebase_conflict(&combined) {
             eprintln!("{}", color::bold_red("✗ rebase conflict detected — resolve conflicts manually, then run 'git rebase --continue'"));
             std::process::exit(1);
         }
 
+        if !is_transient_git_error(&combined) {
+            std::process::exit(1);
+        }
+
         if attempt < RETRY_MAX_ATTEMPTS {
-            eprintln!("{}", color::yellow(&format!("pull failed, retrying in {}s...", RETRY_DELAY_SECS)));
+            eprintln!("{}", color::yellow(&format!("pull failed (transient), retrying in {}s...", RETRY_DELAY_SECS)));
             thread::sleep(Duration::from_secs(RETRY_DELAY_SECS));
         }
     }
@@ -301,34 +336,61 @@ pub fn run_gitr(args: &[String]) {
             return;
         } else if arg == "-y" || arg == "--yes" || arg == "-f" || arg == "--force" {
             skip_confirm = true;
+        } else if arg.starts_with('-') {
+            eprintln!("{}", color::bold_red(&format!("Unknown option: {}", arg)));
+            print_gitr_help();
+            std::process::exit(1);
         }
     }
 
     ensure_git_repo();
 
     let branch = get_current_branch();
-    let _ = git_cmd(&["fetch", "--quiet"]);
+    let (fetch_ok, _, fetch_err) = git_cmd(&["fetch", "--quiet"]);
+    if !fetch_ok {
+        let safe_err = git_account::redact_url_creds_in_text(&fetch_err);
+        eprintln!(
+            "{} {}",
+            color::yellow("⚠ git fetch failed (remote ref may be stale):"),
+            color::gray(safe_err.lines().next().unwrap_or("fetch failed").trim())
+        );
+    }
+
+    let (has_head, _, _) = git_cmd_readonly(&["rev-parse", "--verify", "HEAD"]);
 
     let target = if let Some(up) = get_upstream_ref() {
         up
-    } else {
+    } else if has_head {
         let origin_branch = format!("origin/{}", branch);
-        let (exists, _, _) = git_cmd(&["rev-parse", "--verify", &origin_branch]);
+        let (exists, _, _) = git_cmd_readonly(&["rev-parse", "--verify", "--", &origin_branch]);
         if exists {
             origin_branch
         } else {
             eprintln!("{}", color::yellow("⚠ no upstream branch found; resetting working tree to local HEAD"));
             "HEAD".to_string()
         }
+    } else {
+        "HEAD".to_string()
     };
 
-    let unpushed = if target == "HEAD" { 0 } else { get_ahead_behind(&target).0 };
-    let (_, status_out, _) = git_cmd(&["status", "--porcelain=v1", "-uall"]);
+    let (unpushed, behind) = if !has_head || target == "HEAD" { (0, 0) } else { get_ahead_behind(&target) };
+    let (_, status_out, _) = git_cmd_readonly(&["-c", "core.quotePath=false", "status", "--porcelain=v1"]);
     let parsed = parse_porcelain_status(&status_out);
-    let tracked_changes = parsed.conflicts.len() + parsed.staged.len() + parsed.unstaged.len();
+
+    let mut tracked_set: HashSet<&str> = HashSet::new();
+    for p in &parsed.conflicts {
+        tracked_set.insert(p.as_str());
+    }
+    for (_, p) in &parsed.staged {
+        tracked_set.insert(p.as_str());
+    }
+    for (_, p) in &parsed.unstaged {
+        tracked_set.insert(p.as_str());
+    }
+    let tracked_changes = tracked_set.len();
     let untracked_changes = parsed.untracked.len();
 
-    if unpushed == 0 && tracked_changes == 0 && untracked_changes == 0 {
+    if unpushed == 0 && behind == 0 && tracked_changes == 0 && untracked_changes == 0 {
         println!("{}", color::green("✓ nothing to reset, repository is already clean"));
         return;
     }
@@ -336,6 +398,9 @@ pub fn run_gitr(args: &[String]) {
     let mut summary_parts = Vec::new();
     if unpushed > 0 {
         summary_parts.push(format!("{} unpushed commit{}", unpushed, plural(unpushed)));
+    }
+    if behind > 0 {
+        summary_parts.push(format!("fast-forward {} incoming commit{}", behind, plural(behind)));
     }
     if tracked_changes > 0 {
         summary_parts.push(format!("{} modified/staged file{}", tracked_changes, plural(tracked_changes)));
@@ -345,7 +410,7 @@ pub fn run_gitr(args: &[String]) {
     }
 
     if !skip_confirm {
-        println!("{} {} -> reset to {}", color::yellow("will discard:"), color::bold_red(&summary_parts.join(", ")), color::cyan(&target));
+        println!("{} {} -> reset to {}", color::yellow("will apply:"), color::bold_red(&summary_parts.join(", ")), color::cyan(&target));
         print!("proceed with hard reset? [y/N]: ");
         let _ = io::stdout().flush();
 
@@ -361,20 +426,33 @@ pub fn run_gitr(args: &[String]) {
         }
     }
 
-    let (reset_ok, reset_out, reset_err) = git_cmd(&["reset", "--hard", &target]);
-    if !reset_ok {
-        eprintln!("{}", color::bold_red(&format!("Error running git reset --hard {}: {}", target, reset_err.trim())));
-        std::process::exit(1);
+    let mut reset_line = String::new();
+    if has_head {
+        if target.starts_with('-') {
+            eprintln!("{}", color::bold_red(&format!("Refusing invalid reset target: {}", target)));
+            std::process::exit(1);
+        }
+        let (reset_ok, reset_out, reset_err) = git_cmd(&["reset", "--hard", &target, "--"]);
+        if !reset_ok {
+            eprintln!("{}", color::bold_red(&format!("Error running git reset --hard {}: {}", target, reset_err.trim())));
+            std::process::exit(1);
+        }
+        reset_line = reset_out.lines().next().unwrap_or("").trim().to_string();
     }
 
-    let (clean_ok, clean_out, clean_err) = git_cmd(&["clean", "-fd"]);
+    let repo_root = get_repo_root();
+    let repo_root_str = repo_root.to_string_lossy().to_string();
+    let (clean_ok, clean_out, clean_err) = git_cmd(&["-C", &repo_root_str, "clean", "-fd"]);
     if !clean_ok {
         eprintln!("{}", color::bold_red(&format!("Error running git clean -fd: {}", clean_err.trim())));
         std::process::exit(1);
     }
 
-    let reset_line = reset_out.lines().next().unwrap_or("").trim();
-    println!("{} {} {}", color::bold_green("✓ hard reset to"), color::cyan(&target), color::gray(reset_line));
+    if has_head {
+        println!("{} {} {}", color::bold_green("✓ hard reset to"), color::cyan(&target), color::gray(&reset_line));
+    } else {
+        println!("{}", color::bold_green("✓ cleaned untracked files"));
+    }
 
     let removed_count = clean_out.lines().filter(|l| !l.trim().is_empty()).count();
     if removed_count > 0 {
@@ -388,6 +466,10 @@ pub fn run_gitb(args: &[String]) {
         if arg == "-h" || arg == "--help" {
             print_gitb_help();
             return;
+        } else if arg.starts_with('-') {
+            eprintln!("{}", color::bold_red(&format!("Unknown option: {}", arg)));
+            print_gitb_help();
+            std::process::exit(1);
         } else if direct.is_none() {
             direct = Some(arg.clone());
         }
@@ -401,20 +483,26 @@ pub fn run_gitb(args: &[String]) {
     }
 
     let current = get_current_branch();
-    let (_, local_out, _) = git_cmd(&["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
-    let (_, remote_out, _) = git_cmd(&["for-each-ref", "--format=%(refname:short)", "refs/remotes"]);
+    let (_, local_out, _) = git_cmd_readonly(&["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+    let (_, remote_out, _) = git_cmd_readonly(&["for-each-ref", "--format=%(refname:short)\t%(symref)", "refs/remotes"]);
 
     let local_branches: Vec<String> = local_out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     let local_set: HashSet<&str> = local_branches.iter().map(|s| s.as_str()).collect();
 
     let remote_branches: Vec<String> = remote_out
         .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| {
-            if l.is_empty() || l.ends_with("/HEAD") {
-                return false;
+        .filter_map(|line| {
+            let (name, symref) = line.split_once('\t').unwrap_or((line, ""));
+            let name = name.trim();
+            if name.is_empty() || !symref.trim().is_empty() {
+                return None;
             }
-            if let Some((_, short)) = l.split_once('/') { !local_set.contains(short) } else { true }
+            if let Some((_, short)) = name.split_once('/')
+                && local_set.contains(short)
+            {
+                return None;
+            }
+            Some(name.to_string())
         })
         .collect();
 
@@ -426,7 +514,8 @@ pub fn run_gitb(args: &[String]) {
     let fzf_input = format_branch_list(&local_branches, &remote_branches, &current);
 
     let mut cmd = Command::new("fzf");
-    cmd.arg("--ansi")
+    cmd.env("SHELL", "/bin/sh")
+        .arg("--ansi")
         .arg("--no-sort")
         .arg("--layout=reverse")
         .arg("--height=~80%")
@@ -443,11 +532,11 @@ pub fn run_gitb(args: &[String]) {
         .arg("--bind")
         .arg("ctrl-j:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
         .arg("--bind")
-        .arg("up:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("up:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
         .arg("--bind")
-        .arg("ctrl-p:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("ctrl-p:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
         .arg("--bind")
-        .arg("ctrl-k:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("ctrl-k:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
         .arg("--bind")
         .arg("enter:transform:[ {1} = L ] || [ {1} = R ] && echo accept")
         .arg("--bind")
@@ -520,20 +609,29 @@ pub fn run_gitl(args: &[String]) {
         if arg == "-h" || arg == "--help" {
             print_gitl_help();
             return;
-        } else if arg == "-n" && i + 1 < args.len() {
-            if let Ok(n) = args[i + 1].parse::<usize>()
-                && n > 0
-            {
-                count = n;
+        } else if arg == "-n" {
+            if i + 1 >= args.len() {
+                eprintln!("{}", color::bold_red("Error: -n requires a positive integer count"));
+                std::process::exit(1);
+            }
+            match args[i + 1].parse::<usize>() {
+                Ok(n) if n > 0 && n <= i32::MAX as usize => count = n,
+                _ => {
+                    eprintln!("{}", color::bold_red(&format!("Invalid commit count: '{}'", args[i + 1])));
+                    std::process::exit(1);
+                }
             }
             i += 2;
         } else if let Ok(n) = arg.parse::<usize>()
             && n > 0
+            && n <= i32::MAX as usize
         {
             count = n;
             i += 1;
         } else {
-            i += 1;
+            eprintln!("{}", color::bold_red(&format!("Invalid argument: '{}'", arg)));
+            print_gitl_help();
+            std::process::exit(1);
         }
     }
 
@@ -581,13 +679,27 @@ pub fn run_gitd(args: &[String]) {
 
     ensure_git_repo();
 
-    let mut diff_args: Vec<String> = vec!["--no-pager".into(), "diff".into(), "--no-color".into(), "--no-ext-diff".into()];
+    let mut diff_args: Vec<String> = vec![
+        "--no-pager".into(),
+        "-c".into(),
+        "diff.mnemonicPrefix=false".into(),
+        "-c".into(),
+        "diff.noprefix=false".into(),
+        "-c".into(),
+        "core.quotePath=false".into(),
+        "diff".into(),
+        "--no-color".into(),
+        "--no-ext-diff".into(),
+    ];
     if staged_only {
         diff_args.push("--cached".into());
     } else {
-        let (has_head, _, _) = git_cmd(&["rev-parse", "--verify", "HEAD"]);
+        let (has_head, _, _) = git_cmd_readonly(&["rev-parse", "--verify", "HEAD"]);
         if has_head {
             diff_args.push("HEAD".into());
+        } else {
+            // Unborn HEAD: diff against Git's empty tree so staged files are still displayed
+            diff_args.push("4b825dc642cb6eb9a060e54bf8d69288fbee4904".into());
         }
     }
 
@@ -661,12 +773,24 @@ fn parse_hunk_header(line: &str) -> Option<(usize, usize, String)> {
     Some((old_start, new_start, context))
 }
 
+fn parse_combined_hunk_header(line: &str) -> Option<(usize, String)> {
+    // Format: @@@ -old1 -old2 +new_start[,new_count] @@@[ context]
+    let rest = line.strip_prefix("@@@ ")?;
+    let end_idx = rest.find(" @@@")?;
+    let range_part = &rest[..end_idx];
+    let context = rest[end_idx + 4..].trim().to_string();
+    let new_part = range_part.split_whitespace().find_map(|p| p.strip_prefix('+'))?;
+    let new_start = new_part.split(',').next()?.parse::<usize>().ok()?;
+    Some((new_start, context))
+}
+
 fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
     let mut files: Vec<DiffFile> = Vec::new();
     let mut current: Option<DiffFile> = None;
     let mut old_line: usize = 0;
     let mut new_line: usize = 0;
     let mut in_hunk = false;
+    let mut is_combined = false;
     let mut hunk_count: usize = 0;
     let mut rename_from: Option<String> = None;
 
@@ -675,9 +799,21 @@ fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
             if let Some(f) = current.take() {
                 files.push(f);
             }
-            let path = rest.split(" b/").nth(1).unwrap_or(rest).to_string();
+            let path = rest.rsplit_once(" b/").map(|(_, b)| b).unwrap_or(rest).to_string();
             current = Some(DiffFile { path, ..Default::default() });
             in_hunk = false;
+            is_combined = false;
+            hunk_count = 0;
+            rename_from = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("diff --cc ").or_else(|| line.strip_prefix("diff --combined ")) {
+            if let Some(f) = current.take() {
+                files.push(f);
+            }
+            current = Some(DiffFile { path: rest.trim().to_string(), badge: Some("conflict".to_string()), ..Default::default() });
+            in_hunk = false;
+            is_combined = true;
             hunk_count = 0;
             rename_from = None;
             continue;
@@ -708,6 +844,16 @@ fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
             } else if line.starts_with("Binary files ") && line.ends_with(" differ") {
                 file.is_binary = true;
                 continue;
+            } else if let Some(plus_path) = line.strip_prefix("+++ b/") {
+                if !plus_path.is_empty() {
+                    file.path = plus_path.to_string();
+                }
+                continue;
+            } else if let Some(minus_path) = line.strip_prefix("--- a/") {
+                if file.badge.as_deref() == Some("deleted") && !minus_path.is_empty() {
+                    file.path = minus_path.to_string();
+                }
+                continue;
             } else if line.starts_with("index ")
                 || line.starts_with("--- ")
                 || line.starts_with("+++ ")
@@ -715,12 +861,14 @@ fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
                 || line.starts_with("new mode ")
                 || line.starts_with("similarity index ")
                 || line.starts_with("dissimilarity index ")
+                || line.starts_with("mode ")
             {
                 continue;
             }
         }
 
-        if line.starts_with("@@ ")
+        if !is_combined
+            && line.starts_with("@@ ")
             && let Some((o_start, n_start, ctx)) = parse_hunk_header(line)
         {
             if hunk_count > 0 {
@@ -733,11 +881,47 @@ fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
             continue;
         }
 
+        if is_combined
+            && line.starts_with("@@@ ")
+            && let Some((n_start, ctx)) = parse_combined_hunk_header(line)
+        {
+            if hunk_count > 0 {
+                file.lines.push(DiffLine { old_num: None, new_num: None, kind: DiffLineKind::HunkSep(ctx), text: String::new() });
+            }
+            new_line = n_start;
+            in_hunk = true;
+            hunk_count += 1;
+            continue;
+        }
+
         if !in_hunk {
             continue;
         }
 
-        if let Some(content) = line.strip_prefix('+') {
+        if is_combined {
+            let mut chars = line.chars();
+            let c1 = chars.next();
+            let c2 = chars.next();
+            let rest_str = chars.as_str();
+            if c1 == Some('+') || c2 == Some('+') {
+                file.added += 1;
+                file.lines.push(DiffLine { old_num: None, new_num: Some(new_line), kind: DiffLineKind::Added, text: line.to_string() });
+                new_line += 1;
+            } else if c1 == Some('-') || c2 == Some('-') {
+                file.deleted += 1;
+                file.lines.push(DiffLine { old_num: None, new_num: None, kind: DiffLineKind::Deleted, text: line.to_string() });
+            } else if c1 == Some(' ') && c2 == Some(' ') {
+                file.lines.push(DiffLine {
+                    old_num: None,
+                    new_num: Some(new_line),
+                    kind: DiffLineKind::Context,
+                    text: rest_str.to_string(),
+                });
+                new_line += 1;
+            } else if line.starts_with('\\') {
+                file.lines.push(DiffLine { old_num: None, new_num: None, kind: DiffLineKind::Note, text: line.to_string() });
+            }
+        } else if let Some(content) = line.strip_prefix('+') {
             file.added += 1;
             file.lines.push(DiffLine { old_num: None, new_num: Some(new_line), kind: DiffLineKind::Added, text: content.to_string() });
             new_line += 1;
@@ -840,7 +1024,11 @@ fn render_clean_diff(files: &[DiffFile]) -> String {
 }
 
 fn checkout_branch(target: &str, is_remote: bool) {
-    let (ok, out, err) = if is_remote { git_cmd(&["checkout", "--track", target]) } else { git_cmd(&["checkout", target]) };
+    if target.is_empty() || target.starts_with('-') {
+        eprintln!("{}", color::bold_red(&format!("Invalid branch name: '{}'", target)));
+        std::process::exit(1);
+    }
+    let (ok, out, err) = if is_remote { git_cmd(&["switch", "--track", "--", target]) } else { git_cmd(&["switch", "--", target]) };
     if ok {
         let msg = if !err.trim().is_empty() { err.trim() } else { out.trim() };
         println!("{}", color::bold_green(&format!("✓ switched to {}", target)));
@@ -888,8 +1076,55 @@ fn is_rebase_conflict(output: &str) -> bool {
     lower.contains("conflict") || lower.contains("could not apply") || lower.contains("resolve all conflicts")
 }
 
+fn is_rebase_in_progress() -> bool {
+    for dir in ["rebase-merge", "rebase-apply"] {
+        let (ok, out, _) = git_cmd_readonly(&["rev-parse", "--git-path", dir]);
+        let path_str = out.trim_end_matches(['\r', '\n']);
+        if ok && !path_str.is_empty() && Path::new(path_str).exists() {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_transient_git_error(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    // Permanent errors should never be retried
+    if lower.contains("authentication failed")
+        || lower.contains("could not read username")
+        || lower.contains("could not read password")
+        || lower.contains("permission denied")
+        || lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("repository not found")
+        || lower.contains("non-fast-forward")
+        || lower.contains("rejected")
+        || lower.contains("pre-receive hook declined")
+        || lower.contains("protected branch")
+        || lower.contains("no tracking information")
+        || lower.contains("not currently on a branch")
+    {
+        return false;
+    }
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("could not resolve host")
+        || lower.contains("temporary failure")
+        || lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("early eof")
+        || lower.contains("unexpected eof")
+        || lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("500")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("unable to access")
+}
+
 fn ensure_git_repo() {
-    let (ok, out, _) = git_cmd(&["rev-parse", "--is-inside-work-tree"]);
+    let (ok, out, _) = git_cmd_readonly(&["rev-parse", "--is-inside-work-tree"]);
     if !ok || out.trim() != "true" {
         eprintln!("{}", color::bold_red("Error: not inside a git repository"));
         std::process::exit(1);
@@ -897,7 +1132,16 @@ fn ensure_git_repo() {
 }
 
 fn git_cmd(args: &[&str]) -> (bool, String, String) {
-    match Command::new("git").args(args).output() {
+    match Command::new("git").env("LC_ALL", "C").args(args).output() {
+        Ok(out) => {
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+        }
+        Err(e) => (false, String::new(), format!("failed to execute git: {}", e)),
+    }
+}
+
+fn git_cmd_readonly(args: &[&str]) -> (bool, String, String) {
+    match Command::new("git").env("LC_ALL", "C").env("GIT_OPTIONAL_LOCKS", "0").args(args).output() {
         Ok(out) => {
             (out.status.success(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
         }
@@ -906,8 +1150,9 @@ fn git_cmd(args: &[&str]) -> (bool, String, String) {
 }
 
 fn get_repo_root() -> PathBuf {
-    let (ok, out, _) = git_cmd(&["rev-parse", "--show-toplevel"]);
-    if ok && !out.trim().is_empty() { PathBuf::from(out.trim()) } else { PathBuf::from(".") }
+    let (ok, out, _) = git_cmd_readonly(&["rev-parse", "--show-toplevel"]);
+    let trimmed = out.trim_end_matches(['\r', '\n']);
+    if ok && !trimmed.is_empty() { PathBuf::from(trimmed) } else { PathBuf::from(".") }
 }
 
 fn get_repo_name() -> String {
@@ -920,18 +1165,32 @@ fn get_repo_name() -> String {
     "repo".to_string()
 }
 
+fn get_symbolic_branch() -> Option<String> {
+    let (ok, out, _) = git_cmd_readonly(&["symbolic-ref", "--short", "HEAD"]);
+    let trimmed = out.trim();
+    if ok && !trimmed.is_empty() { Some(trimmed.to_string()) } else { None }
+}
+
 fn get_current_branch() -> String {
-    let (ok, out, _) = git_cmd(&["symbolic-ref", "--short", "HEAD"]);
-    if ok && !out.trim().is_empty() {
-        return out.trim().to_string();
+    if let Some(b) = get_symbolic_branch() {
+        return b;
     }
-    let (ok_sha, sha, _) = git_cmd(&["rev-parse", "--short", "HEAD"]);
+    let (ok_sha, sha, _) = git_cmd_readonly(&["rev-parse", "--short", "HEAD"]);
     if ok_sha && !sha.trim().is_empty() { format!("detached@{}", sha.trim()) } else { "HEAD".to_string() }
 }
 
+fn resolve_default_remote() -> Option<String> {
+    let (ok, out, _) = git_cmd_readonly(&["remote"]);
+    if !ok {
+        return None;
+    }
+    let remotes: Vec<String> = out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    if remotes.iter().any(|r| r == "origin") { Some("origin".to_string()) } else { remotes.into_iter().next() }
+}
+
 fn get_git_identity() -> Option<String> {
-    let name = git_cmd(&["config", "user.name"]).1.trim().to_string();
-    let email = git_cmd(&["config", "user.email"]).1.trim().to_string();
+    let name = git_cmd_readonly(&["config", "user.name"]).1.trim().to_string();
+    let email = git_cmd_readonly(&["config", "user.email"]).1.trim().to_string();
     format_git_identity(&name, &email)
 }
 
@@ -945,23 +1204,15 @@ fn format_git_identity(name: &str, email: &str) -> Option<String> {
 }
 
 fn get_upstream_ref() -> Option<String> {
-    let (ok, out, _) = git_cmd(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
+    let (ok, out, _) = git_cmd_readonly(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
     let trimmed = out.trim();
     if ok && !trimmed.is_empty() { Some(trimmed.to_string()) } else { None }
 }
 
 fn get_remote_url(upstream: Option<&str>) -> Option<String> {
-    let remote_name = upstream.and_then(|u| u.split_once('/').map(|(r, _)| r.to_string())).or_else(|| {
-        let (ok, out, _) = git_cmd(&["remote"]);
-        if ok {
-            let remotes: Vec<&str> = out.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
-            if remotes.contains(&"origin") { Some("origin".to_string()) } else { remotes.first().map(|r| r.to_string()) }
-        } else {
-            None
-        }
-    })?;
+    let remote_name = upstream.and_then(|u| u.split_once('/').map(|(r, _)| r.to_string())).or_else(resolve_default_remote)?;
 
-    let (ok, out, _) = git_cmd(&["remote", "get-url", &remote_name]);
+    let (ok, out, _) = git_cmd_readonly(&["remote", "get-url", "--", &remote_name]);
     let trimmed = out.trim();
     if ok && !trimmed.is_empty() { Some(sanitize_remote_url(trimmed)) } else { None }
 }
@@ -969,8 +1220,8 @@ fn get_remote_url(upstream: Option<&str>) -> Option<String> {
 fn sanitize_remote_url(url: &str) -> String {
     if let Some(scheme_idx) = url.find("://") {
         let after_scheme = &url[scheme_idx + 3..];
-        let path_start = after_scheme.find('/').unwrap_or(after_scheme.len());
-        let authority = &after_scheme[..path_start];
+        let auth_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
         if let Some(at_idx) = authority.rfind('@') {
             return format!("{}{}", &url[..scheme_idx + 3], &after_scheme[at_idx + 1..]);
         }
@@ -980,7 +1231,7 @@ fn sanitize_remote_url(url: &str) -> String {
 
 fn get_ahead_behind(upstream: &str) -> (usize, usize) {
     let range = format!("HEAD...{}", upstream);
-    let (ok, out, _) = git_cmd(&["rev-list", "--left-right", "--count", &range]);
+    let (ok, out, _) = git_cmd_readonly(&["rev-list", "--left-right", "--count", "--end-of-options", &range]);
     if !ok {
         return (0, 0);
     }
@@ -992,7 +1243,7 @@ fn get_ahead_behind(upstream: &str) -> (usize, usize) {
 
 fn get_commit_list(range: &str, max_count: usize) -> Vec<(String, String, String)> {
     let max_arg = format!("--max-count={}", max_count);
-    let (ok, out, _) = git_cmd(&["log", range, &max_arg, "--pretty=format:%h\t%cr\t%s"]);
+    let (ok, out, _) = git_cmd_readonly(&["log", &max_arg, "--pretty=format:%h\t%cr\t%s", "--end-of-options", range]);
     if !ok {
         return Vec::new();
     }
@@ -1033,10 +1284,10 @@ impl ParsedStatus {
 fn parse_porcelain_status(output: &str) -> ParsedStatus {
     let mut parsed = ParsedStatus::default();
     for line in output.lines() {
-        if line.len() < 4 {
+        let bytes = line.as_bytes();
+        if bytes.len() < 4 || !bytes[0].is_ascii() || !bytes[1].is_ascii() || bytes[2] != b' ' {
             continue;
         }
-        let bytes = line.as_bytes();
         let x = bytes[0] as char;
         let y = bytes[1] as char;
         let file = line[3..].to_string();
@@ -1250,5 +1501,50 @@ index 66527a7..f27b1e0 100644
         assert_eq!(files[0].lines[2].old_num, None);
         assert_eq!(files[0].lines[2].new_num, Some(12));
         assert_eq!(files[0].lines[3].new_num, Some(13));
+    }
+
+    #[test]
+    fn test_parse_porcelain_status_utf8_and_malformed_lines() {
+        // Must never panic on non-ASCII bytes or short lines
+        let sample = "é\nM  café/日本語.rs\n?? naïve.txt\n\nXY\n";
+        let parsed = parse_porcelain_status(sample);
+        assert_eq!(parsed.staged, vec![('M', "café/日本語.rs".to_string())]);
+        assert_eq!(parsed.untracked, vec!["naïve.txt".to_string()]);
+    }
+
+    #[test]
+    fn test_sanitize_remote_url_preserves_at_in_path_or_query() {
+        assert_eq!(sanitize_remote_url("https://github.com/org/repo@v2?email=a@b.com"), "https://github.com/org/repo@v2?email=a@b.com");
+        assert_eq!(sanitize_remote_url("https://user:ghp_12345@github.com/org/repo@v2"), "https://github.com/org/repo@v2");
+    }
+
+    #[test]
+    fn test_parse_unified_diff_combined_merge_conflict() {
+        let sample = r#"diff --cc src/app.rs
+index 1111111,2222222..0000000
+--- a/src/app.rs
++++ b/src/app.rs
+@@@ -10,3 -10,3 +10,5 @@@ fn main() {
+  let x = 1;
+++<<<<<<< HEAD
+ +let y = 2;
+++=======
++ let y = 3;
+++>>>>>>> feature
+"#;
+        let files = parse_unified_diff(sample);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "src/app.rs");
+        assert!(files[0].added > 0);
+    }
+
+    #[test]
+    fn test_is_transient_git_error_classification() {
+        assert!(is_transient_git_error("fatal: unable to access 'https://github.com/x/y.git': Could not resolve host: github.com"));
+        assert!(is_transient_git_error("error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502"));
+        assert!(is_transient_git_error("fatal: unable to access: Operation timed out"));
+        assert!(!is_transient_git_error("remote: Invalid username or token. Authentication failed (401)"));
+        assert!(!is_transient_git_error("! [rejected] main -> main (non-fast-forward)"));
+        assert!(!is_transient_git_error("remote: error: GH013: Repository rule violations found"));
     }
 }

@@ -198,29 +198,39 @@ impl App {
     }
 }
 
+struct TerminalCleanupGuard;
+
+impl Drop for TerminalCleanupGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, LeaveAlternateScreen);
+    }
+}
+
 pub fn run(is_min: bool) -> Result<(), String> {
     enable_raw_mode().map_err(|e| format!("Failed to enable raw mode: {}", e))?;
+    let _guard = TerminalCleanupGuard;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen).map_err(|e| format!("Failed to enter alternate screen: {}", e))?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).map_err(|e| format!("Failed to initialize terminal: {}", e))?;
 
     let res = run_app(&mut terminal, is_min);
-
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let _ = terminal.show_cursor();
-
     res
 }
 
 fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, is_min: bool) -> Result<(), String> {
     let mut app = App::new(is_min);
+    let mut last_tick = std::time::Instant::now();
+    let tick_rate = Duration::from_millis(500);
 
     loop {
         terminal.draw(|f| ui(f, &mut app)).map_err(|e| format!("Failed to draw UI: {}", e))?;
 
-        if event::poll(Duration::from_millis(500)).map_err(|e| format!("Event poll error: {}", e))?
+        let timeout = tick_rate.saturating_sub(last_tick.elapsed());
+        if event::poll(timeout).map_err(|e| format!("Event poll error: {}", e))?
             && let Event::Key(key) = event::read().map_err(|e| format!("Event read error: {}", e))?
             && key.kind == KeyEventKind::Press
         {
@@ -356,9 +366,11 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, is_min: bool) -> R
                     _ => {}
                 }
             }
-        } else {
-            // Periodic tick to refresh active status
+        }
+
+        if last_tick.elapsed() >= tick_rate {
             app.refresh_active();
+            last_tick = std::time::Instant::now();
         }
     }
 }
@@ -1128,6 +1140,7 @@ mod tests {
                 connected_at: Some(now - 1200), // 20 minutes
                 last_error: None,
                 retry_count: 0,
+                is_docker: false,
             },
         );
         app.items = vec![item];

@@ -7,7 +7,9 @@
  * All Rights Reserved.
  */
 
+#[cfg(unix)]
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+#[cfg(unix)]
 use signal_hook::iterator::Signals;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -27,27 +29,119 @@ pub fn print<T: AsRef<str>>(text: T) {
     println!("{}", text.as_ref().trim_matches('\n'));
 }
 
-fn shell_single_quote(value: &str) -> String {
+pub fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+pub fn is_valid_container_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+pub fn visible_width(s: &str) -> usize {
+    let mut width = 0usize;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for seq_c in chars.by_ref() {
+                if ('@'..='~').contains(&seq_c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        width += 1;
+    }
+    width
+}
+
+pub fn split_shell_pipe_outside_quotes(cmd: &str) -> (&str, Option<&str>) {
+    let bytes = cmd.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if !in_single && b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if b == b'|' && !in_single && !in_double {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                // Skip logical OR `||`
+                i += 2;
+                continue;
+            }
+            return (cmd[..i].trim(), Some(cmd[i + 1..].trim()));
+        }
+        i += 1;
+    }
+
+    (cmd.trim(), None)
+}
+
+fn quote_bin_if_needed(bin: &str) -> String {
+    if bin.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '-' | '_')) && !bin.is_empty() {
+        bin.to_string()
+    } else {
+        shell_single_quote(bin)
+    }
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 fn custom_kube_timeout_secs() -> Option<u64> {
     let val = std::env::var("SQ_KUBE_TIMEOUT").or_else(|_| std::env::var("KYML_KUBE_TIMEOUT")).ok()?;
     let cleaned = val.trim().trim_end_matches('s').trim();
     let parsed = cleaned.parse::<u64>().ok()?;
-    if parsed > 0 { Some(parsed) } else { None }
+    if parsed > 0 { Some(parsed.min(3600)) } else { None }
 }
 
 fn select_direct_kubectl_from_dir(dir: &std::path::Path) -> Option<String> {
     let entries = std::fs::read_dir(dir).ok()?;
     let mut candidates: Vec<(u32, String)> = Vec::new();
     for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else { continue };
         if let Some(minor_str) = name.strip_prefix("kubectl.1.")
             && let Ok(minor) = minor_str.parse::<u32>()
         {
-            candidates.push((minor, entry.path().to_string_lossy().to_string()));
+            candidates.push((minor, path.to_string_lossy().to_string()));
         }
     }
     candidates.sort_by_key(|(minor, _)| *minor);
@@ -67,7 +161,7 @@ fn resolve_host_kubectl_bin() -> &'static str {
         if let Ok(path_var) = std::env::var("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 let candidate = dir.join("kubectl");
-                if candidate.is_file() {
+                if is_executable_file(&candidate) {
                     if let Ok(canon) = std::fs::canonicalize(&candidate)
                         && canon.to_string_lossy().ends_with("google-cloud-sdk/bin/kubectl")
                         && let Some(parent) = canon.parent()
@@ -88,10 +182,10 @@ fn prepare_kube_command(cmd: &str, use_host_kubectl: bool) -> (String, Duration)
     let trimmed = cmd.trim();
     let Some(rest) = trimmed.strip_prefix("kubectl ") else {
         let secs = custom_kube_timeout_secs().unwrap_or(15);
-        return (trimmed.to_string(), Duration::from_secs(secs + 4));
+        return (trimmed.to_string(), Duration::from_secs(secs.saturating_add(4)));
     };
 
-    let kube_bin = if use_host_kubectl { resolve_host_kubectl_bin() } else { "kubectl" };
+    let kube_bin = if use_host_kubectl { quote_bin_if_needed(resolve_host_kubectl_bin()) } else { "kubectl".to_string() };
     let sub = rest.trim_start();
 
     if sub.starts_with("config ") {
@@ -105,7 +199,7 @@ fn prepare_kube_command(cmd: &str, use_host_kubectl: bool) -> (String, Duration)
         || sub.starts_with("scale ");
 
     let req_secs = custom_kube_timeout_secs().unwrap_or(if is_mutating { 15 } else { 6 });
-    let hard_timeout = Duration::from_secs(req_secs + 4);
+    let hard_timeout = Duration::from_secs(req_secs.saturating_add(4));
 
     if sub.contains("--request-timeout") {
         (format!("{} {}", kube_bin, sub), hard_timeout)
@@ -114,16 +208,30 @@ fn prepare_kube_command(cmd: &str, use_host_kubectl: bool) -> (String, Duration)
     }
 }
 
+fn format_docker_container_arg(cloud_sdk_container: &str) -> Result<String, String> {
+    if !is_valid_container_name(cloud_sdk_container) {
+        return Err(format!("Invalid --cloud-sdk-container name '{}'", cloud_sdk_container));
+    }
+    Ok(shell_single_quote(cloud_sdk_container))
+}
+
 pub fn wrap_kube_tty_cmd(cmd: &str, cloud_sdk_container: &str) -> String {
     if cloud_sdk_container.is_empty() {
         if let Some(rest) = cmd.trim().strip_prefix("kubectl ") {
-            return format!("{} {}", resolve_host_kubectl_bin(), rest.trim_start());
+            return format!("{} {}", quote_bin_if_needed(resolve_host_kubectl_bin()), rest.trim_start());
         }
         return cmd.to_string();
     }
 
+    let container_arg = match format_docker_container_arg(cloud_sdk_container) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    };
     let exec_inner = format!("exec {}", cmd.trim());
-    format!("docker exec -it {} sh -c {}", cloud_sdk_container, shell_single_quote(&exec_inner))
+    format!("docker exec -it {} sh -c {}", container_arg, shell_single_quote(&exec_inner))
 }
 
 pub fn wrap_kube_watched_cmd(cmd: &str, cloud_sdk_container: &str) -> String {
@@ -131,23 +239,30 @@ pub fn wrap_kube_watched_cmd(cmd: &str, cloud_sdk_container: &str) -> String {
         return cmd.to_string();
     }
 
-    let (first_part, rest_pipe) = match cmd.split_once('|') {
-        Some((first, rest)) => (first.trim(), format!(" | {}", rest.trim())),
-        None => (cmd.trim(), String::new()),
+    let container_arg = match format_docker_container_arg(cloud_sdk_container) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let (first_part, rest_pipe) = match split_shell_pipe_outside_quotes(cmd) {
+        (first, Some(rest)) => (first, format!(" | {}", rest)),
+        (first, None) => (first, String::new()),
     };
 
     // Bind container process lifetime to docker exec stdin (duplicated to fd 3).
-    // When host sq exits or receives Ctrl+C, stdin closes -> cat wakes on EOF and terminates the process.
+    // When host sq exits or receives Ctrl+C, stdin closes -> read wakes on EOF and terminates the process.
     let inner = format!(
-        "exec 3<&0; </dev/null 3<&- {} & pid=$!; \
-         (cat <&3 >/dev/null 2>&1; if kill -0 $pid 2>/dev/null; then kill -TERM $pid 2>/dev/null; \
-         i=0; while kill -0 $pid 2>/dev/null && [ $i -lt 10 ]; do sleep 0.1; i=$((i+1)); done; \
-         kill -KILL $pid 2>/dev/null; fi) >/dev/null 2>&1 & watcher=$!; \
+        "exec 3<&0; {{ {}; }} </dev/null 3<&- & pid=$!; \
+         (while read -r _ <&3; do :; done; if kill -0 $pid 2>/dev/null; then kill -TERM $pid 2>/dev/null; \
+         sleep 1; kill -KILL $pid 2>/dev/null; fi) >/dev/null 2>&1 & watcher=$!; \
          exec 3<&-; wait $pid 2>/dev/null; ret=$?; kill -KILL $watcher 2>/dev/null; exit $ret",
         first_part
     );
 
-    format!("docker exec -i {} sh -c {}{}", cloud_sdk_container, shell_single_quote(&inner), rest_pipe)
+    format!("docker exec -i {} sh -c {}{}", container_arg, shell_single_quote(&inner), rest_pipe)
 }
 
 fn wrap_kube_stdin_cmd(cmd: &str, cloud_sdk_container: &str, hard_timeout_secs: u64) -> String {
@@ -155,9 +270,17 @@ fn wrap_kube_stdin_cmd(cmd: &str, cloud_sdk_container: &str, hard_timeout_secs: 
         return cmd.to_string();
     }
 
-    let (first_part, rest_pipe) = match cmd.split_once('|') {
-        Some((first, rest)) => (first.trim(), format!(" | {}", rest.trim())),
-        None => (cmd.trim(), String::new()),
+    let container_arg = match format_docker_container_arg(cloud_sdk_container) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    };
+
+    let (first_part, rest_pipe) = match split_shell_pipe_outside_quotes(cmd) {
+        (first, Some(rest)) => (first, format!(" | {}", rest)),
+        (first, None) => (first, String::new()),
     };
 
     let inner = format!(
@@ -165,17 +288,17 @@ fn wrap_kube_stdin_cmd(cmd: &str, cloud_sdk_container: &str, hard_timeout_secs: 
         hard_timeout_secs, first_part, first_part
     );
 
-    format!("docker exec -i {} sh -c {}{}", cloud_sdk_container, shell_single_quote(&inner), rest_pipe)
+    format!("docker exec -i {} sh -c {}{}", container_arg, shell_single_quote(&inner), rest_pipe)
 }
 
 fn kill_child_group(child: &mut Child, use_process_group: bool) {
     #[cfg(unix)]
-    if use_process_group {
-        let pid = child.id() as i32;
-        if pid > 0 {
-            unsafe {
-                let _ = libc::kill(-pid, libc::SIGKILL);
-            }
+    if use_process_group
+        && let Ok(pid) = i32::try_from(child.id())
+        && pid > 1
+    {
+        unsafe {
+            let _ = libc::kill(-pid, libc::SIGKILL);
         }
     }
     let _ = child.kill();
@@ -200,30 +323,72 @@ fn is_transient_kube_error(timed_out: bool, stderr_lower: &str, combined_lower: 
         "request canceled",
     ];
 
-    let target = if !stderr_lower.is_empty() { stderr_lower } else { combined_lower };
-    patterns.iter().any(|p| target.contains(p))
+    patterns.iter().any(|p| stderr_lower.contains(p) || combined_lower.contains(p))
 }
 
-fn is_retryable_kube_cmd(cmd: &str, timed_out: bool, stderr_lower: &str, combined_lower: &str) -> bool {
-    let trimmed = cmd.trim();
-    if trimmed.starts_with("kubectl config ") {
-        return false;
+fn kube_subcommand(cmd: &str) -> Option<&str> {
+    let mut parts = cmd.split_whitespace();
+    let first = parts.next()?;
+    if !first.ends_with("kubectl") && !first.contains("kubectl.") {
+        return None;
     }
-
-    // For delete commands, only retry when connection/handshake failed before reaching the API server
-    if trimmed.starts_with("kubectl delete ") {
-        let pre_flight_patterns = ["i/o timeout", "tls handshake timeout", "unable to connect to the server"];
-        let target = if !stderr_lower.is_empty() { stderr_lower } else { combined_lower };
-        return pre_flight_patterns.iter().any(|p| target.contains(p));
+    let mut skip_next = false;
+    for tok in parts {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(tok, "-n" | "--namespace" | "--context" | "--kubeconfig" | "--request-timeout") {
+            skip_next = true;
+            continue;
+        }
+        if tok.starts_with('-') {
+            continue;
+        }
+        return Some(tok);
     }
-
-    is_transient_kube_error(timed_out, stderr_lower, combined_lower)
+    None
 }
 
-fn run_captured_once(wrapped_cmd: &str, stdin_data: Option<&str>, hard_timeout: Duration) -> (bool, bool, String, String) {
+fn is_retryable_kube_cmd(cmd: &str, exit_code: Option<i32>, timed_out: bool, stderr_lower: &str, combined_lower: &str) -> bool {
+    match kube_subcommand(cmd) {
+        Some("config") => false,
+        // `kubectl diff` returns exit code 1 when differences exist (never retry!)
+        Some("diff") if exit_code == Some(1) && !timed_out => false,
+        // For delete and rollout, only retry when connection/handshake failed before reaching the API server
+        Some("delete") | Some("rollout") => {
+            let pre_flight_patterns = ["i/o timeout", "tls handshake timeout", "unable to connect to the server"];
+            pre_flight_patterns.iter().any(|p| stderr_lower.contains(p) || combined_lower.contains(p))
+        }
+        _ => is_transient_kube_error(timed_out, stderr_lower, combined_lower),
+    }
+}
+
+fn combine_cmd_output(is_err: bool, stdout_str: String, stderr_str: String) -> String {
+    if !is_err {
+        return if !stdout_str.is_empty() { stdout_str } else { stderr_str };
+    }
+    match (stdout_str.is_empty(), stderr_str.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stdout_str,
+        (true, false) => stderr_str,
+        (false, false) => format!("{}\n{}", stdout_str.trim_end_matches('\n'), stderr_str),
+    }
+}
+
+fn run_captured_once(
+    wrapped_cmd: &str,
+    stdin_data: Option<&str>,
+    keep_stdin_open: bool,
+    hard_timeout: Duration,
+) -> (bool, Option<i32>, bool, String, String) {
     let mut command = Command::new("sh");
     command.arg("-c").arg(wrapped_cmd);
-    command.stdin(Stdio::piped());
+    if stdin_data.is_some() || keep_stdin_open {
+        command.stdin(Stdio::piped());
+    } else {
+        command.stdin(Stdio::null());
+    }
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
 
@@ -234,7 +399,7 @@ fn run_captured_once(wrapped_cmd: &str, stdin_data: Option<&str>, hard_timeout: 
         Ok(c) => c,
         Err(e) => {
             let err_msg = format!("Error spawning command '{}': {}", wrapped_cmd, e);
-            return (true, false, String::new(), err_msg);
+            return (true, None, false, String::new(), err_msg);
         }
     };
 
@@ -267,17 +432,20 @@ fn run_captured_once(wrapped_cmd: &str, stdin_data: Option<&str>, hard_timeout: 
     let start = Instant::now();
     let mut timed_out = false;
     let is_err;
+    let exit_code;
 
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 is_err = !status.success();
+                exit_code = status.code();
                 break;
             }
             Ok(None) => {
                 if start.elapsed() >= hard_timeout {
                     timed_out = true;
                     is_err = true;
+                    exit_code = None;
                     drop(stdin_guard.take());
                     kill_child_group(&mut child, true);
                     break;
@@ -287,7 +455,9 @@ fn run_captured_once(wrapped_cmd: &str, stdin_data: Option<&str>, hard_timeout: 
             Err(e) => {
                 drop(stdin_guard.take());
                 kill_child_group(&mut child, true);
-                return (true, false, String::new(), format!("Error waiting for command '{}': {}", wrapped_cmd, e));
+                let _ = stdout_handle.map(|h| h.join());
+                let _ = stderr_handle.map(|h| h.join());
+                return (true, None, false, String::new(), format!("Error waiting for command '{}': {}", wrapped_cmd, e));
             }
         }
     }
@@ -297,7 +467,7 @@ fn run_captured_once(wrapped_cmd: &str, stdin_data: Option<&str>, hard_timeout: 
     let stdout_str = stdout_handle.and_then(|h| h.join().ok()).unwrap_or_default();
     let stderr_str = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
-    (is_err, timed_out, stdout_str, stderr_str)
+    (is_err, exit_code, timed_out, stdout_str, stderr_str)
 }
 
 pub fn exec_kube_tty(cmd: &str, cloud_sdk_container: &str, check: bool) -> (bool, String) {
@@ -309,6 +479,7 @@ pub fn exec_kube_stream(cmd: &str, cloud_sdk_container: &str, check: bool) -> (b
     let wrapped = wrap_kube_watched_cmd(cmd, cloud_sdk_container);
 
     let interrupted = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
     let signal_handle = Signals::new([SIGINT, SIGTERM, SIGHUP]).ok().map(|mut signals| {
         let handle = signals.handle();
         let flag = Arc::clone(&interrupted);
@@ -322,7 +493,11 @@ pub fn exec_kube_stream(cmd: &str, cloud_sdk_container: &str, check: bool) -> (b
 
     let mut command = Command::new("sh");
     command.arg("-c").arg(&wrapped);
-    command.stdin(Stdio::piped());
+    if cloud_sdk_container.is_empty() {
+        command.stdin(Stdio::null());
+    } else {
+        command.stdin(Stdio::piped());
+    }
     command.stdout(Stdio::inherit());
     command.stderr(Stdio::inherit());
 
@@ -332,6 +507,7 @@ pub fn exec_kube_stream(cmd: &str, cloud_sdk_container: &str, check: bool) -> (b
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
+            #[cfg(unix)]
             if let Some(h) = signal_handle {
                 h.close();
             }
@@ -343,7 +519,7 @@ pub fn exec_kube_stream(cmd: &str, cloud_sdk_container: &str, check: bool) -> (b
         }
     };
 
-    // Keep stdin pipe open while streaming; dropping it immediately signals the container watcher to stop stern.
+    // Keep stdin pipe open while streaming inside Docker; dropping it immediately signals the container watcher to stop.
     let mut stdin_guard = child.stdin.take();
     let is_err;
 
@@ -351,22 +527,27 @@ pub fn exec_kube_stream(cmd: &str, cloud_sdk_container: &str, check: bool) -> (b
         if interrupted.load(Ordering::SeqCst) {
             drop(stdin_guard.take());
             #[cfg(unix)]
-            if cloud_sdk_container.is_empty() {
-                let pid = child.id() as i32;
-                if pid > 0 {
-                    unsafe {
-                        let _ = libc::kill(-pid, libc::SIGTERM);
-                    }
+            if cloud_sdk_container.is_empty()
+                && let Ok(pid) = i32::try_from(child.id())
+                && pid > 1
+            {
+                unsafe {
+                    let _ = libc::kill(-pid, libc::SIGTERM);
                 }
             }
-            let deadline = Instant::now() + Duration::from_millis(600);
+            let mut reaped = false;
+            let deadline = Instant::now() + Duration::from_millis(1200);
             while Instant::now() < deadline {
                 if let Ok(Some(_)) = child.try_wait() {
+                    reaped = true;
                     break;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
-            kill_child_group(&mut child, true);
+            if !reaped {
+                kill_child_group(&mut child, true);
+            }
+            #[cfg(unix)]
             if let Some(h) = signal_handle {
                 h.close();
             }
@@ -383,6 +564,8 @@ pub fn exec_kube_stream(cmd: &str, cloud_sdk_container: &str, check: bool) -> (b
             }
             Err(e) => {
                 eprintln!("Error waiting for command '{}': {}", wrapped, e);
+                drop(stdin_guard.take());
+                kill_child_group(&mut child, true);
                 is_err = true;
                 break;
             }
@@ -390,6 +573,7 @@ pub fn exec_kube_stream(cmd: &str, cloud_sdk_container: &str, check: bool) -> (b
     }
 
     drop(stdin_guard);
+    #[cfg(unix)]
     if let Some(h) = signal_handle {
         h.close();
     }
@@ -403,7 +587,7 @@ pub fn exec_kube_stream(cmd: &str, cloud_sdk_container: &str, check: bool) -> (b
 
 pub fn exec_kube(cmd: &str, cloud_sdk_container: &str, check: bool, show_output: bool) -> (bool, String) {
     if show_output {
-        if cmd.contains('|') {
+        if split_shell_pipe_outside_quotes(cmd).1.is_some() {
             return exec_kube_stream(cmd, cloud_sdk_container, check);
         }
         return exec_kube_tty(cmd, cloud_sdk_container, check);
@@ -411,13 +595,15 @@ pub fn exec_kube(cmd: &str, cloud_sdk_container: &str, check: bool, show_output:
 
     let (prepared_cmd, hard_timeout) = prepare_kube_command(cmd, cloud_sdk_container.is_empty());
     let wrapped = wrap_kube_watched_cmd(&prepared_cmd, cloud_sdk_container);
+    let keep_stdin_open = !cloud_sdk_container.is_empty();
 
     let mut last_err = false;
     let mut last_output = String::new();
 
     for attempt in 0..=KUBE_MAX_RETRIES {
-        let (is_err, timed_out, stdout_str, stderr_str) = run_captured_once(&wrapped, None, hard_timeout);
-        let mut combined_output = if !stdout_str.is_empty() { stdout_str } else { stderr_str.clone() };
+        let (is_err, exit_code, timed_out, stdout_str, stderr_str) = run_captured_once(&wrapped, None, keep_stdin_open, hard_timeout);
+        let stderr_lower = stderr_str.to_lowercase();
+        let mut combined_output = combine_cmd_output(is_err, stdout_str, stderr_str);
         if timed_out && combined_output.trim().is_empty() {
             combined_output = format!("Error: command timed out after {}s: {}", hard_timeout.as_secs(), cmd);
         }
@@ -429,9 +615,8 @@ pub fn exec_kube(cmd: &str, cloud_sdk_container: &str, check: bool, show_output:
             return (false, last_output);
         }
 
-        let stderr_lower = stderr_str.to_lowercase();
         let combined_lower = last_output.to_lowercase();
-        if attempt < KUBE_MAX_RETRIES && is_retryable_kube_cmd(cmd, timed_out, &stderr_lower, &combined_lower) {
+        if attempt < KUBE_MAX_RETRIES && is_retryable_kube_cmd(cmd, exit_code, timed_out, &stderr_lower, &combined_lower) {
             thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1)));
             continue;
         }
@@ -506,8 +691,12 @@ pub fn exec_stdin(cmd: &str, stdin_data: &str, check: bool, show_output: bool) -
             }
         };
 
+        // Write stdin on a background thread so wait_with_output() drains stdout/stderr concurrently without deadlocking
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(stdin_data.as_bytes());
+            let payload = stdin_data.as_bytes().to_vec();
+            thread::spawn(move || {
+                let _ = stdin.write_all(&payload);
+            });
         }
 
         let output = child.wait_with_output();
@@ -517,7 +706,7 @@ pub fn exec_stdin(cmd: &str, stdin_data: &str, check: bool, show_output: bool) -
                 let stdout_str = String::from_utf8_lossy(&out.stdout).to_string();
                 let stderr_str = String::from_utf8_lossy(&out.stderr).to_string();
 
-                let combined_output = if !stdout_str.is_empty() { stdout_str } else { stderr_str };
+                let combined_output = combine_cmd_output(is_err, stdout_str, stderr_str);
 
                 if is_err && check {
                     if !combined_output.is_empty() {
@@ -541,21 +730,20 @@ pub fn exec_stdin(cmd: &str, stdin_data: &str, check: bool, show_output: bool) -
 }
 
 pub fn exec_kube_stdin(cmd: &str, stdin_data: &str, cloud_sdk_container: &str, check: bool, show_output: bool) -> (bool, String) {
-    if show_output {
-        let (prepared_cmd, hard_timeout) = prepare_kube_command(cmd, cloud_sdk_container.is_empty());
-        let wrapped = wrap_kube_stdin_cmd(&prepared_cmd, cloud_sdk_container, hard_timeout.as_secs());
-        return exec_stdin(&wrapped, stdin_data, check, true);
-    }
-
     let (prepared_cmd, hard_timeout) = prepare_kube_command(cmd, cloud_sdk_container.is_empty());
     let wrapped = wrap_kube_stdin_cmd(&prepared_cmd, cloud_sdk_container, hard_timeout.as_secs());
+
+    if show_output {
+        return exec_stdin(&wrapped, stdin_data, check, true);
+    }
 
     let mut last_err = false;
     let mut last_output = String::new();
 
     for attempt in 0..=KUBE_MAX_RETRIES {
-        let (is_err, timed_out, stdout_str, stderr_str) = run_captured_once(&wrapped, Some(stdin_data), hard_timeout);
-        let mut combined_output = if !stdout_str.is_empty() { stdout_str } else { stderr_str.clone() };
+        let (is_err, exit_code, timed_out, stdout_str, stderr_str) = run_captured_once(&wrapped, Some(stdin_data), false, hard_timeout);
+        let stderr_lower = stderr_str.to_lowercase();
+        let mut combined_output = combine_cmd_output(is_err, stdout_str, stderr_str);
         if timed_out && combined_output.trim().is_empty() {
             combined_output = format!("Error: command timed out after {}s: {}", hard_timeout.as_secs(), cmd);
         }
@@ -567,9 +755,8 @@ pub fn exec_kube_stdin(cmd: &str, stdin_data: &str, cloud_sdk_container: &str, c
             return (false, last_output);
         }
 
-        let stderr_lower = stderr_str.to_lowercase();
         let combined_lower = last_output.to_lowercase();
-        if attempt < KUBE_MAX_RETRIES && is_retryable_kube_cmd(cmd, timed_out, &stderr_lower, &combined_lower) {
+        if attempt < KUBE_MAX_RETRIES && is_retryable_kube_cmd(cmd, exit_code, timed_out, &stderr_lower, &combined_lower) {
             thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1)));
             continue;
         }
@@ -620,7 +807,7 @@ pub fn exec(cmd: &str, check: bool, show_output: bool) -> (bool, String) {
                 let stdout_str = String::from_utf8_lossy(&out.stdout).to_string();
                 let stderr_str = String::from_utf8_lossy(&out.stderr).to_string();
 
-                let combined_output = if !stdout_str.is_empty() { stdout_str } else { stderr_str };
+                let combined_output = combine_cmd_output(is_err, stdout_str, stderr_str);
 
                 if is_err && check {
                     if !combined_output.is_empty() {
@@ -643,41 +830,82 @@ pub fn exec(cmd: &str, check: bool, show_output: bool) -> (bool, String) {
     }
 }
 
+/// Parse column segments `(char_start_idx, trimmed_header)` separated by 2+ ASCII spaces.
+fn parse_header_columns(line: &str) -> Vec<(usize, String)> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut cols: Vec<(usize, String)> = Vec::new();
+    let mut i = 0;
+
+    while i < chars.len() {
+        while i < chars.len() && chars[i] == ' ' {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let start = i;
+        while i < chars.len() {
+            if chars[i] == ' ' && i + 1 < chars.len() && chars[i + 1] == ' ' {
+                break;
+            }
+            i += 1;
+        }
+        let text: String = chars[start..i].iter().collect();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            cols.push((start, trimmed.to_string()));
+        }
+    }
+
+    cols
+}
+
+fn slice_chars(line: &str, start_char: usize, end_char: Option<usize>) -> String {
+    let mut iter = line.char_indices().skip(start_char);
+    let Some((start_byte, _)) = iter.next() else {
+        return String::new();
+    };
+    let end_byte = match end_char {
+        Some(ec) if ec > start_char => {
+            let remaining = ec - start_char - 1;
+            iter.nth(remaining).map(|(b, _)| b).unwrap_or(line.len())
+        }
+        Some(_) => start_byte,
+        None => line.len(),
+    };
+    line[start_byte..end_byte].trim().to_string()
+}
+
 pub fn table_loader<S: AsRef<str>>(value: &str, headers: &[S]) -> Vec<HashMap<String, String>> {
     let lines: Vec<&str> = value.lines().collect();
-    if lines.is_empty() {
+    if lines.is_empty() || headers.is_empty() {
         return Vec::new();
     }
 
     let headers_str: Vec<&str> = headers.iter().map(|h| h.as_ref()).collect();
 
-    let mut header_line_idx = None;
+    let mut chosen_header: Option<(usize, Vec<(usize, String)>)> = None;
     for (i, line) in lines.iter().enumerate() {
-        let upper = line.to_uppercase();
-        for &hdr in &headers_str {
-            if upper.contains(&hdr.to_uppercase()) {
-                header_line_idx = Some(i);
-                break;
-            }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("WARNING:") {
+            continue;
         }
-        if header_line_idx.is_some() {
+        let cols = parse_header_columns(line);
+        let exact_match = cols.iter().any(|(_, col_name)| headers_str.iter().any(|h| col_name.eq_ignore_ascii_case(h)));
+        if exact_match {
+            chosen_header = Some((i, cols));
             break;
         }
     }
 
-    let header_idx = match header_line_idx {
-        Some(idx) => idx,
-        None => return Vec::new(),
+    let Some((header_idx, parsed_cols)) = chosen_header else {
+        return Vec::new();
     };
-
-    let raw_header = lines[header_idx];
-    let raw_header_upper = raw_header.to_uppercase();
 
     let mut target_positions: Vec<(String, usize)> = Vec::new();
     for &hdr in &headers_str {
-        let hdr_upper = hdr.to_uppercase();
-        if let Some(pos) = raw_header_upper.find(&hdr_upper) {
-            target_positions.push((hdr.to_string(), pos));
+        if let Some((pos, _)) = parsed_cols.iter().find(|(_, col_name)| col_name.eq_ignore_ascii_case(hdr)) {
+            target_positions.push((hdr.to_string(), *pos));
         }
     }
 
@@ -685,23 +913,7 @@ pub fn table_loader<S: AsRef<str>>(value: &str, headers: &[S]) -> Vec<HashMap<St
         return Vec::new();
     }
 
-    // Collect start positions of columns in raw_header (separated by 2 or more spaces)
-    let mut all_starts: Vec<usize> = Vec::new();
-    let bytes = raw_header.as_bytes();
-    let mut in_spaces = true;
-    for i in 0..raw_header.len() {
-        let is_space = bytes[i] == b' ';
-        if !is_space && in_spaces {
-            all_starts.push(i);
-            in_spaces = false;
-        } else if is_space && i + 1 < raw_header.len() && bytes[i + 1] == b' ' {
-            in_spaces = true;
-        }
-    }
-
-    for (_, pos) in &target_positions {
-        all_starts.push(*pos);
-    }
+    let mut all_starts: Vec<usize> = parsed_cols.iter().map(|(pos, _)| *pos).collect();
     all_starts.sort();
     all_starts.dedup();
 
@@ -715,15 +927,8 @@ pub fn table_loader<S: AsRef<str>>(value: &str, headers: &[S]) -> Vec<HashMap<St
         let mut row_map = HashMap::new();
 
         for (hdr_name, start_pos) in &target_positions {
-            let end_pos = all_starts.iter().copied().find(|&p| p > *start_pos).unwrap_or(line.len());
-
-            let val = if *start_pos >= line.len() {
-                String::new()
-            } else {
-                let actual_end = std::cmp::min(end_pos, line.len());
-                line[*start_pos..actual_end].trim().to_string()
-            };
-
+            let end_pos = all_starts.iter().copied().find(|&p| p > *start_pos);
+            let val = slice_chars(line, *start_pos, end_pos);
             row_map.insert(hdr_name.clone(), val);
         }
 
@@ -739,30 +944,30 @@ pub fn table_print<S: AsRef<str>>(headers: &[S], items: &[Vec<String>]) -> Strin
     }
 
     let headers_str: Vec<&str> = headers.iter().map(|h| h.as_ref()).collect();
-    let mut col_widths: Vec<usize> = headers_str.iter().map(|h| h.len()).collect();
+    let mut col_widths: Vec<usize> = headers_str.iter().map(|h| visible_width(h)).collect();
 
     for row in items {
         for (i, cell) in row.iter().enumerate() {
             if i < col_widths.len() {
-                col_widths[i] = col_widths[i].max(cell.len());
+                col_widths[i] = col_widths[i].max(visible_width(cell));
             }
         }
     }
 
     let mut lines = Vec::new();
 
-    // Format Header
     let mut header_line = String::new();
     for (i, &hdr) in headers_str.iter().enumerate() {
         if i == headers_str.len() - 1 {
             header_line.push_str(hdr);
         } else {
-            header_line.push_str(&format!("{:<width$}   ", hdr, width = col_widths[i]));
+            let pad = col_widths[i].saturating_sub(visible_width(hdr)) + 3;
+            header_line.push_str(hdr);
+            header_line.push_str(&" ".repeat(pad));
         }
     }
     lines.push(header_line);
 
-    // Format Rows
     for row in items {
         let mut row_line = String::new();
         for (i, _hdr) in headers_str.iter().enumerate() {
@@ -770,7 +975,9 @@ pub fn table_print<S: AsRef<str>>(headers: &[S], items: &[Vec<String>]) -> Strin
             if i == headers_str.len() - 1 {
                 row_line.push_str(cell);
             } else {
-                row_line.push_str(&format!("{:<width$}   ", cell, width = col_widths[i]));
+                let pad = col_widths[i].saturating_sub(visible_width(cell)) + 3;
+                row_line.push_str(cell);
+                row_line.push_str(&" ".repeat(pad));
             }
         }
         lines.push(row_line);
@@ -821,32 +1028,53 @@ mod tests {
     }
 
     #[test]
-    fn test_wrap_kube_commands() {
-        let watched = wrap_kube_watched_cmd("stern --color always app 2>&1 | sed -E -u \"s/a/b/g\"", "cloud-sdk-prod-id");
-        assert!(watched.starts_with("docker exec -i cloud-sdk-prod-id sh -c 'exec 3<&0;"));
+    fn test_wrap_kube_commands_and_pipe_splitting() {
+        let watched = wrap_kube_watched_cmd("stern --color always -e 'health|ready' app 2>&1 | sed -E -u \"s/a/b/g\"", "cloud-sdk-prod-id");
+        assert!(watched.starts_with("docker exec -i 'cloud-sdk-prod-id' sh -c 'exec 3<&0;"));
         assert!(watched.ends_with("' | sed -E -u \"s/a/b/g\""));
 
         let tty = wrap_kube_tty_cmd("kubectl exec -it pod-1 -- bash", "cloud-sdk-prod-id");
-        assert_eq!(tty, "docker exec -it cloud-sdk-prod-id sh -c 'exec kubectl exec -it pod-1 -- bash'");
+        assert_eq!(tty, "docker exec -it 'cloud-sdk-prod-id' sh -c 'exec kubectl exec -it pod-1 -- bash'");
 
         let local = wrap_kube_watched_cmd("kubectl get pod", "");
         assert_eq!(local, "kubectl get pod");
+
+        // Quoted pipe or `||` must NOT split
+        assert_eq!(split_shell_pipe_outside_quotes("stern -e \"a|b\" app || true"), ("stern -e \"a|b\" app || true", None));
+        assert!(!is_valid_container_name("sdk; id"));
+        assert!(!is_valid_container_name("-u root"));
+        assert!(is_valid_container_name("cloud-sdk_1.0"));
     }
 
     #[test]
     fn test_retryable_kube_cmd() {
-        assert!(is_retryable_kube_cmd("kubectl get pod", false, "unable to connect to the server: dial tcp: i/o timeout", ""));
-        assert!(is_retryable_kube_cmd("kubectl top pod", true, "", ""));
-        assert!(!is_retryable_kube_cmd("kubectl config current-context", true, "i/o timeout", ""));
-        assert!(!is_retryable_kube_cmd("kubectl apply -f -", false, "error: invalid value", ""));
-        assert!(is_retryable_kube_cmd("kubectl delete pods p1", false, "net/http: tls handshake timeout", ""));
-        assert!(!is_retryable_kube_cmd("kubectl delete pods p1", true, "context deadline exceeded", ""));
+        assert!(is_retryable_kube_cmd("kubectl get pod", Some(1), false, "unable to connect to the server: dial tcp: i/o timeout", ""));
+        assert!(is_retryable_kube_cmd("kubectl top pod", None, true, "", ""));
+        assert!(!is_retryable_kube_cmd("kubectl config current-context", Some(1), true, "i/o timeout", ""));
+        assert!(!is_retryable_kube_cmd("kubectl apply -f -", Some(1), false, "error: invalid value", ""));
+        assert!(is_retryable_kube_cmd("kubectl delete pods p1", Some(1), false, "net/http: tls handshake timeout", ""));
+        assert!(!is_retryable_kube_cmd("kubectl delete pods p1", None, true, "context deadline exceeded", ""));
+        assert!(!is_retryable_kube_cmd("kubectl -n prod delete pods p1", None, true, "context deadline exceeded", ""));
+        assert!(!is_retryable_kube_cmd("kubectl rollout restart deploy/api", None, true, "context deadline exceeded", ""));
+        assert!(!is_retryable_kube_cmd("kubectl diff -f -", Some(1), false, "i/o timeout", "i/o timeout"));
+    }
+
+    #[test]
+    fn test_table_loader_utf8_safety_and_exact_headers() {
+        // Multi-byte UTF-8 straddling byte offset 10 must never panic
+        let raw = "WARNING: image platform mismatch\nIMAGE      AGE\n123456789é 2d\nnginx      5h\n";
+        let loaded = table_loader(raw, &["IMAGE", "AGE"]);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].get("IMAGE").map(String::as_str), Some("123456789é"));
+        assert_eq!(loaded[0].get("AGE").map(String::as_str), Some("2d"));
+        assert_eq!(loaded[1].get("IMAGE").map(String::as_str), Some("nginx"));
+        assert_eq!(loaded[1].get("AGE").map(String::as_str), Some("5h"));
     }
 
     #[test]
     fn test_watched_shell_kills_child_on_stdin_eof() {
-        let inner = "exec 3<&0; </dev/null 3<&- sleep 30 & pid=$!; \
-                     (cat <&3 >/dev/null 2>&1; if kill -0 $pid 2>/dev/null; then kill -TERM $pid 2>/dev/null; fi) >/dev/null 2>&1 & watcher=$!; \
+        let inner = "exec 3<&0; { sleep 30; } </dev/null 3<&- & pid=$!; \
+                     (while read -r _ <&3; do :; done; if kill -0 $pid 2>/dev/null; then kill -TERM $pid 2>/dev/null; fi) >/dev/null 2>&1 & watcher=$!; \
                      exec 3<&-; wait $pid 2>/dev/null; ret=$?; kill -KILL $watcher 2>/dev/null; exit $ret";
 
         let mut child = Command::new("sh").arg("-c").arg(inner).stdin(Stdio::piped()).spawn().unwrap();

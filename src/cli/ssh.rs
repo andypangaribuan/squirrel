@@ -8,6 +8,7 @@
  */
 
 use crate::{color, util};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,8 +17,10 @@ use std::process::{Command, Stdio};
 pub fn run(args: &[String]) {
     if args.first().is_some_and(|a| a == "_filter") {
         let query = args.get(1..).map(|s| s.join(" ")).unwrap_or_default();
-        let entries = collect_ssh_entries(&ssh_dir());
-        print!("{}", render_filtered(&entries, &query));
+        if let Ok(dir) = ssh_dir() {
+            let entries = collect_ssh_entries(&dir);
+            print!("{}", render_filtered(&entries, &query));
+        }
         return;
     }
 
@@ -27,8 +30,16 @@ pub fn run(args: &[String]) {
         if arg == "-h" || arg == "--help" {
             print_help();
             return;
+        } else if arg.starts_with('-') {
+            eprintln!("{}", color::bold_red(&format!("Unknown option: {}", arg)));
+            print_help();
+            std::process::exit(1);
         } else if direct.is_none() {
             direct = Some(arg.clone());
+        } else {
+            eprintln!("{}", color::bold_red(&format!("Unexpected extra argument: {}", arg)));
+            print_help();
+            std::process::exit(1);
         }
     }
 
@@ -43,18 +54,27 @@ pub fn run(args: &[String]) {
 }
 
 pub fn select_ssh_host(prompt: &str) -> Option<String> {
-    let entries = collect_ssh_entries(&ssh_dir());
+    let dir = match ssh_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&e));
+            std::process::exit(1);
+        }
+    };
+
+    let entries = collect_ssh_entries(&dir);
     if entries.is_empty() {
         eprintln!("No SSH hosts found in ~/.ssh");
         std::process::exit(1);
     }
 
     let initial_output = render_filtered(&entries, "");
-    let exe_path = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "sq".to_string());
-    let reload_cmd = format!("{} ssh _filter {{q}}", shell_single_quote(&exe_path));
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sq"));
 
     let mut cmd = Command::new("fzf");
-    cmd.arg("--ansi")
+    cmd.env("SHELL", "/bin/sh")
+        .env("SQ_BIN", &exe_path)
+        .arg("--ansi")
         .arg("--disabled")
         .arg("--no-sort")
         .arg("--layout=reverse")
@@ -64,7 +84,7 @@ pub fn select_ssh_host(prompt: &str) -> Option<String> {
         .arg("--delimiter=\t")
         .arg("--with-nth=2")
         .arg("--bind")
-        .arg(format!("change:reload:{}", reload_cmd))
+        .arg("change:reload:\"$SQ_BIN\" ssh _filter {q}")
         .arg("--bind")
         .arg("load:pos(2)")
         .arg("--bind")
@@ -74,11 +94,11 @@ pub fn select_ssh_host(prompt: &str) -> Option<String> {
         .arg("--bind")
         .arg("ctrl-j:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
         .arg("--bind")
-        .arg("up:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("up:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
         .arg("--bind")
-        .arg("ctrl-p:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("ctrl-p:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
         .arg("--bind")
-        .arg("ctrl-k:up+transform:case {1} in H) [ \"$FZF_POS\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("ctrl-k:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
         .arg("--bind")
         .arg("enter:transform:[ {1} = I ] && echo accept")
         .arg("--bind")
@@ -128,20 +148,29 @@ pub fn select_ssh_host(prompt: &str) -> Option<String> {
     let _display = parts.next();
     let host = parts.next().unwrap_or("").trim();
 
-    if kind == "I" && !host.is_empty() { Some(host.to_string()) } else { None }
+    if kind == "I" && !host.is_empty() && !host.starts_with('-') { Some(host.to_string()) } else { None }
 }
 
-fn ssh_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join(".ssh")
+fn ssh_dir() -> Result<PathBuf, String> {
+    let home = std::env::var("HOME").map_err(|_| "HOME environment variable is not set".to_string())?;
+    let path = PathBuf::from(&home);
+    if home.trim().is_empty() || !path.is_absolute() {
+        return Err("HOME environment variable must be an absolute path".to_string());
+    }
+    Ok(path.join(".ssh"))
 }
 
-fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+fn sanitize_token(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
 }
 
 fn exec_ssh(host: &str) {
-    let status = Command::new("ssh").arg(host).stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).status();
+    if host.is_empty() || host.starts_with('-') {
+        eprintln!("{}", color::bold_red(&format!("Invalid SSH host: '{}'", host)));
+        std::process::exit(1);
+    }
+
+    let status = Command::new("ssh").arg("--").arg(host).stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).status();
 
     match status {
         Ok(s) => {
@@ -158,6 +187,7 @@ fn exec_ssh(host: &str) {
 
 fn parse_ssh_hosts_str(content: &str) -> Vec<String> {
     let mut hosts = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for raw_line in content.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -171,9 +201,20 @@ fn parse_ssh_hosts_str(content: &str) -> Vec<String> {
             continue;
         }
         let rest = line[split_pos..].trim_start_matches(|c: char| c.is_whitespace() || c == '=');
-        for token in rest.split_whitespace() {
-            if !token.contains('*') && !token.contains('?') && !token.contains('!') {
-                hosts.push(token.to_string());
+        for raw_token in rest.split_whitespace() {
+            let unquoted = raw_token.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(raw_token);
+            let token = sanitize_token(unquoted);
+            if token.is_empty()
+                || token.starts_with('-')
+                || token.contains('*')
+                || token.contains('?')
+                || token.contains('!')
+                || token.contains('#')
+            {
+                continue;
+            }
+            if seen.insert(token.clone()) {
+                hosts.push(token);
             }
         }
     }
@@ -189,11 +230,15 @@ fn parse_ssh_hosts(path: &Path) -> Vec<String> {
 
 fn collect_ssh_entries(dir: &Path) -> Vec<(String, String)> {
     let mut entries = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
 
     let main_cfg = dir.join("config");
     if main_cfg.is_file() {
         for host in parse_ssh_hosts(&main_cfg) {
-            entries.push(("config".to_string(), host));
+            let pair = ("config".to_string(), host);
+            if seen.insert(pair.clone()) {
+                entries.push(pair);
+            }
         }
     }
 
@@ -205,15 +250,18 @@ fn collect_ssh_entries(dir: &Path) -> Vec<(String, String)> {
             .flatten()
             .filter_map(|e| {
                 let p = e.path();
-                let name = e.file_name().to_string_lossy().to_string();
-                if !name.starts_with('.') && p.is_file() { Some((name, p)) } else { None }
+                let name = sanitize_token(&e.file_name().to_string_lossy());
+                if !name.is_empty() && !name.starts_with('.') && p.is_file() { Some((name, p)) } else { None }
             })
             .collect();
         files.sort_by_key(|(name, _)| name.to_lowercase());
 
         for (name, path) in files {
             for host in parse_ssh_hosts(&path) {
-                entries.push((name.clone(), host));
+                let pair = (name.clone(), host);
+                if seen.insert(pair.clone()) {
+                    entries.push(pair);
+                }
             }
         }
     }
@@ -239,22 +287,27 @@ fn render_filtered(entries: &[(String, String)], query: &str) -> String {
     let terms: Vec<&str> = q_lower.split_whitespace().collect();
 
     let mut out = String::new();
-    let mut last_sec = "";
+    let mut last_sec = String::new();
 
     for (sec, host) in entries {
-        let hay = format!("{} {}", sec, host).to_lowercase();
+        let safe_sec = sanitize_token(sec);
+        let safe_host = sanitize_token(host);
+        if safe_sec.is_empty() || safe_host.is_empty() {
+            continue;
+        }
+        let hay = format!("{} {}", safe_sec, safe_host).to_lowercase();
         if !terms.iter().all(|t| fuzzy_match(&hay, t)) {
             continue;
         }
 
-        if sec.as_str() != last_sec {
+        if safe_sec != last_sec {
             if !last_sec.is_empty() {
                 out.push_str("S\t \t\n");
             }
-            out.push_str(&format!("H\t\x1b[1;96m{}\x1b[0m\t\n", sec));
-            last_sec = sec.as_str();
+            out.push_str(&format!("H\t\x1b[1;96m{}\x1b[0m\t\n", safe_sec));
+            last_sec = safe_sec;
         }
-        out.push_str(&format!("I\t  \x1b[97m{}\x1b[0m\t{}\n", host, host));
+        out.push_str(&format!("I\t  \x1b[97m{}\x1b[0m\t{}\n", safe_host, safe_host));
     }
 
     out
@@ -287,7 +340,7 @@ mod tests {
 Host *
     ServerAliveInterval 60
 
-Host prod-api prod-worker !excluded
+Host prod-api "prod-worker" !excluded -oProxyCommand=evil prod-api
     HostName 10.0.0.1
 
 host=staging-db

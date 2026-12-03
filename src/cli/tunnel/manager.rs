@@ -8,8 +8,8 @@
  */
 
 use super::config::{
-    ActiveRecord, MAX_LOG_LINES, TRIM_LOG_LINES, TunnelItem, TunnelStatus, current_timestamp, is_pid_alive, load_active, load_items,
-    modify_active, trim_all_log_files,
+    ActiveRecord, TunnelItem, TunnelStatus, current_timestamp, is_pid_alive, load_active, load_items, modify_active, safe_name_for_id,
+    validate_signal_pid,
 };
 use std::{
     process::{Command, Stdio},
@@ -17,8 +17,21 @@ use std::{
     time::Duration,
 };
 
+/// Non-blockingly reap any exited worker child processes spawned by this process (prevents TUI zombies).
+pub fn reap_zombies() {
+    #[cfg(unix)]
+    loop {
+        let mut status: libc::c_int = 0;
+        let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        if pid <= 0 {
+            break;
+        }
+    }
+}
+
 pub fn start_tunnel(item: &TunnelItem) -> Result<(), String> {
     let item_id = item.item_id();
+    reap_zombies();
 
     // Check if already running
     let active = load_active().unwrap_or_default();
@@ -51,6 +64,7 @@ pub fn start_tunnel(item: &TunnelItem) -> Result<(), String> {
         name: item.name.clone(),
         worker_pid,
         tunnel_pid: None,
+        is_docker: item.is_docker(),
         status: TunnelStatus::Connecting,
         updated_at: current_timestamp(),
         connected_at: None,
@@ -59,13 +73,21 @@ pub fn start_tunnel(item: &TunnelItem) -> Result<(), String> {
     };
 
     let _ = modify_active(|records| {
+        // Do not overwrite if the worker already updated its own record (e.g. Connected + tunnel_pid)
+        if let Some(existing) = records.get(item_id)
+            && existing.worker_pid == worker_pid
+        {
+            return;
+        }
         records.insert(item_id.to_string(), entry);
     });
 
     Ok(())
 }
 
-pub fn stop_tunnel(tunnel_id_or_name: &str) -> Result<(), String> {
+pub fn stop_tunnel(tunnel_id_or_name: &str) -> Result<bool, String> {
+    reap_zombies();
+
     let record = modify_active(|active| {
         let target_key = if active.contains_key(tunnel_id_or_name) {
             Some(tunnel_id_or_name.to_string())
@@ -81,18 +103,23 @@ pub fn stop_tunnel(tunnel_id_or_name: &str) -> Result<(), String> {
 
     let record = match record {
         Some(r) => r,
-        None => return Ok(()),
+        None => return Ok(false),
     };
 
-    // Stop worker process and its process group
-    if record.worker_pid > 0 && is_pid_alive(record.worker_pid) {
+    let my_pid = std::process::id();
+
+    // Stop worker process and its process group safely (never pass <= 1 or negative-wrapped PID to kill!)
+    if record.worker_pid != my_pid
+        && let Some(raw_pid) = validate_signal_pid(record.worker_pid)
+        && is_pid_alive(record.worker_pid)
+    {
         unsafe {
-            libc::kill(-(record.worker_pid as i32), libc::SIGTERM);
-            libc::kill(record.worker_pid as i32, libc::SIGTERM);
+            libc::kill(-raw_pid, libc::SIGTERM);
+            libc::kill(raw_pid, libc::SIGTERM);
         }
 
-        // Wait for it to exit
         for _ in 0..10 {
+            reap_zombies();
             if !is_pid_alive(record.worker_pid) {
                 break;
             }
@@ -101,44 +128,51 @@ pub fn stop_tunnel(tunnel_id_or_name: &str) -> Result<(), String> {
 
         if is_pid_alive(record.worker_pid) {
             unsafe {
-                libc::kill(-(record.worker_pid as i32), libc::SIGKILL);
-                libc::kill(record.worker_pid as i32, libc::SIGKILL);
+                libc::kill(-raw_pid, libc::SIGKILL);
+                libc::kill(raw_pid, libc::SIGKILL);
             }
+            thread::sleep(Duration::from_millis(50));
+            reap_zombies();
         }
     }
 
     // Stop tunnel child process directly if still lingering
     if let Some(tunnel_pid) = record.tunnel_pid
-        && tunnel_pid > 0
+        && tunnel_pid != my_pid
+        && let Some(raw_tpid) = validate_signal_pid(tunnel_pid)
         && is_pid_alive(tunnel_pid)
     {
         unsafe {
-            libc::kill(tunnel_pid as i32, libc::SIGTERM);
+            libc::kill(raw_tpid, libc::SIGTERM);
         }
         thread::sleep(Duration::from_millis(50));
         if is_pid_alive(tunnel_pid) {
             unsafe {
-                libc::kill(tunnel_pid as i32, libc::SIGKILL);
+                libc::kill(raw_tpid, libc::SIGKILL);
             }
         }
     }
 
-    // If docker tunnel container name exists, make sure it is stopped
-    let safe_id = if !record.id.is_empty() { &record.id } else { &record.name };
-    let safe_name = safe_id
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .collect::<String>()
-        .trim_matches('-')
-        .to_string();
-    let container_name = format!("sq-tunnel-{}", safe_name);
+    // Only invoke docker rm -f for Docker-backed tunnels (avoid stalling on SSH tunnels when Docker isn't running).
+    // For legacy active.json entries written before `is_docker` was persisted, fall back to checking items.json.
+    let is_docker_tunnel = record.is_docker
+        || load_items().ok().is_some_and(|items| {
+            let matched = if !record.id.is_empty() { items.iter().find(|i| i.item_id() == record.id) } else { None };
+            matched.or_else(|| items.iter().find(|i| i.name == record.name)).is_some_and(|i| i.is_docker())
+        });
 
-    let _ = Command::new("docker").args(["rm", "-f", &container_name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if is_docker_tunnel {
+        let safe_id = if !record.id.is_empty() { &record.id } else { &record.name };
+        let container_name = format!("sq-tunnel-{}", safe_name_for_id(safe_id));
+        let _ = Command::new("docker").args(["rm", "-f", &container_name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
 
-    Ok(())
+    reap_zombies();
+    Ok(true)
 }
 
 pub fn sync_active_records() {
+    reap_zombies();
     let _ = modify_active(|active| {
         let keys: Vec<String> = active.keys().cloned().collect();
         for key in keys {
@@ -149,7 +183,6 @@ pub fn sync_active_records() {
             }
         }
     });
-    let _ = trim_all_log_files(MAX_LOG_LINES, TRIM_LOG_LINES);
 }
 
 pub fn stop_all_tunnels() -> Result<usize, String> {
@@ -158,9 +191,11 @@ pub fn stop_all_tunnels() -> Result<usize, String> {
         return Ok(0);
     }
     let keys: Vec<String> = active.keys().cloned().collect();
-    let count = keys.len();
+    let mut count = 0;
     for key in keys {
-        let _ = stop_tunnel(&key);
+        if stop_tunnel(&key).unwrap_or(false) {
+            count += 1;
+        }
     }
     Ok(count)
 }
@@ -209,7 +244,7 @@ mod tests {
 
     #[test]
     fn test_restart_matching_prioritizes_id_over_name() {
-        let items = vec![
+        let items = [
             TunnelItem {
                 id: Some("db_v2_id_prod_01".to_string()),
                 tunnel_type: "ssh-tunnel".to_string(),
@@ -254,6 +289,7 @@ mod tests {
             name: "db2 prod main".to_string(),
             worker_pid: 9999,
             tunnel_pid: None,
+            is_docker: true,
             status: TunnelStatus::Connected,
             updated_at: 1000,
             connected_at: Some(1000),
@@ -269,5 +305,17 @@ mod tests {
 
         assert_eq!(matched_item.item_id(), "db_v2_id_prod_01_bastion", "Must match bastion item by ID, not first item with same name");
         assert_eq!(matched_item.tunnel_type, "docker-gcloud-tunnel");
+    }
+
+    #[test]
+    fn test_validate_signal_pid_rejects_kill_minus_one_hazards() {
+        assert_eq!(validate_signal_pid(0), None);
+        assert_eq!(validate_signal_pid(1), None);
+        assert_eq!(validate_signal_pid(u32::MAX), None);
+        assert_eq!(validate_signal_pid(0x8000_0000), None);
+        assert_eq!(validate_signal_pid(4242), Some(4242));
+        assert!(!is_pid_alive(0));
+        assert!(!is_pid_alive(1));
+        assert!(!is_pid_alive(u32::MAX));
     }
 }

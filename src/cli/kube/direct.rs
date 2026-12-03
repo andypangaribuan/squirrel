@@ -80,20 +80,35 @@ usage: sq kube pods {{deploy-name|ssv}}
         std::process::exit(1);
     }
 
+    if !namespace.is_empty() {
+        super::help::validate_kube_ident("namespace", &namespace);
+    }
+    if !cloud_sdk_container.is_empty() && !util::is_valid_container_name(&cloud_sdk_container) {
+        eprintln!("{}", color::bold_red(&format!("Error: invalid --cloud-sdk-container '{}'", cloud_sdk_container)));
+        std::process::exit(1);
+    }
+    for name in &deploy_names {
+        super::help::validate_kube_ident("deployment name", name);
+    }
+
     if is_watch {
         let mut watch_args = Vec::new();
         if !namespace.is_empty() {
-            watch_args.push(format!("-n {}", namespace));
+            watch_args.push(format!("-n {}", util::shell_single_quote(&namespace)));
         }
         if !cloud_sdk_container.is_empty() {
-            watch_args.push(format!("--cloud-sdk-container {}", cloud_sdk_container));
+            watch_args.push(format!("--cloud-sdk-container {}", util::shell_single_quote(&cloud_sdk_container)));
         }
         for name in &deploy_names {
-            watch_args.push(name.clone());
+            watch_args.push(util::shell_single_quote(name));
         }
         let inner_cmd = format!("sq kube pods {}", watch_args.join(" "));
-        let watch_cmd = format!("watch -t -n 1 \"{}\"", inner_cmd);
-        util::exec(&watch_cmd, false, true);
+        let _ = std::process::Command::new("watch")
+            .args(["-t", "-n", "1", &inner_cmd])
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status();
     } else {
         let out = pod_actions::exec_kube_pods(&namespace, &deploy_names, &cloud_sdk_container);
         println!("{}", out);

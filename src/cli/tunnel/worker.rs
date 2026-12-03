@@ -11,6 +11,8 @@ use super::config::{
     ActiveRecord, MAX_LOG_LINES, TRIM_LOG_LINES, TunnelStatus, current_timestamp, expand_tilde, is_pid_alive, load_items, logs_dir,
     modify_active, ssh_config_path, trim_log_file,
 };
+use crate::cli::kube::secret_crypto;
+use crate::util;
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -29,7 +31,12 @@ use std::{
 };
 
 pub fn test_port_connected(bind: &str, port: u16) -> bool {
-    let target = format!("{}:{}", bind, port);
+    let probe_host = match bind.trim() {
+        "" | "0.0.0.0" | "*" => "127.0.0.1",
+        "::" | "[::]" => "::1",
+        other => other.trim_matches(|c| c == '[' || c == ']'),
+    };
+    let target = if probe_host.contains(':') { format!("[{}]:{}", probe_host, port) } else { format!("{}:{}", probe_host, port) };
     if let Ok(addrs) = target.to_socket_addrs() {
         for addr in addrs {
             if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
@@ -40,9 +47,11 @@ pub fn test_port_connected(bind: &str, port: u16) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_status(
     id: &str,
     name: &str,
+    is_docker: bool,
     status: TunnelStatus,
     worker_pid: u32,
     tunnel_pid: Option<u32>,
@@ -58,6 +67,7 @@ fn update_status(
             if existing.status == status
                 && existing.worker_pid == worker_pid
                 && existing.tunnel_pid == tunnel_pid
+                && existing.is_docker == is_docker
                 && existing.last_error == last_error
                 && existing.retry_count == retry_count
             {
@@ -77,6 +87,7 @@ fn update_status(
             name: name.to_string(),
             worker_pid,
             tunnel_pid,
+            is_docker,
             status,
             updated_at: current_timestamp(),
             connected_at,
@@ -152,19 +163,27 @@ pub fn run_worker(tunnel_target: &str) {
         );
     }
 
-    update_status(&item_id, &item.name, TunnelStatus::Connecting, worker_pid, None, None, 0);
-
     let is_docker = item.is_docker();
     let docker_container_name = format!("sq-tunnel-{}", safe_name);
 
-    let mut retry_count = 0;
+    update_status(&item_id, &item.name, is_docker, TunnelStatus::Connecting, worker_pid, None, None, 0);
+
+    let mut retry_count: u32 = 0;
 
     while running.load(Ordering::SeqCst) {
-        update_status(&item_id, &item.name, TunnelStatus::Connecting, worker_pid, None, None, retry_count);
+        update_status(&item_id, &item.name, is_docker, TunnelStatus::Connecting, worker_pid, None, None, retry_count);
 
         if let Some(ref mut f) = log_file {
             let _ = writeln!(f, "[{}] Attempting connection (retry count: {})...", current_timestamp(), retry_count);
         }
+
+        let docker_bind = if item.local_bind.eq_ignore_ascii_case("localhost") {
+            "127.0.0.1".to_string()
+        } else if item.local_bind.contains(':') && !item.local_bind.starts_with('[') {
+            format!("[{}]", item.local_bind)
+        } else {
+            item.local_bind.clone()
+        };
 
         // Build command
         let mut cmd = if item.is_cloud_sql_proxy() {
@@ -179,16 +198,29 @@ pub fn run_worker(tunnel_target: &str) {
             if let Some(ref sa_key) = item.service_account_key {
                 let expanded = expand_tilde(sa_key);
                 if expanded.exists() {
-                    c.arg("-v").arg(format!("{}:/secrets/key.json:ro", expanded.display()));
+                    c.arg("--mount").arg(format!("type=bind,source={},target=/secrets/key.json,readonly", expanded.display()));
                     internal_sa_path = "/secrets/key.json".to_string();
                 }
             }
 
             let container_port = item.remote_port();
-            c.arg("-p").arg(format!("{}:{}:{}", item.local_bind, item.local_port, container_port));
+            c.arg("-p").arg(format!("{}:{}:{}", docker_bind, item.local_port, container_port));
 
-            // Docker image (custom or default gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.26.0)
-            c.arg(item.docker_image());
+            let img = item.docker_image();
+            if img.starts_with('-') {
+                update_status(
+                    &item_id,
+                    &item.name,
+                    is_docker,
+                    TunnelStatus::Disconnected,
+                    worker_pid,
+                    None,
+                    Some("invalid docker image".into()),
+                    retry_count,
+                );
+                break;
+            }
+            c.arg(img);
 
             // cloud-sql-proxy flags
             c.arg("--address").arg("0.0.0.0");
@@ -211,7 +243,7 @@ pub fn run_worker(tunnel_target: &str) {
                 String::new()
             };
 
-            if !connection_name.is_empty() {
+            if !connection_name.is_empty() && !connection_name.starts_with('-') {
                 c.arg(&connection_name);
             }
 
@@ -239,71 +271,66 @@ pub fn run_worker(tunnel_target: &str) {
                 }
 
                 if p.exists() {
-                    // Directly mount host key into container as read-only source
-                    c.arg("-v").arg(format!("{}:/root/.ssh/id_custom_src:ro", p.display()));
+                    c.arg("--mount").arg(format!("type=bind,source={},target=/root/.ssh/id_custom_src,readonly", p.display()));
                     let pub_p = PathBuf::from(format!("{}.pub", p.display()));
                     if pub_p.exists() {
-                        c.arg("-v").arg(format!("{}:/root/.ssh/id_custom.pub:ro", pub_p.display()));
+                        c.arg("--mount").arg(format!("type=bind,source={},target=/root/.ssh/id_custom.pub,readonly", pub_p.display()));
                     }
-                    copy_prep_cmd = "cp -f /root/.ssh/id_custom_src /tmp/id_custom && chmod 600 /tmp/id_custom".to_string();
+                    copy_prep_cmd = "(umask 077 && cp -f /root/.ssh/id_custom_src /tmp/id_custom && chmod 600 /tmp/id_custom)".to_string();
                     internal_ssh_key = Some("/tmp/id_custom".to_string());
                 }
             } else {
-                // Fallback: persist / mount SSH keys in container to avoid regenerating keys every run
+                // Fallback: persist / mount SSH keys securely (0700 dir, atomic 0600 key copies)
                 let ssh_dir = expand_tilde("~/.squirrel/tunnel/.ssh");
                 let _ = std::fs::create_dir_all(&ssh_dir);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700));
+                }
 
-                // If user has local ~/.ssh/google_compute_engine, seed it into ~/.squirrel/tunnel/.ssh if not present
                 let host_gce_priv = expand_tilde("~/.ssh/google_compute_engine");
                 let host_gce_pub = expand_tilde("~/.ssh/google_compute_engine.pub");
                 let target_priv = ssh_dir.join("google_compute_engine");
                 let target_pub = ssh_dir.join("google_compute_engine.pub");
-                if host_gce_priv.exists() && !target_priv.exists() {
-                    let _ = std::fs::copy(&host_gce_priv, &target_priv);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(&target_priv, std::fs::Permissions::from_mode(0o600));
-                    }
+                if host_gce_priv.exists()
+                    && !target_priv.exists()
+                    && let Ok(bytes) = std::fs::read(&host_gce_priv)
+                {
+                    let _ = secret_crypto::atomic_write_file(&target_priv, &bytes, Some(0o600));
                 }
-                if host_gce_pub.exists() && !target_pub.exists() {
-                    let _ = std::fs::copy(&host_gce_pub, &target_pub);
+                if host_gce_pub.exists()
+                    && !target_pub.exists()
+                    && let Ok(bytes) = std::fs::read(&host_gce_pub)
+                {
+                    let _ = secret_crypto::atomic_write_file(&target_pub, &bytes, Some(0o644));
                 }
 
                 if target_priv.exists() || host_gce_priv.exists() {
-                    copy_prep_cmd = "cp -f /root/.ssh/google_compute_engine /tmp/id_custom && chmod 600 /tmp/id_custom".to_string();
+                    copy_prep_cmd =
+                        "(umask 077 && cp -f /root/.ssh/google_compute_engine /tmp/id_custom && chmod 600 /tmp/id_custom)".to_string();
                     internal_ssh_key = Some("/tmp/id_custom".to_string());
                 } else {
                     let host_ed25519 = expand_tilde("~/.ssh/id_ed25519");
                     let host_rsa = expand_tilde("~/.ssh/id_rsa");
                     if host_ed25519.exists() {
-                        let target = ssh_dir.join("id_ed25519");
-                        if host_ed25519 != target {
-                            let _ = std::fs::copy(&host_ed25519, &target);
-                        }
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
-                        }
-                        copy_prep_cmd = "cp -f /root/.ssh/id_ed25519 /tmp/id_custom && chmod 600 /tmp/id_custom".to_string();
+                        c.arg("--mount")
+                            .arg(format!("type=bind,source={},target=/root/.ssh/id_ed25519_src,readonly", host_ed25519.display()));
+                        copy_prep_cmd =
+                            "(umask 077 && cp -f /root/.ssh/id_ed25519_src /tmp/id_custom && chmod 600 /tmp/id_custom)".to_string();
                         internal_ssh_key = Some("/tmp/id_custom".to_string());
                     } else if host_rsa.exists() {
-                        let target = ssh_dir.join("id_rsa");
-                        if host_rsa != target {
-                            let _ = std::fs::copy(&host_rsa, &target);
-                        }
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600));
-                        }
-                        copy_prep_cmd = "cp -f /root/.ssh/id_rsa /tmp/id_custom && chmod 600 /tmp/id_custom".to_string();
+                        c.arg("--mount").arg(format!("type=bind,source={},target=/root/.ssh/id_rsa_src,readonly", host_rsa.display()));
+                        copy_prep_cmd = "(umask 077 && cp -f /root/.ssh/id_rsa_src /tmp/id_custom && chmod 600 /tmp/id_custom)".to_string();
                         internal_ssh_key = Some("/tmp/id_custom".to_string());
                     }
                 }
 
-                c.arg("-v").arg(format!("{}:/root/.ssh", ssh_dir.display()));
+                if internal_ssh_key.is_none() || target_priv.exists() {
+                    // Squirrel's isolated ~/.squirrel/tunnel/.ssh dir (0700) must remain writable so gcloud compute ssh
+                    // can create/update its google_compute_engine key and known_hosts on first run.
+                    c.arg("--mount").arg(format!("type=bind,source={},target=/root/.ssh", ssh_dir.display()));
+                }
             }
 
             // Mount SA key if specified
@@ -311,34 +338,51 @@ pub fn run_worker(tunnel_target: &str) {
             if let Some(ref sa_key) = item.service_account_key {
                 let expanded = expand_tilde(sa_key);
                 if expanded.exists() {
-                    c.arg("-v").arg(format!("{}:/sa.json:ro", expanded.display()));
+                    c.arg("--mount").arg(format!("type=bind,source={},target=/sa.json,readonly", expanded.display()));
                     internal_sa_path = "/sa.json".to_string();
                 }
             }
 
             // Expose and map local port
-            c.arg("-p").arg(format!("{}:{}:{}", item.local_bind, item.local_port, item.local_port));
+            c.arg("-p").arg(format!("{}:{}:{}", docker_bind, item.local_port, item.local_port));
 
-            // Docker image
-            c.arg(item.docker_image());
+            let img = item.docker_image();
+            if img.starts_with('-') {
+                update_status(
+                    &item_id,
+                    &item.name,
+                    is_docker,
+                    TunnelStatus::Disconnected,
+                    worker_pid,
+                    None,
+                    Some("invalid docker image".into()),
+                    retry_count,
+                );
+                break;
+            }
+            c.arg(img);
 
-            // Shell command inside container
+            // Shell command inside container — strictly single-quote every external field!
             let mut sh_cmd = String::new();
             if !internal_sa_path.is_empty() {
-                sh_cmd.push_str(&format!("gcloud auth activate-service-account --key-file={} --quiet", internal_sa_path));
+                sh_cmd.push_str(&format!(
+                    "gcloud auth activate-service-account --key-file={} --quiet",
+                    util::shell_single_quote(&internal_sa_path)
+                ));
             }
 
             if let Some(ref proj) = item.project {
                 if !sh_cmd.is_empty() {
                     sh_cmd.push_str(" && ");
                 }
-                sh_cmd.push_str(&format!("gcloud config set project {} --quiet", proj));
+                sh_cmd.push_str(&format!("gcloud config set project {} --quiet", util::shell_single_quote(proj)));
             }
 
             let raw_instance = item.instance.as_deref().unwrap_or("");
             let (target_user, instance_name) = if let Some(ref u) = item.user {
                 let trimmed = u.trim();
-                if trimmed.is_empty() { (None, raw_instance) } else { (Some(trimmed), raw_instance) }
+                let clean_inst = raw_instance.split_once('@').map(|(_, i)| i).unwrap_or(raw_instance);
+                if trimmed.is_empty() { (None, clean_inst) } else { (Some(trimmed), clean_inst) }
             } else if let Some((u, inst)) = raw_instance.split_once('@') {
                 (Some(u), inst)
             } else {
@@ -346,56 +390,62 @@ pub fn run_worker(tunnel_target: &str) {
             };
 
             let instance = instance_name;
-            let zone_flag = item.zone.as_ref().map(|z| format!(" --zone={}", z)).unwrap_or_default();
+            let q_instance = util::shell_single_quote(instance);
+            let zone_flag = item.zone.as_ref().map(|z| format!(" --zone={}", util::shell_single_quote(z))).unwrap_or_default();
 
             let is_remote_different = !item.remote_bind.is_empty() && item.remote_bind != "127.0.0.1" && item.remote_bind != "localhost";
             let use_ssh_forwarding = target_user.is_some() || is_remote_different;
 
+            let remote_bind_fmt = if item.remote_bind.contains(':') && !item.remote_bind.starts_with('[') {
+                format!("[{}]", item.remote_bind)
+            } else {
+                item.remote_bind.clone()
+            };
+
             if use_ssh_forwarding {
-                // Forward through bastion to target remote host
                 if !sh_cmd.is_empty() {
                     sh_cmd.push_str(" && ");
                 }
 
                 if let Some(user) = target_user {
-                    // Direct SSH with ProxyCommand through IAP tunnel.
-                    // This bypasses OS Login and authenticates using standard metadata SSH keys.
                     if !copy_prep_cmd.is_empty() {
                         sh_cmd.push_str(&copy_prep_cmd);
                         sh_cmd.push_str(" && ");
                     }
 
-                    let key_arg = internal_ssh_key.as_deref().map(|k| format!("-i {} ", k)).unwrap_or_default();
-
-                    let proj_flag = item.project.as_ref().map(|p| format!(" --project={}", p)).unwrap_or_default();
+                    let key_arg = internal_ssh_key.as_deref().map(|k| format!("-i {} ", util::shell_single_quote(k))).unwrap_or_default();
+                    let proj_flag =
+                        item.project.as_ref().map(|p| format!(" --project={}", util::shell_single_quote(p))).unwrap_or_default();
+                    let proxy_cmd = format!(
+                        "ProxyCommand gcloud compute start-iap-tunnel {} %p --listen-on-stdin{}{} --verbosity=error",
+                        q_instance, proj_flag, zone_flag
+                    );
+                    let forward_spec = format!("0.0.0.0:{}:{}:{}", item.local_port, remote_bind_fmt, item.remote_port());
+                    let user_host = format!("{}@{}", user, instance);
 
                     sh_cmd.push_str(&format!(
-                        "ssh {}-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null -o \"ProxyCommand gcloud compute start-iap-tunnel {} %p --listen-on-stdin{}{} --verbosity=error\" -N -L 0.0.0.0:{}:{}:{} {}@{}",
+                        "ssh {}-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null -o {} -N -L {} -- {}",
                         key_arg,
-                        instance,
-                        proj_flag,
-                        zone_flag,
-                        item.local_port,
-                        item.remote_bind,
-                        item.remote_port(),
-                        user,
-                        instance
+                        util::shell_single_quote(&proxy_cmd),
+                        util::shell_single_quote(&forward_spec),
+                        util::shell_single_quote(&user_host)
                     ));
                 } else {
-                    // Fallback to gcloud compute ssh if no user is specified (for OS Login users)
+                    let forward_spec = format!("0.0.0.0:{}:{}:{}", item.local_port, remote_bind_fmt, item.remote_port());
                     sh_cmd.push_str(&format!(
-                        "gcloud compute ssh {}{} --quiet --ssh-flag=\"-N\" --ssh-flag=\"-L\" --ssh-flag=\"0.0.0.0:{}:{}:{}\" --ssh-flag=\"-o\" --ssh-flag=\"StrictHostKeyChecking=accept-new\"",
-                        instance, zone_flag, item.local_port, item.remote_bind, item.remote_port()
+                        "gcloud compute ssh {}{} --quiet --ssh-flag='-N' --ssh-flag='-L' --ssh-flag={} --ssh-flag='-o' --ssh-flag='StrictHostKeyChecking=accept-new'",
+                        q_instance,
+                        zone_flag,
+                        util::shell_single_quote(&forward_spec)
                     ));
                 }
             } else {
-                // Direct IAP tunnel to instance
                 if !sh_cmd.is_empty() {
                     sh_cmd.push_str(" && ");
                 }
                 sh_cmd.push_str(&format!(
                     "gcloud compute start-iap-tunnel {} {}{} --local-host-port=0.0.0.0:{} --quiet",
-                    instance,
+                    q_instance,
                     item.remote_port(),
                     zone_flag,
                     item.local_port
@@ -408,7 +458,22 @@ pub fn run_worker(tunnel_target: &str) {
             // SSH tunnel
             let ssh_cfg = ssh_config_path();
             let host = item.host.as_deref().unwrap_or(&item.name);
-            let forward_arg = format!("{}:{}:{}:{}", item.local_bind, item.local_port, item.remote_bind, item.remote_port());
+            if host.is_empty() || host.starts_with('-') {
+                let err_msg = format!("Invalid SSH host '{}'", host);
+                update_status(&item_id, &item.name, is_docker, TunnelStatus::Disconnected, worker_pid, None, Some(err_msg), retry_count);
+                break;
+            }
+            let local_bind_fmt = if item.local_bind.contains(':') && !item.local_bind.starts_with('[') {
+                format!("[{}]", item.local_bind)
+            } else {
+                item.local_bind.clone()
+            };
+            let remote_bind_fmt = if item.remote_bind.contains(':') && !item.remote_bind.starts_with('[') {
+                format!("[{}]", item.remote_bind)
+            } else {
+                item.remote_bind.clone()
+            };
+            let forward_arg = format!("{}:{}:{}:{}", local_bind_fmt, item.local_port, remote_bind_fmt, item.remote_port());
 
             let mut c = Command::new("ssh");
             c.arg("-F")
@@ -426,6 +491,7 @@ pub fn run_worker(tunnel_target: &str) {
                 .arg("TCPKeepAlive=yes")
                 .arg("-L")
                 .arg(forward_arg)
+                .arg("--")
                 .arg(host);
             c
         };
@@ -450,11 +516,11 @@ pub fn run_worker(tunnel_target: &str) {
                 if let Some(ref mut f) = log_file {
                     let _ = writeln!(f, "[{}] ERROR: {}", current_timestamp(), err_msg);
                 }
-                update_status(&item_id, &item.name, TunnelStatus::Disconnected, worker_pid, None, Some(err_msg), retry_count);
-                retry_count += 1;
+                update_status(&item_id, &item.name, is_docker, TunnelStatus::Disconnected, worker_pid, None, Some(err_msg), retry_count);
+                retry_count = retry_count.saturating_add(1);
 
-                // Wait before retrying
-                for _ in 0..6 {
+                let backoff_secs = (3u64 << retry_count.saturating_sub(1).min(4)).min(30);
+                for _ in 0..(backoff_secs * 2) {
                     if !running.load(Ordering::SeqCst) {
                         break;
                     }
@@ -465,22 +531,35 @@ pub fn run_worker(tunnel_target: &str) {
         };
 
         let child_pid = child.id();
-        update_status(&item_id, &item.name, TunnelStatus::Connecting, worker_pid, Some(child_pid), None, retry_count);
+        update_status(&item_id, &item.name, is_docker, TunnelStatus::Connecting, worker_pid, Some(child_pid), None, retry_count);
 
         if let Some(ref mut f) = log_file {
             let _ = writeln!(f, "[{}] Child spawned with PID: {}", current_timestamp(), child_pid);
         }
 
         // Monitoring phase for this attempt
-        let start_time = Instant::now();
         let mut is_connected = false;
         let mut last_heartbeat = Instant::now();
         let mut last_trim_check = Instant::now();
 
         loop {
             if !running.load(Ordering::SeqCst) {
-                // Terminate child
+                // Graceful SIGTERM + wait before SIGKILL
+                if let Ok(raw_pid) = i32::try_from(child_pid)
+                    && raw_pid > 1
+                {
+                    unsafe {
+                        libc::kill(raw_pid, libc::SIGTERM);
+                    }
+                }
+                for _ in 0..10 {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
                 let _ = child.kill();
+                let _ = child.wait();
                 if is_docker {
                     let _ = Command::new("docker")
                         .args(["rm", "-f", &docker_container_name])
@@ -498,7 +577,7 @@ pub fn run_worker(tunnel_target: &str) {
                     if let Some(ref mut f) = log_file {
                         let _ = writeln!(f, "[{}] {}", current_timestamp(), err);
                     }
-                    update_status(&item_id, &item.name, TunnelStatus::Disconnected, worker_pid, None, Some(err), retry_count);
+                    update_status(&item_id, &item.name, is_docker, TunnelStatus::Disconnected, worker_pid, None, Some(err), retry_count);
                     break;
                 }
                 Ok(None) => {
@@ -509,20 +588,19 @@ pub fn run_worker(tunnel_target: &str) {
                     if let Some(ref mut f) = log_file {
                         let _ = writeln!(f, "[{}] {}", current_timestamp(), err);
                     }
-                    update_status(&item_id, &item.name, TunnelStatus::Disconnected, worker_pid, None, Some(err), retry_count);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    update_status(&item_id, &item.name, is_docker, TunnelStatus::Disconnected, worker_pid, None, Some(err), retry_count);
                     break;
                 }
             }
 
-            // Test if connection is ready
-            let port_ok = test_port_connected(&item.local_bind, item.local_port);
-            let elapsed = start_time.elapsed();
-            let should_be_connected = port_ok || (elapsed >= Duration::from_secs(2) && !is_docker);
-
-            if should_be_connected {
-                if !is_connected {
+            // Only probe port readiness while NOT yet connected — avoids spamming production DBs with 2 aborted connections/sec forever!
+            if !is_connected {
+                if test_port_connected(&item.local_bind, item.local_port) {
                     is_connected = true;
-                    update_status(&item_id, &item.name, TunnelStatus::Connected, worker_pid, Some(child_pid), None, retry_count);
+                    retry_count = 0;
+                    update_status(&item_id, &item.name, is_docker, TunnelStatus::Connected, worker_pid, Some(child_pid), None, retry_count);
                     last_heartbeat = Instant::now();
                     if let Some(ref mut f) = log_file {
                         let _ = writeln!(
@@ -533,11 +611,10 @@ pub fn run_worker(tunnel_target: &str) {
                             item.local_port
                         );
                     }
-                } else if last_heartbeat.elapsed() >= Duration::from_secs(2) {
-                    // Periodic heartbeat to prevent stale/overwritten status
-                    update_status(&item_id, &item.name, TunnelStatus::Connected, worker_pid, Some(child_pid), None, retry_count);
-                    last_heartbeat = Instant::now();
                 }
+            } else if last_heartbeat.elapsed() >= Duration::from_secs(5) {
+                update_status(&item_id, &item.name, is_docker, TunnelStatus::Connected, worker_pid, Some(child_pid), None, retry_count);
+                last_heartbeat = Instant::now();
             }
 
             if last_trim_check.elapsed() >= Duration::from_secs(60) {
@@ -558,14 +635,15 @@ pub fn run_worker(tunnel_target: &str) {
             break;
         }
 
-        // Child exited, prepare for retry
-        retry_count += 1;
+        // Child exited, prepare for retry with capped exponential backoff
+        retry_count = retry_count.saturating_add(1);
+        let backoff_secs = (3u64 << retry_count.saturating_sub(1).min(4)).min(30);
         let _ = trim_log_file(&log_path, MAX_LOG_LINES, TRIM_LOG_LINES);
         if let Some(ref mut f) = log_file {
-            let _ = writeln!(f, "[{}] Tunnel disconnected. Waiting 3s before retry...", current_timestamp());
+            let _ = writeln!(f, "[{}] Tunnel disconnected. Waiting {}s before retry...", current_timestamp(), backoff_secs);
         }
 
-        for _ in 0..30 {
+        for _ in 0..(backoff_secs * 10) {
             if !running.load(Ordering::SeqCst) {
                 break;
             }

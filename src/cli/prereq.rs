@@ -12,13 +12,14 @@ use std::env;
 use std::path::Path;
 use std::process::Command;
 
-const MIN_FZF_VERSION: (u32, u32) = (0, 50);
+// `sq -i`, `sq ssh`, `sq ssh-tunnel`, `sq gitb`, and `sq tmux ls` use `--highlight-line` (introduced in fzf 0.52.0)
+const MIN_FZF_VERSION: (u32, u32) = (0, 52);
 
 struct PrereqItem {
     bin: &'static str,
     name: &'static str,
     used_by: &'static str,
-    install_cmd: &'static str,
+    install_cmd: String,
 }
 
 #[allow(dead_code)]
@@ -54,6 +55,10 @@ fn detect_os() -> TargetOs {
     }
 }
 
+fn linux_arch_tag() -> &'static str {
+    if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" }
+}
+
 fn is_installed(bin: &str) -> bool {
     let Some(path_var) = env::var_os("PATH") else {
         return false;
@@ -70,8 +75,12 @@ fn is_installed(bin: &str) -> bool {
 fn is_exec(path: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) {
+            return unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 };
+        }
+        false
     }
     #[cfg(not(unix))]
     {
@@ -79,116 +88,143 @@ fn is_exec(path: &Path) -> bool {
     }
 }
 
-fn items_for_os(os: TargetOs) -> (&'static str, &'static str, &'static str, Vec<PrereqItem>) {
+fn items_for_os(os: TargetOs) -> (&'static str, &'static str, String, Vec<PrereqItem>) {
     match os {
         TargetOs::MacOs => (
             "macOS (Homebrew)",
             "brew install fzf watch expect kubernetes-cli stern tmux",
-            "",
+            String::new(),
             vec![
                 PrereqItem {
                     bin: "fzf",
-                    name: "fzf",
+                    name: "fzf (>= 0.52)",
                     used_by: "sq -i, sq choose, sq ssh, sq ssh-tunnel, sq gitb, sq tmux ls",
-                    install_cmd: "brew install fzf",
+                    install_cmd: "brew install fzf".into(),
                 },
-                PrereqItem { bin: "watch", name: "watch", used_by: "sq kube pods -w, events --watch", install_cmd: "brew install watch" },
+                PrereqItem {
+                    bin: "watch",
+                    name: "watch",
+                    used_by: "sq kube pods -w, events --watch",
+                    install_cmd: "brew install watch".into(),
+                },
                 PrereqItem {
                     bin: "unbuffer",
                     name: "expect (unbuffer)",
                     used_by: "sq kube action ... pods events --watch",
-                    install_cmd: "brew install expect",
+                    install_cmd: "brew install expect".into(),
                 },
-                PrereqItem { bin: "kubectl", name: "kubectl", used_by: "sq kube", install_cmd: "brew install kubernetes-cli" },
-                PrereqItem { bin: "stern", name: "stern", used_by: "sq kube action ... pods logs", install_cmd: "brew install stern" },
-                PrereqItem { bin: "tmux", name: "tmux", used_by: "sq tmux", install_cmd: "brew install tmux" },
+                PrereqItem { bin: "kubectl", name: "kubectl", used_by: "sq kube", install_cmd: "brew install kubernetes-cli".into() },
+                PrereqItem {
+                    bin: "stern",
+                    name: "stern",
+                    used_by: "sq kube action ... pods logs",
+                    install_cmd: "brew install stern".into(),
+                },
+                PrereqItem { bin: "tmux", name: "tmux", used_by: "sq tmux", install_cmd: "brew install tmux".into() },
                 PrereqItem {
                     bin: "docker",
                     name: "docker",
                     used_by: "sq docker, sq tunnel (gcloud/cloudsql), sq kube --cloud-sdk-container",
-                    install_cmd: "brew install --cask docker  (or: brew install --cask orbstack)",
+                    install_cmd: "brew install --cask docker  (or: brew install --cask orbstack)".into(),
                 },
                 PrereqItem {
                     bin: "ssh",
                     name: "ssh",
                     used_by: "sq ssh, sq ssh-tunnel, sq tunnel (ssh-tunnel)",
-                    install_cmd: "built-in on macOS",
+                    install_cmd: "built-in on macOS".into(),
                 },
             ],
         ),
-        TargetOs::DebianLinux => (
-            "Debian Linux (apt + GitHub)",
-            "sudo apt-get update && sudo apt-get install -y procps expect tmux openssh-client docker.io",
-            concat!(
-                "# uninstall the old apt fzf (if installed)\n",
-                "  sudo apt remove -y fzf\n",
-                "  # install latest fzf directly from GitHub (requires >= 0.50)\n",
-                "  FZF_VER=$(curl -s https://api.github.com/repos/junegunn/fzf/releases/latest | grep -Po '\"tag_name\": \"v\\K[^\"]*')\n",
-                "  curl -sL \"https://github.com/junegunn/fzf/releases/latest/download/fzf-${FZF_VER}-linux_amd64.tar.gz\" | sudo tar -xz -C /usr/local/bin fzf\n",
-                "  # clear shell command cache & verify\n",
-                "  hash -r && fzf --version"
-            ),
-            vec![
-                PrereqItem {
-                    bin: "fzf",
-                    name: "fzf (>= 0.50)",
-                    used_by: "sq -i, sq choose, sq ssh, sq ssh-tunnel, sq gitb, sq tmux ls",
-                    install_cmd: "install latest from GitHub (see fzf section below; avoid old Debian apt fzf)",
-                },
-                PrereqItem {
-                    bin: "watch",
-                    name: "watch (procps)",
-                    used_by: "sq kube pods -w, events --watch",
-                    install_cmd: "sudo apt-get update && sudo apt-get install -y procps",
-                },
-                PrereqItem {
-                    bin: "unbuffer",
-                    name: "expect (unbuffer)",
-                    used_by: "sq kube action ... pods events --watch",
-                    install_cmd: "sudo apt-get update && sudo apt-get install -y expect",
-                },
-                PrereqItem {
-                    bin: "kubectl",
-                    name: "kubectl",
-                    used_by: "sq kube",
-                    install_cmd: "curl -LO \"https://dl.k8s.io/release/$(curl -Ls https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl\" && sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl",
-                },
-                PrereqItem {
-                    bin: "stern",
-                    name: "stern",
-                    used_by: "sq kube action ... pods logs",
-                    install_cmd: "download from https://github.com/stern/stern/releases (or: go install github.com/stern/stern@latest)",
-                },
-                PrereqItem {
-                    bin: "tmux",
-                    name: "tmux",
-                    used_by: "sq tmux",
-                    install_cmd: "sudo apt-get update && sudo apt-get install -y tmux",
-                },
-                PrereqItem {
-                    bin: "docker",
-                    name: "docker",
-                    used_by: "sq docker, sq tunnel (gcloud/cloudsql), sq kube --cloud-sdk-container",
-                    install_cmd: "sudo apt-get update && sudo apt-get install -y docker.io",
-                },
-                PrereqItem {
-                    bin: "ssh",
-                    name: "ssh (openssh-client)",
-                    used_by: "sq ssh, sq ssh-tunnel, sq tunnel (ssh-tunnel)",
-                    install_cmd: "sudo apt-get update && sudo apt-get install -y openssh-client",
-                },
-            ],
-        ),
-        TargetOs::Other => ("Unsupported OS", "", "", Vec::new()),
+        TargetOs::DebianLinux => {
+            let arch = linux_arch_tag();
+            let fzf_guide = format!(
+                concat!(
+                    "# uninstall the old apt fzf (if installed)\n",
+                    "  sudo apt remove -y fzf\n",
+                    "  # install latest fzf directly from GitHub (requires >= 0.52)\n",
+                    "  FZF_VER=$(curl -fsSL https://api.github.com/repos/junegunn/fzf/releases/latest | sed -n 's/.*\"tag_name\": \"v\\([^\"]*\\)\".*/\\1/p')\n",
+                    "  curl -fsSL \"https://github.com/junegunn/fzf/releases/latest/download/fzf-${{FZF_VER}}-linux_{arch}.tar.gz\" | sudo tar -xz -C /usr/local/bin fzf\n",
+                    "  # clear shell command cache & verify\n",
+                    "  hash -r && fzf --version"
+                ),
+                arch = arch
+            );
+            let kubectl_cmd = format!(
+                "curl -fsSLO \"https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/{arch}/kubectl\" && sudo install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl",
+                arch = arch
+            );
+            (
+                "Debian Linux (apt + GitHub)",
+                "sudo apt-get update && sudo apt-get install -y procps expect tmux openssh-client docker.io",
+                fzf_guide,
+                vec![
+                    PrereqItem {
+                        bin: "fzf",
+                        name: "fzf (>= 0.52)",
+                        used_by: "sq -i, sq choose, sq ssh, sq ssh-tunnel, sq gitb, sq tmux ls",
+                        install_cmd: "install latest from GitHub (see fzf section below; avoid old Debian apt fzf)".into(),
+                    },
+                    PrereqItem {
+                        bin: "watch",
+                        name: "watch (procps)",
+                        used_by: "sq kube pods -w, events --watch",
+                        install_cmd: "sudo apt-get update && sudo apt-get install -y procps".into(),
+                    },
+                    PrereqItem {
+                        bin: "unbuffer",
+                        name: "expect (unbuffer)",
+                        used_by: "sq kube action ... pods events --watch",
+                        install_cmd: "sudo apt-get update && sudo apt-get install -y expect".into(),
+                    },
+                    PrereqItem { bin: "kubectl", name: "kubectl", used_by: "sq kube", install_cmd: kubectl_cmd },
+                    PrereqItem {
+                        bin: "stern",
+                        name: "stern",
+                        used_by: "sq kube action ... pods logs",
+                        install_cmd: "download from https://github.com/stern/stern/releases (or: go install github.com/stern/stern@latest)"
+                            .into(),
+                    },
+                    PrereqItem {
+                        bin: "tmux",
+                        name: "tmux",
+                        used_by: "sq tmux",
+                        install_cmd: "sudo apt-get update && sudo apt-get install -y tmux".into(),
+                    },
+                    PrereqItem {
+                        bin: "docker",
+                        name: "docker",
+                        used_by: "sq docker, sq tunnel (gcloud/cloudsql), sq kube --cloud-sdk-container",
+                        install_cmd: "sudo apt-get update && sudo apt-get install -y docker.io".into(),
+                    },
+                    PrereqItem {
+                        bin: "ssh",
+                        name: "ssh (openssh-client)",
+                        used_by: "sq ssh, sq ssh-tunnel, sq tunnel (ssh-tunnel)",
+                        install_cmd: "sudo apt-get update && sudo apt-get install -y openssh-client".into(),
+                    },
+                ],
+            )
+        }
+        TargetOs::Other => ("Unsupported OS", "", String::new(), Vec::new()),
     }
 }
 
+fn parse_leading_u32(s: &str) -> Option<u32> {
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() { None } else { digits.parse::<u32>().ok() }
+}
+
 fn parse_fzf_version(raw: &str) -> Option<(u32, u32)> {
-    let token = raw.split_whitespace().next()?.trim_start_matches('v');
-    let mut parts = token.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next()?.parse::<u32>().ok()?;
-    Some((major, minor))
+    for raw_tok in raw.split_whitespace() {
+        let tok = raw_tok.trim_start_matches('v');
+        let mut parts = tok.split('.');
+        if let (Some(maj_s), Some(min_s)) = (parts.next(), parts.next())
+            && let (Some(major), Some(minor)) = (parse_leading_u32(maj_s), parse_leading_u32(min_s))
+        {
+            return Some((major, minor));
+        }
+    }
+    None
 }
 
 fn detect_fzf_version() -> Option<(String, (u32, u32))> {
@@ -197,8 +233,8 @@ fn detect_fzf_version() -> Option<(String, (u32, u32))> {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let ver_str = text.split_whitespace().next()?.to_string();
     let parsed = parse_fzf_version(&text)?;
+    let ver_str = text.split_whitespace().next().unwrap_or("unknown").to_string();
     Some((ver_str, parsed))
 }
 
@@ -219,17 +255,18 @@ fn render_prereq(os: TargetOs) -> String {
 
     for item in &items {
         let (status, note) = if is_installed(item.bin) {
-            if item.bin == "fzf"
-                && let Some((ver_str, ver)) = detect_fzf_version()
-                && ver < MIN_FZF_VERSION
-            {
-                (
-                    color::yellow("⚠"),
-                    format!(
-                        " {}",
-                        color::bold_red(&format!("[outdated: {}, need >= {}.{}]", ver_str, MIN_FZF_VERSION.0, MIN_FZF_VERSION.1))
+            if item.bin == "fzf" {
+                match detect_fzf_version() {
+                    Some((ver_str, ver)) if ver < MIN_FZF_VERSION => (
+                        color::yellow("⚠"),
+                        format!(
+                            " {}",
+                            color::bold_red(&format!("[outdated: {}, need >= {}.{}]", ver_str, MIN_FZF_VERSION.0, MIN_FZF_VERSION.1))
+                        ),
                     ),
-                )
+                    Some(_) => (color::green("✓"), String::new()),
+                    None => (color::yellow("⚠"), format!(" {}", color::bold_red("[unable to determine fzf version]"))),
+                }
             } else {
                 (color::green("✓"), String::new())
             }
@@ -241,7 +278,7 @@ fn render_prereq(os: TargetOs) -> String {
             "  {} {:<name_w$}   {}  {}{}",
             status,
             item.name,
-            color::yellow(item.install_cmd),
+            color::yellow(&item.install_cmd),
             color::gray(&format!("({})", item.used_by)),
             note,
             name_w = name_w
@@ -257,7 +294,7 @@ fn render_prereq(os: TargetOs) -> String {
     if !extra_notes.is_empty() {
         lines.push(String::new());
         lines.push(color::bold_green("fzf install (latest from GitHub):"));
-        lines.push(format!("  {}", color::cyan(extra_notes)));
+        lines.push(format!("  {}", color::cyan(&extra_notes)));
     }
 
     lines.join("\n")
@@ -301,6 +338,8 @@ mod tests {
     fn test_parse_fzf_version() {
         assert_eq!(parse_fzf_version("0.60.3 (brew)"), Some((0, 60)));
         assert_eq!(parse_fzf_version("0.42.0 (debian)"), Some((0, 42)));
+        assert_eq!(parse_fzf_version("0.42-debian"), Some((0, 42)));
+        assert_eq!(parse_fzf_version("fzf 0.55.1+dfsg"), Some((0, 55)));
         assert_eq!(parse_fzf_version("v0.55.0"), Some((0, 55)));
         assert_eq!(parse_fzf_version("invalid"), None);
     }

@@ -21,6 +21,7 @@ pub fn run(args: &[String]) {
     if args.is_empty() {
         if let Err(e) = tui::run(false) {
             eprintln!("{}", color::bold_red(&format!("Error running TUI: {}", e)));
+            std::process::exit(1);
         }
         return;
     }
@@ -29,6 +30,7 @@ pub fn run(args: &[String]) {
         "--min" | "-m" => {
             if let Err(e) = tui::run(true) {
                 eprintln!("{}", color::bold_red(&format!("Error running TUI: {}", e)));
+                std::process::exit(1);
             }
         }
         "--help" | "-h" | "help" => print_help(),
@@ -37,6 +39,7 @@ pub fn run(args: &[String]) {
                 worker::run_worker(&args[1]);
             } else {
                 eprintln!("Missing tunnel name for _watch");
+                std::process::exit(1);
             }
         }
         "list" | "ls" | "status" => exec_list(),
@@ -45,6 +48,7 @@ pub fn run(args: &[String]) {
                 exec_start(&args[1]);
             } else {
                 eprintln!("Usage: sq tunnel start <tunnel-name>");
+                std::process::exit(1);
             }
         }
         "stop" => {
@@ -52,6 +56,7 @@ pub fn run(args: &[String]) {
                 exec_stop(&args[1]);
             } else {
                 eprintln!("Usage: sq tunnel stop <tunnel-name>");
+                std::process::exit(1);
             }
         }
         unknown => {
@@ -88,7 +93,7 @@ fn exec_list() {
         Ok(it) => it,
         Err(e) => {
             eprintln!("{}", color::bold_red(&format!("Error: {}", e)));
-            return;
+            std::process::exit(1);
         }
     };
 
@@ -150,7 +155,7 @@ fn exec_list() {
         }
 
         println!(
-            "{:<3} {:<id_w$} {:<name_w$} {:<type_w$} {:<fwd_w$} {:<target_w$} {:<12}",
+            "{}   {:<id_w$} {:<name_w$} {:<type_w$} {:<fwd_w$} {:<target_w$} {}",
             bullet,
             item.item_id(),
             item.name,
@@ -167,7 +172,7 @@ fn exec_start(id_or_name: &str) {
         Ok(it) => it,
         Err(e) => {
             eprintln!("{}", color::bold_red(&format!("Error: {}", e)));
-            return;
+            std::process::exit(1);
         }
     };
 
@@ -175,19 +180,29 @@ fn exec_start(id_or_name: &str) {
         Some(it) => it.clone(),
         None => {
             eprintln!("{}", color::bold_red(&format!("Tunnel '{}' not found in items.json", id_or_name)));
-            return;
+            std::process::exit(1);
         }
     };
 
     match manager::start_tunnel(&item) {
         Ok(_) => println!("{}", color::green(&format!("Tunnel '{}' started in background.", item.name))),
-        Err(e) => eprintln!("{}", color::bold_red(&format!("Failed to start tunnel: {}", e))),
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&format!("Failed to start tunnel: {}", e)));
+            std::process::exit(1);
+        }
     }
 }
 
 fn exec_stop(id_or_name: &str) {
     match manager::stop_tunnel(id_or_name) {
-        Ok(_) => println!("{}", color::yellow(&format!("Tunnel '{}' stopped.", id_or_name))),
-        Err(e) => eprintln!("{}", color::bold_red(&format!("Failed to stop tunnel: {}", e))),
+        Ok(true) => println!("{}", color::yellow(&format!("Tunnel '{}' stopped.", id_or_name))),
+        Ok(false) => {
+            eprintln!("{}", color::yellow(&format!("Tunnel '{}' is not currently running.", id_or_name)));
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&format!("Failed to stop tunnel: {}", e)));
+            std::process::exit(1);
+        }
     }
 }

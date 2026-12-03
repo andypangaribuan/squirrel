@@ -53,8 +53,8 @@ Comprehensive manifest management and operational toolkit for a single Kubernete
 | `--log-exclude <pattern>` | Repeatable log exclusion filter for `pods logs`. Supports SQL-LIKE `%` wildcards (auto-converted to regex) or raw regex. |
 | `--hide-app-datetime` | Strips embedded application datetime stamps from `pods logs`. |
 | `--cloud-sdk-container <name>` | Docker container name used to execute `kubectl` / `stern` (supports `KYML_` lookup). |
-| `--cluster-name <ctx>` | Safety guard: verifies active kubeconfig context matches `<ctx>` before executing any action (supports `KYML_` lookup). Reads local kubeconfig directly when possible for speed. |
-| `--kubeconfig-path <path>` | Sets `KUBECONFIG` for the invocation (supports `KYML_` lookup). |
+| `--cluster-name <ctx>` | Safety guard: verifies active kubeconfig context matches `<ctx>` before executing any action (supports `KYML_` lookup; emits a warning if the `KYML_*` variable is unset/empty). Reads local kubeconfig directly when possible for speed. |
+| `--kubeconfig-path <path>` | Sets `KUBECONFIG` for the invocation (supports `KYML_` lookup; defaults to standard kubeconfig if unset). |
 | `--verbose` | Expands action help listing when invoked without a subcommand. |
 
 ### Action Subcommands
@@ -66,7 +66,7 @@ Comprehensive manifest management and operational toolkit for a single Kubernete
 | `diff` | `<yml...>` or `*` / `all` | Runs `kubectl diff -f -` (filtered output). For `secret`, performs a **decoded plaintext line-by-line diff** against the live cluster secret. |
 | `delete` | `<yml...>` or `*` / `all` | Renders manifest(s) and pipes to `kubectl delete -f -`. |
 | `conf` | *(none)* | Queries all configured `--yml` resources in parallel and prints color-coded status blocks (green = present, red = missing/`<NIL>` or error). For headless `svc`, resolves Endpoints and prints internal DNS (`<app>.<ns>` and `<app>.<ns>.svc.cluster.local`). For `net`, queries both `GCPBackendPolicy` and `HealthCheckPolicy`. For `gate`, queries `HTTPRoute` (`<app>-redirect` and `<app>`). |
-| `secret` | *(none)* or `-x` / `--secret-x` | Without `-x`: fetches cluster secret JSON, base64-decodes each key, and prints colorized `KEY=VALUE` lines. With `-x`: toggles encryption/decryption of the local `.secret.yml` / `.secret.yaml` file in place. |
+| `secret` | *(none)* or `-x` / `--secret-x` | Without `-x`: fetches cluster secret JSON, base64-decodes each key, and prints colorized `KEY=VALUE` lines. With `-x`: toggles encryption/decryption of the local `.secret.yml` / `.secret.yaml` file in the current directory atomically (2-prompt confirmed password on encrypt, `0600` permissions when decrypted). |
 | `pods` | `<subcommand>` | Pod operations (see below). |
 
 ### `pods` Subcommands
@@ -87,7 +87,8 @@ Comprehensive manifest management and operational toolkit for a single Kubernete
 ### File Lookup Order (`get_yml_file_path`)
 
 1. **Local & Parent Directories (up to 4 levels above CWD):** Searches `<name>.yml` (plus `deploy.yml` / `deployment.yml` when `<name>` is `dep`).
-2. **GitHub Fallback (`--yml-template` & `--yml-version`):** Fetches from:
+2. **Environment Template Directory (`SQ_CLI_TEMPLATE_DIR`):** Searches `<template>.yml` (or `<ver>/<template>.yml` when `--yml-version` is set) inside `$SQ_CLI_TEMPLATE_DIR`.
+3. **GitHub Fallback (`--yml-template` & `--yml-version`):** Fetches from:
    - `https://raw.githubusercontent.com/andypangaribuan/squirrel/refs/heads/main/template/[<ver>/]<template>.yml`
    - `https://raw.githubusercontent.com/andypangaribuan/squirrel/main/template/[<ver>/]<template>.yml`
 
@@ -116,16 +117,16 @@ Supported syntax: `#{$VAR, ...}` or `{$VAR, ...}`:
 
 - **Header format:** `# SQUIRREL:ENCRYPTED:v1:<salt_b64>:<nonce_b64>:<ciphertext_b64>`
 - **KDF:** PBKDF2-HMAC-SHA256, `100,000` iterations, 16-byte random salt, 32-byte derived key.
-- **Cipher:** AES-256-GCM with 12-byte random nonce.
-- Password prompts clear the prompt line after input (`\x1b[1A\x1b[2K\r`) and retry on wrong password during decryption.
+- **Cipher:** AES-256-GCM with 12-byte random nonce (`OsRng`) and volatile zeroization of passwords and derived keys in memory.
+- Password prompts write directly to `/dev/tty`, clear the prompt line after input (`\x1b[1A\x1b[2K\r`), require 2-prompt confirmation when encrypting, and cap decryption retries at 5 attempts.
 
 ### `sq y-secret`
 
-Recursively scans a directory tree for plaintext `.secret.yml` / `.secret.yaml` files (skipping hidden directories starting with `.`, `target`, and `node_modules`).
+Iteratively scans a directory tree (or direct single-file path) for plaintext or malformed `.secret.yml` / `.secret.yaml` files (case-insensitive, including hidden directories such as `.k8s/`; skips only `.git`, `target`, and `node_modules`; does not follow symlinks). Fails closed on spoofed headers with trailing plaintext, non-UTF-8 content, unreadable files, or symlinked secret files.
 
 ```bash
 sq y-secret [options] [path]
 ```
 
-- Default (`path = "."`): Lists any unencrypted `.secret.yml`/`.secret.yaml` files in bold red and exits with code `1` (ideal for CI / git pre-commit hooks). Exits `0` with green `"all .secret.yml files are encrypted"` if clean.
-- `-x, --secret-x`: Prompts once for a password and encrypts all discovered unencrypted secret files in place.
+- Default (`path = "."`): Lists any unencrypted `.secret.yml`/`.secret.yaml` files in bold red on stderr and exits with code `1` (ideal for CI / git pre-commit hooks). Exits `0` with green `"all .secret.yml files are encrypted"` if clean.
+- `-x, --secret-x`: Prompts for a 2-prompt confirmed password and atomically encrypts all discovered unencrypted secret files in place (exiting `1` if any file fails).

@@ -10,11 +10,15 @@
 use crate::cli::kube::secret_crypto;
 use crate::{color, util};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::{self, Write};
+use sha2::{Digest, Sha256};
+use std::fs::{self, DirBuilder};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const CREDENTIAL_CACHE_TIMEOUT_SECS: u64 = 3600; // 1 hour RAM-only cache
+const MAX_KEY_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GitAccountRecord {
@@ -29,6 +33,15 @@ struct GitAccountRecord {
     updated_at: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedCloneArgs {
+    url: String,
+    account_flag: Option<String>,
+    git_args: Vec<String>,
+    explicit_dir: Option<String>,
+    is_bare: bool,
+}
+
 pub fn run_git_account(args: &[String]) {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
         print_git_account_help();
@@ -36,10 +49,12 @@ pub fn run_git_account(args: &[String]) {
     }
 
     match args[0].as_str() {
+        "_credential" => exec_credential_helper(&args[1..]),
         "ls" | "list" => exec_ls(),
         "add" => exec_add(&args[1..]),
         "edit" => run_git_edit(&args[1..]),
         "rm" | "remove" | "delete" => exec_rm(&args[1..]),
+        "lock" => exec_lock(&args[1..]),
         unknown => {
             eprintln!("{}", color::bold_red(&format!("Unknown git-account subcommand: {}", unknown)));
             print_git_account_help();
@@ -54,6 +69,10 @@ pub fn run_git_edit(args: &[String]) {
         if arg == "-h" || arg == "--help" {
             print_git_edit_help();
             return;
+        } else if arg.starts_with('-') {
+            eprintln!("{}", color::bold_red(&format!("Unknown option: {}", arg)));
+            print_git_edit_help();
+            std::process::exit(1);
         } else if target_name.is_none() {
             target_name = Some(arg.clone());
         }
@@ -86,19 +105,31 @@ pub fn run_git_edit(args: &[String]) {
         Some(v) => v,
         None => return,
     };
+    if let Err(e) = validate_credential_value("username", &username) {
+        eprintln!("{}", color::bold_red(&e));
+        std::process::exit(1);
+    }
 
     let display_name = match prompt_optional_text_with_default("display name (optional, for git config user.name)", &existing.display_name)
     {
         Some(v) => v,
         None => return,
     };
+    if let Err(e) = validate_no_control_chars("display name", &display_name) {
+        eprintln!("{}", color::bold_red(&e));
+        std::process::exit(1);
+    }
 
     let email = match prompt_optional_text_with_default("email (optional, for git config user.email)", &existing.email) {
         Some(v) => v,
         None => return,
     };
+    if let Err(e) = validate_no_control_chars("email", &email) {
+        eprintln!("{}", color::bold_red(&e));
+        std::process::exit(1);
+    }
 
-    let new_token = match secret_crypto::read_password("new personal access token (leave empty to keep current): ") {
+    let mut new_token = match secret_crypto::read_password("new personal access token (leave empty to keep current): ") {
         Ok(t) => t,
         Err(e) => {
             eprintln!("{}", color::bold_red(&format!("Error: {}", e)));
@@ -106,19 +137,35 @@ pub fn run_git_edit(args: &[String]) {
         }
     };
 
-    let plain_token = if new_token.trim().is_empty() {
+    let mut plain_token = if new_token.trim().is_empty() {
+        secret_crypto::zeroize_string(&mut new_token);
         println!("{}", color::gray("keeping existing token — enter current encryption key to re-encrypt"));
         decrypt_account_token(&existing)
     } else {
-        new_token.trim().to_string()
+        let trimmed = new_token.trim().to_string();
+        secret_crypto::zeroize_string(&mut new_token);
+        trimmed
     };
 
-    let enc_key = match prompt_new_encryption_key() {
+    if let Err(e) = validate_credential_value("personal access token", &plain_token) {
+        secret_crypto::zeroize_string(&mut plain_token);
+        eprintln!("{}", color::bold_red(&e));
+        std::process::exit(1);
+    }
+
+    let mut enc_key = match prompt_new_encryption_key() {
         Some(k) => k,
-        None => return,
+        None => {
+            secret_crypto::zeroize_string(&mut plain_token);
+            return;
+        }
     };
 
-    let token_encrypted = match secret_crypto::encrypt_text(&plain_token, &enc_key) {
+    let enc_res = secret_crypto::encrypt_text(&plain_token, &enc_key);
+    secret_crypto::zeroize_string(&mut plain_token);
+    secret_crypto::zeroize_string(&mut enc_key);
+
+    let token_encrypted = match enc_res {
         Ok(enc) => enc.trim().to_string(),
         Err(e) => {
             eprintln!("{}", color::bold_red(&format!("Encryption failed: {}", e)));
@@ -134,41 +181,35 @@ pub fn run_git_edit(args: &[String]) {
         std::process::exit(1);
     }
 
+    // Evict any cached old token in RAM for this account immediately
+    evict_account_cache(&updated.name);
+
     println!("{} {} ({})", color::bold_green("✓ updated git account:"), color::cyan(&updated.name), color::gray(&updated.username));
 }
 
 pub fn run_git_clone(args: &[String]) {
-    let mut positional: Vec<String> = Vec::new();
-    let mut account_flag: Option<String> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "-h" || arg == "--help" {
-            print_git_clone_help();
-            return;
-        } else if (arg == "-a" || arg == "--account") && i + 1 < args.len() {
-            account_flag = Some(args[i + 1].clone());
-            i += 2;
-        } else if let Some(val) = arg.strip_prefix("--account=") {
-            account_flag = Some(val.to_string());
-            i += 1;
-        } else {
-            positional.push(arg.clone());
-            i += 1;
-        }
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_git_clone_help();
+        return;
     }
 
-    let Some(repo_url) = positional.first().cloned() else {
-        eprintln!("{}", color::bold_red("Error: repository URL is required"));
-        print_git_clone_help();
+    let parsed = match parse_git_clone_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&format!("Error: {}", e)));
+            print_git_clone_help();
+            std::process::exit(1);
+        }
+    };
+
+    let clean_url = strip_url_credentials(&parsed.url);
+    let Some((protocol, host, _path)) = parse_http_url_parts(&clean_url) else {
+        eprintln!("{}", color::bold_red("Error: sq git-clone expects an HTTP(S) repository URL (e.g. https://github.com/user/repo.git)"));
         std::process::exit(1);
     };
 
-    let clean_url = strip_url_credentials(&repo_url);
-    if !clean_url.starts_with("https://") && !clean_url.starts_with("http://") {
-        eprintln!("{}", color::bold_red("Error: sq git-clone expects an HTTP(S) repository URL (e.g. https://github.com/user/repo.git)"));
-        std::process::exit(1);
+    if protocol == "http" {
+        eprintln!("{}", color::yellow("⚠ warning: cloning over plaintext http:// will transmit your PAT unencrypted on the network."));
     }
 
     let accounts = load_all_accounts();
@@ -177,7 +218,7 @@ pub fn run_git_clone(args: &[String]) {
         std::process::exit(1);
     }
 
-    let account = if let Some(ref name) = account_flag {
+    let account = if let Some(ref name) = parsed.account_flag {
         match accounts.iter().find(|a| a.name == *name) {
             Some(a) => a.clone(),
             None => {
@@ -194,31 +235,54 @@ pub fn run_git_clone(args: &[String]) {
 
     println!("{} {} ({})", color::bold_green("selected account:"), color::cyan(&account.name), color::gray(&account.username));
 
-    let token = decrypt_account_token(&account);
-    let auth_url = match inject_url_credentials(&clean_url, &account.username, &token) {
-        Ok(u) => u,
+    let mut token = decrypt_account_token(&account);
+    let sock = match cache_socket_path(&account.name) {
+        Ok(p) => p,
         Err(e) => {
-            eprintln!("{}", color::bold_red(&format!("Error building authenticated URL: {}", e)));
+            secret_crypto::zeroize_string(&mut token);
+            eprintln!("{}", color::bold_red(&e));
             std::process::exit(1);
         }
     };
 
-    let extra_args = &positional[1..];
-    let explicit_dir = extra_args.iter().find(|a| !a.starts_with('-')).map(|s| s.as_str());
-    let target_dir = infer_clone_dir(&clean_url, explicit_dir);
+    if let Err(e) = prime_ram_cache(&sock, &protocol, &host, &account.username, &token) {
+        secret_crypto::zeroize_string(&mut token);
+        eprintln!("{}", color::bold_red(&format!("Failed to initialize RAM credential cache: {}", e)));
+        std::process::exit(1);
+    }
+
+    let target_dir = infer_clone_dir(&clean_url, parsed.explicit_dir.as_deref(), parsed.is_bare);
+    let target_existed_before = target_dir.as_deref().is_some_and(|d| Path::new(d).exists());
+
+    let scope = credential_scope(&protocol, &host);
+    let cache_helper = format_cache_helper_spec(&sock);
 
     println!("{} {}", color::bold_green("cloning:"), color::cyan(&clean_url));
 
     let mut cmd = Command::new("git");
-    cmd.arg("clone").arg(&auth_url);
-    for a in extra_args {
-        cmd.arg(a);
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .args([
+            "-c",
+            &format!("credential.{}.useHttpPath=false", scope),
+            "-c",
+            &format!("credential.{}.helper=", scope),
+            "-c",
+            &format!("credential.{}.helper={}", scope, cache_helper),
+            "clone",
+        ])
+        .args(&parsed.git_args)
+        .arg("--")
+        .arg(&clean_url);
+    if let Some(ref dir) = parsed.explicit_dir {
+        cmd.arg(dir);
     }
-    cmd.stdin(Stdio::inherit()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let output = match cmd.output() {
         Ok(o) => o,
         Err(e) => {
+            secret_crypto::zeroize_string(&mut token);
             eprintln!("{}", color::bold_red(&format!("Error executing git clone: {}", e)));
             std::process::exit(1);
         }
@@ -226,6 +290,7 @@ pub fn run_git_clone(args: &[String]) {
 
     let stdout_s = redact_secret(&String::from_utf8_lossy(&output.stdout), &token);
     let stderr_s = redact_secret(&String::from_utf8_lossy(&output.stderr), &token);
+    secret_crypto::zeroize_string(&mut token);
 
     if !stdout_s.trim().is_empty() {
         println!("{}", stdout_s.trim());
@@ -240,19 +305,26 @@ pub fn run_git_clone(args: &[String]) {
         println!("{}", color::gray(stderr_s.trim()));
     }
 
-    if let Some(dir) = target_dir
-        && Path::new(&dir).is_dir()
-    {
-        let _ = Command::new("git").args(["-C", &dir, "config", "--local", "squirrel.account", &account.name]).output();
-        if !account.display_name.is_empty() {
-            let _ = Command::new("git").args(["-C", &dir, "config", "--local", "user.name", &account.display_name]).output();
+    match target_dir {
+        Some(ref dir) if is_cloned_git_dir(dir, parsed.is_bare) && (!target_existed_before || parsed.explicit_dir.is_some()) => {
+            if let Err(e) = configure_repo_auth(Some(dir), &account, &sock, &protocol, &host) {
+                eprintln!("{}", color::yellow(&format!("⚠ cloned, but failed to write repo credential helper config: {}", e)));
+            }
         }
-        if !account.email.is_empty() {
-            let _ = Command::new("git").args(["-C", &dir, "config", "--local", "user.email", &account.email]).output();
+        _ => {
+            eprintln!(
+                "{}",
+                color::yellow("⚠ cloned, but could not determine target repository directory; cd into it and run 'sq git-resolve'.")
+            );
         }
     }
 
-    println!("{} {} (account: {})", color::bold_green("✓ cloned repository:"), color::cyan(&clean_url), color::yellow(&account.name));
+    println!(
+        "{} {} {}",
+        color::bold_green("✓ cloned repository:"),
+        color::cyan(&clean_url),
+        color::gray(&format!("(account: {}, token cached in RAM for 1h, zero PAT in .git/config)", account.name))
+    );
 }
 
 pub fn run_git_resolve(args: &[String]) {
@@ -269,32 +341,57 @@ pub fn run_git_resolve(args: &[String]) {
         } else if arg == "-c" || arg == "--choose" {
             force_choose = true;
             i += 1;
-        } else if (arg == "-r" || arg == "--remote") && i + 1 < args.len() {
+        } else if arg == "-r" || arg == "--remote" {
+            if i + 1 >= args.len() {
+                eprintln!("{}", color::bold_red("Error: --remote requires a remote name"));
+                std::process::exit(1);
+            }
             remote_name = args[i + 1].clone();
             i += 2;
-        } else if (arg == "-a" || arg == "--account") && i + 1 < args.len() {
+        } else if let Some(val) = arg.strip_prefix("--remote=") {
+            remote_name = val.to_string();
+            i += 1;
+        } else if arg == "-a" || arg == "--account" {
+            if i + 1 >= args.len() {
+                eprintln!("{}", color::bold_red("Error: --account requires an account name"));
+                std::process::exit(1);
+            }
             account_flag = Some(args[i + 1].clone());
             i += 2;
         } else if let Some(val) = arg.strip_prefix("--account=") {
             account_flag = Some(val.to_string());
             i += 1;
-        } else if !arg.starts_with('-') && account_flag.is_none() {
+        } else if arg.starts_with('-') {
+            eprintln!("{}", color::bold_red(&format!("Unknown option: {}", arg)));
+            print_git_resolve_help();
+            std::process::exit(1);
+        } else if account_flag.is_none() {
             account_flag = Some(arg.clone());
             i += 1;
         } else {
-            i += 1;
+            eprintln!("{}", color::bold_red(&format!("Unexpected extra argument: {}", arg)));
+            std::process::exit(1);
         }
+    }
+
+    if remote_name.is_empty() || remote_name.starts_with('-') {
+        eprintln!("{}", color::bold_red(&format!("Error: invalid remote name '{}'", remote_name)));
+        std::process::exit(1);
     }
 
     ensure_git_repo();
 
-    let url_out = Command::new("git").args(["remote", "get-url", &remote_name]).output();
+    let url_out = Command::new("git").args(["remote", "get-url", "--", &remote_name]).output();
     let current_url = match url_out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         Ok(o) => {
             eprintln!(
                 "{}",
-                color::bold_red(&format!("Error reading remote '{}': {}", remote_name, String::from_utf8_lossy(&o.stderr).trim()))
+                color::bold_red(&format!(
+                    "Error reading remote '{}': {}",
+                    remote_name,
+                    redact_url_creds_in_text(&String::from_utf8_lossy(&o.stderr)).trim()
+                ))
             );
             std::process::exit(1);
         }
@@ -305,7 +402,7 @@ pub fn run_git_resolve(args: &[String]) {
     };
 
     let clean_url = strip_url_credentials(&current_url);
-    if !clean_url.starts_with("https://") && !clean_url.starts_with("http://") {
+    let Some((protocol, host, _path)) = parse_http_url_parts(&clean_url) else {
         eprintln!(
             "{}",
             color::bold_red(&format!(
@@ -314,6 +411,10 @@ pub fn run_git_resolve(args: &[String]) {
             ))
         );
         std::process::exit(1);
+    };
+
+    if protocol == "http" {
+        eprintln!("{}", color::yellow("⚠ warning: remote uses plaintext http://; PAT will be sent unencrypted on the network."));
     }
 
     let accounts = load_all_accounts();
@@ -351,58 +452,308 @@ pub fn run_git_resolve(args: &[String]) {
         }
     };
 
-    let token = decrypt_account_token(&account);
-    let auth_url = match inject_url_credentials(&clean_url, &account.username, &token) {
-        Ok(u) => u,
+    // Decrypt BEFORE mutating .git/config so cancelling or bad key leaves the repo untouched
+    let mut token = decrypt_account_token(&account);
+    let sock = match cache_socket_path(&account.name) {
+        Ok(p) => p,
         Err(e) => {
-            eprintln!("{}", color::bold_red(&format!("Error building authenticated URL: {}", e)));
+            secret_crypto::zeroize_string(&mut token);
+            eprintln!("{}", color::bold_red(&e));
             std::process::exit(1);
         }
     };
 
-    let set_out = Command::new("git").args(["remote", "set-url", &remote_name, &auth_url]).output();
-    match set_out {
-        Ok(o) if o.status.success() => {}
-        Ok(o) => {
-            let err = redact_secret(&String::from_utf8_lossy(&o.stderr), &token);
-            eprintln!("{}", color::bold_red(&format!("Failed to update remote URL: {}", err.trim())));
-            std::process::exit(1);
-        }
-        Err(e) => {
-            eprintln!("{}", color::bold_red(&format!("Error executing git: {}", e)));
-            std::process::exit(1);
-        }
+    // Flush any stale RAM-cached token for this account and prime with the freshly decrypted token
+    evict_account_cache(&account.name);
+    if let Err(e) = prime_ram_cache(&sock, &protocol, &host, &account.username, &token) {
+        secret_crypto::zeroize_string(&mut token);
+        eprintln!("{}", color::bold_red(&format!("Failed to update RAM credential cache: {}", e)));
+        std::process::exit(1);
     }
 
-    let _ = Command::new("git").args(["config", "--local", "squirrel.account", &account.name]).output();
-    if !account.display_name.is_empty() {
-        let _ = Command::new("git").args(["config", "--local", "user.name", &account.display_name]).output();
-    }
-    if !account.email.is_empty() {
-        let _ = Command::new("git").args(["config", "--local", "user.email", &account.email]).output();
-    }
-
-    println!("{} {} -> {}", color::green("✓ updated remote credentials:"), color::cyan(&remote_name), color::gray(&clean_url));
     println!("{}", color::gray("verifying remote access..."));
 
-    let verify = Command::new("git").args(["ls-remote", "--heads", &remote_name]).output();
+    let scope = credential_scope(&protocol, &host);
+    let cache_helper = format_cache_helper_spec(&sock);
+
+    let verify = Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .args([
+            "-c",
+            &format!("credential.{}.useHttpPath=false", scope),
+            "-c",
+            &format!("credential.{}.helper=", scope),
+            "-c",
+            &format!("credential.{}.helper={}", scope, cache_helper),
+            "ls-remote",
+            "--heads",
+            "--",
+            &clean_url,
+        ])
+        .stdin(Stdio::null())
+        .output();
+
     match verify {
         Ok(o) if o.status.success() => {
-            println!("{} {}", color::bold_green("✓ token verified successfully for"), color::cyan(&account.name));
+            secret_crypto::zeroize_string(&mut token);
         }
         Ok(o) => {
+            evict_account_cache(&account.name);
             let err = redact_secret(&String::from_utf8_lossy(&o.stderr), &token);
+            secret_crypto::zeroize_string(&mut token);
             eprintln!("{}", color::bold_red(&format!("✗ remote verification failed: {}", err.trim())));
             eprintln!("{}", color::yellow("Tip: run 'sq git-edit' to update the personal access token, then re-run 'sq git-resolve'."));
             std::process::exit(1);
         }
         Err(e) => {
-            eprintln!("{}", color::red(&format!("Could not verify remote: {}", e)));
+            evict_account_cache(&account.name);
+            secret_crypto::zeroize_string(&mut token);
+            eprintln!("{}", color::bold_red(&format!("Could not verify remote: {}", e)));
+            std::process::exit(1);
         }
     }
+
+    // Verification succeeded: now scrub any old plaintext credentials from fetch URL & pushurl(s) and configure repo auth
+    if let Err(e) = scrub_remote_urls(&remote_name, &current_url, &clean_url) {
+        eprintln!("{}", color::bold_red(&format!("Failed to scrub remote URLs: {}", e)));
+        std::process::exit(1);
+    }
+
+    if let Err(e) = configure_repo_auth(None, &account, &sock, &protocol, &host) {
+        eprintln!("{}", color::bold_red(&format!("Failed to configure repo credential helper: {}", e)));
+        std::process::exit(1);
+    }
+
+    println!(
+        "{} {} -> {}",
+        color::green("✓ configured credential helper (1h RAM cache):"),
+        color::cyan(&remote_name),
+        color::gray(&clean_url)
+    );
+    println!(
+        "{} {} {}",
+        color::bold_green("✓ token verified successfully for"),
+        color::cyan(&account.name),
+        color::gray("(cached in RAM for 1h, zero PAT in .git/config)")
+    );
+}
+
+fn scrub_remote_urls(remote_name: &str, current_url: &str, clean_url: &str) -> Result<(), String> {
+    if current_url != clean_url {
+        let out = Command::new("git")
+            .args(["remote", "set-url", "--", remote_name, clean_url])
+            .output()
+            .map_err(|e| format!("Failed to run git remote set-url: {}", e))?;
+        if !out.status.success() {
+            return Err(redact_url_creds_in_text(&String::from_utf8_lossy(&out.stderr)).trim().to_string());
+        }
+    }
+
+    // Also check and scrub any pushurl(s) configured on this remote
+    let push_key = format!("remote.{}.pushurl", remote_name);
+    if let Ok(out) = Command::new("git").args(["config", "--local", "--get-all", "--", &push_key]).output()
+        && out.status.success()
+    {
+        let push_urls: Vec<String> =
+            String::from_utf8_lossy(&out.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        if push_urls.iter().any(|u| strip_url_credentials(u) != *u) {
+            let _ = Command::new("git").args(["config", "--local", "--unset-all", "--", &push_key]).output();
+            for u in &push_urls {
+                let cleaned = strip_url_credentials(u);
+                let add_out = Command::new("git")
+                    .args(["config", "--local", "--add", "--", &push_key, &cleaned])
+                    .output()
+                    .map_err(|e| format!("Failed to update pushurl: {}", e))?;
+                if !add_out.status.success() {
+                    return Err(redact_url_creds_in_text(&String::from_utf8_lossy(&add_out.stderr)).trim().to_string());
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// Invoked automatically by Git via `credential.<scope>.helper = !'<sq>' git-account _credential --account '<name>' --protocol '<p>' --host '<h>'`
+fn exec_credential_helper(args: &[String]) {
+    let mut account_name: Option<String> = None;
+    let mut expected_protocol: Option<String> = None;
+    let mut expected_host: Option<String> = None;
+    let mut action: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if (arg == "--account" || arg == "-a") && i + 1 < args.len() {
+            account_name = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--account=") {
+            account_name = Some(val.to_string());
+            i += 1;
+        } else if arg == "--protocol" && i + 1 < args.len() {
+            expected_protocol = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--protocol=") {
+            expected_protocol = Some(val.to_string());
+            i += 1;
+        } else if arg == "--host" && i + 1 < args.len() {
+            expected_host = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--host=") {
+            expected_host = Some(val.to_string());
+            i += 1;
+        } else {
+            action = Some(arg.clone());
+            i += 1;
+        }
+    }
+
+    // Git calls helper with "get", "store", or "erase".
+    // Only "get" supplies credentials; "store" and "erase" are handled by git-credential-cache.
+    if action.as_deref() != Some("get") {
+        return;
+    }
+
+    let mut stdin_buf = String::new();
+    let _ = io::stdin().read_to_string(&mut stdin_buf);
+    let (req_protocol, req_host) = parse_credential_stdin(&stdin_buf);
+
+    // Strictly validate protocol and host to prevent cross-host or plaintext-HTTP PAT exfiltration
+    let Some(req_proto) = req_protocol else {
+        return;
+    };
+    let Some(req_h) = req_host else {
+        return;
+    };
+
+    if let Some(ref exp_proto) = expected_protocol {
+        if !req_proto.eq_ignore_ascii_case(exp_proto) {
+            return;
+        }
+    } else if !req_proto.eq_ignore_ascii_case("https") {
+        // Without an explicit --protocol binding, refuse to release PATs over non-HTTPS
+        return;
+    }
+
+    if let Some(ref exp_host) = expected_host
+        && !req_h.eq_ignore_ascii_case(exp_host)
+    {
+        return;
+    }
+
+    let resolved_name = account_name.or_else(|| {
+        Command::new("git")
+            .args(["config", "--local", "--get", "squirrel.account"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+
+    let Some(name) = resolved_name else {
+        std::process::exit(1);
+    };
+
+    let Some(account) = load_account_by_name(&name) else {
+        secret_crypto::write_tty(&format!(
+            "{}\n",
+            color::bold_red(&format!("sq: git account '{}' not found in ~/.squirrel/git-account", name))
+        ));
+        std::process::exit(1);
+    };
+
+    if validate_credential_value("username", &account.username).is_err() {
+        std::process::exit(1);
+    }
+
+    let target_desc = format!("{}://{}", req_proto.to_ascii_lowercase(), req_h);
+    let Some(mut token) = decrypt_account_token_on_tty(&account, &target_desc) else {
+        std::process::exit(1);
+    };
+
+    if validate_credential_value("token", &token).is_err() {
+        secret_crypto::zeroize_string(&mut token);
+        std::process::exit(1);
+    }
+
+    // Output strictly protocol lines on stdout for Git (never anything else!)
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "username={}", account.username);
+    let _ = writeln!(out, "password={}", token);
+    let _ = out.flush();
+    secret_crypto::zeroize_string(&mut token);
+}
+
+fn parse_credential_stdin(stdin_buf: &str) -> (Option<String>, Option<String>) {
+    let mut protocol: Option<String> = None;
+    let mut host: Option<String> = None;
+    for line in stdin_buf.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            match k {
+                "protocol" if !v.is_empty() => protocol = Some(v.to_string()),
+                "host" if !v.is_empty() => host = Some(v.to_string()),
+                _ => {}
+            }
+        }
+    }
+    (protocol, host)
+}
+
+fn decrypt_account_token_on_tty(account: &GitAccountRecord, target_desc: &str) -> Option<String> {
+    if let Err(e) = secret_crypto::validate_encrypted_envelope(&account.token_encrypted) {
+        secret_crypto::write_tty(&format!(
+            "{}\n",
+            color::bold_red(&format!("sq: corrupted encrypted token for '{}': {}", account.name, e))
+        ));
+        return None;
+    }
+
+    let prompt = format!("encryption key for {} ({}): ", account.name, sanitize_display(target_desc));
+    for attempt in 0..MAX_KEY_ATTEMPTS {
+        let mut key = match rpassword::prompt_password(&prompt) {
+            Ok(k) => {
+                secret_crypto::write_tty("\x1b[1A\x1b[2K\r");
+                k
+            }
+            Err(_) => return None,
+        };
+
+        if key.is_empty() {
+            return None;
+        }
+
+        let res = secret_crypto::decrypt_text(&account.token_encrypted, &key);
+        secret_crypto::zeroize_string(&mut key);
+
+        match res {
+            Ok(token) => return Some(token),
+            Err(_) => {
+                if attempt + 1 < MAX_KEY_ATTEMPTS {
+                    secret_crypto::write_tty(&format!("{}\n", color::red("Incorrect encryption key. Please try again.")));
+                } else {
+                    secret_crypto::write_tty(&format!(
+                        "{}\n",
+                        color::bold_red(&format!("Incorrect encryption key ({} attempts failed).", MAX_KEY_ATTEMPTS))
+                    ));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn exec_ls() {
+    if let Err(e) = accounts_dir() {
+        eprintln!("{}", color::bold_red(&e));
+        std::process::exit(1);
+    }
+
     let accounts = load_all_accounts();
     if accounts.is_empty() {
         println!("{}", color::yellow("No git accounts configured. Run 'sq git-account add' to add one."));
@@ -410,15 +761,13 @@ fn exec_ls() {
     }
 
     let headers = vec!["NAME", "USERNAME", "DISPLAY NAME", "EMAIL", "PATH"];
-    let dir = accounts_dir();
     let items: Vec<Vec<String>> = accounts
         .iter()
         .map(|a| {
-            let display_name = if a.display_name.is_empty() { "-".to_string() } else { a.display_name.clone() };
-            let email = if a.email.is_empty() { "-".to_string() } else { a.email.clone() };
+            let display_name = if a.display_name.is_empty() { "-".to_string() } else { sanitize_display(&a.display_name) };
+            let email = if a.email.is_empty() { "-".to_string() } else { sanitize_display(&a.email) };
             let path_display = format!("~/.squirrel/git-account/{}", a.name);
-            let _ = &dir;
-            vec![a.name.clone(), a.username.clone(), display_name, email, path_display]
+            vec![a.name.clone(), sanitize_display(&a.username), display_name, email, path_display]
         })
         .collect();
 
@@ -431,32 +780,52 @@ fn exec_add(args: &[String]) {
         return;
     }
 
+    let dir = match accounts_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&e));
+            std::process::exit(1);
+        }
+    };
+
     let username = match prompt_required_text("username: ") {
         Some(v) => v,
         None => return,
     };
+    if let Err(e) = validate_credential_value("username", &username) {
+        eprintln!("{}", color::bold_red(&e));
+        std::process::exit(1);
+    }
 
-    let token = match secret_crypto::read_password("personal access token: ") {
-        Ok(t) => t.trim().to_string(),
+    let mut raw_token = match secret_crypto::read_password("personal access token: ") {
+        Ok(t) => t,
         Err(e) => {
             eprintln!("{}", color::bold_red(&format!("Error: {}", e)));
             std::process::exit(1);
         }
     };
-    if token.is_empty() {
-        eprintln!("{}", color::bold_red("Error: personal access token cannot be empty"));
+    let mut token = raw_token.trim().to_string();
+    secret_crypto::zeroize_string(&mut raw_token);
+
+    if let Err(e) = validate_credential_value("personal access token", &token) {
+        secret_crypto::zeroize_string(&mut token);
+        eprintln!("{}", color::bold_red(&e));
         std::process::exit(1);
     }
 
     let name = loop {
         let Some(raw) = prompt_required_text("token name (e.g. github-x): ") else {
+            secret_crypto::zeroize_string(&mut token);
             return;
         };
         if !is_valid_account_name(&raw) {
-            eprintln!("{}", color::red("Invalid name. Use only letters, numbers, '-', '_', or '.'."));
+            eprintln!(
+                "{}",
+                color::red("Invalid name. Start with a letter/digit/underscore and use only letters, numbers, '-', '_', or '.'.")
+            );
             continue;
         }
-        let target = accounts_dir().join(&raw);
+        let target = dir.join(&raw);
         if target.exists() {
             eprintln!("{}", color::yellow(&format!("Account '{}' already exists. Use 'sq git-edit {}' to update it.", raw, raw)));
             continue;
@@ -466,20 +835,43 @@ fn exec_add(args: &[String]) {
 
     let display_name = match prompt_optional_text_with_default("display name (optional, for git config user.name)", "") {
         Some(v) => v,
-        None => return,
+        None => {
+            secret_crypto::zeroize_string(&mut token);
+            return;
+        }
     };
+    if let Err(e) = validate_no_control_chars("display name", &display_name) {
+        secret_crypto::zeroize_string(&mut token);
+        eprintln!("{}", color::bold_red(&e));
+        std::process::exit(1);
+    }
 
     let email = match prompt_optional_text_with_default("email (optional, for git config user.email)", "") {
         Some(v) => v,
-        None => return,
+        None => {
+            secret_crypto::zeroize_string(&mut token);
+            return;
+        }
     };
+    if let Err(e) = validate_no_control_chars("email", &email) {
+        secret_crypto::zeroize_string(&mut token);
+        eprintln!("{}", color::bold_red(&e));
+        std::process::exit(1);
+    }
 
-    let enc_key = match prompt_new_encryption_key() {
+    let mut enc_key = match prompt_new_encryption_key() {
         Some(k) => k,
-        None => return,
+        None => {
+            secret_crypto::zeroize_string(&mut token);
+            return;
+        }
     };
 
-    let token_encrypted = match secret_crypto::encrypt_text(&token, &enc_key) {
+    let enc_res = secret_crypto::encrypt_text(&token, &enc_key);
+    secret_crypto::zeroize_string(&mut token);
+    secret_crypto::zeroize_string(&mut enc_key);
+
+    let token_encrypted = match enc_res {
         Ok(enc) => enc.trim().to_string(),
         Err(e) => {
             eprintln!("{}", color::bold_red(&format!("Encryption failed: {}", e)));
@@ -498,6 +890,11 @@ fn exec_add(args: &[String]) {
 }
 
 fn exec_rm(args: &[String]) {
+    if args.first().is_some_and(|a| a == "-h" || a == "--help") {
+        print_git_account_help();
+        return;
+    }
+
     let accounts = load_all_accounts();
     if accounts.is_empty() {
         println!("{}", color::yellow("No git accounts found."));
@@ -505,6 +902,10 @@ fn exec_rm(args: &[String]) {
     }
 
     let target = if let Some(name) = args.first() {
+        if !is_valid_account_name(name) {
+            eprintln!("{}", color::bold_red(&format!("Invalid git account name: '{}'", name)));
+            std::process::exit(1);
+        }
         match accounts.iter().find(|a| a.name == *name) {
             Some(a) => a.clone(),
             None => {
@@ -519,7 +920,7 @@ fn exec_rm(args: &[String]) {
         }
     };
 
-    print!("remove git account '{}' ({})? [y/N]: ", color::cyan(&target.name), target.username);
+    print!("remove git account '{}' ({})? [y/N]: ", color::cyan(&target.name), sanitize_display(&target.username));
     let _ = io::stdout().flush();
     let mut input = String::new();
     if io::stdin().read_line(&mut input).is_err() {
@@ -531,7 +932,16 @@ fn exec_rm(args: &[String]) {
         return;
     }
 
-    let path = accounts_dir().join(&target.name);
+    evict_account_cache(&target.name);
+
+    let dir = match accounts_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&e));
+            std::process::exit(1);
+        }
+    };
+    let path = dir.join(&target.name);
     if let Err(e) = fs::remove_file(&path) {
         eprintln!("{}", color::bold_red(&format!("Failed to delete {}: {}", path.display(), e)));
         std::process::exit(1);
@@ -540,57 +950,437 @@ fn exec_rm(args: &[String]) {
     println!("{} {}", color::green("✓ removed git account:"), color::cyan(&target.name));
 }
 
-fn accounts_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".squirrel").join("git-account")
+fn exec_lock(args: &[String]) {
+    if let Some(name) = args.first() {
+        if name == "-h" || name == "--help" {
+            print_git_account_help();
+            return;
+        }
+        if !is_valid_account_name(name) {
+            eprintln!("{}", color::bold_red(&format!("Invalid git account name: '{}'", name)));
+            std::process::exit(1);
+        }
+        if load_account_by_name(name).is_none() {
+            // Still try evicting an orphaned socket if one already exists (without creating .cache/)
+            if let Ok(Some(sock)) = existing_cache_socket_path(name) {
+                evict_socket_file(&sock);
+                println!("{} {}", color::green("✓ cleared RAM cache for account:"), color::cyan(name));
+                return;
+            }
+            eprintln!("{}", color::bold_red(&format!("Git account '{}' not found", name)));
+            std::process::exit(1);
+        }
+        evict_account_cache(name);
+        println!("{} {}", color::green("✓ cleared RAM cache for account:"), color::cyan(name));
+        return;
+    }
+
+    // Evict sockets for all known accounts plus any orphaned *.sock files in cache directories
+    let accounts = load_all_accounts();
+    for a in &accounts {
+        evict_account_cache(&a.name);
+    }
+
+    for cache_dir in existing_cache_dirs() {
+        if let Ok(entries) = fs::read_dir(&cache_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("sock") {
+                    evict_socket_file(&path);
+                }
+            }
+        }
+    }
+
+    println!("{}", color::green("✓ cleared RAM credential cache for all git accounts"));
+}
+
+fn home_dir() -> Result<PathBuf, String> {
+    let home = std::env::var("HOME").map_err(|_| "HOME environment variable is not set".to_string())?;
+    let path = PathBuf::from(&home);
+    if home.trim().is_empty() || !path.is_absolute() {
+        return Err("HOME environment variable must be an absolute path".to_string());
+    }
+    Ok(path)
+}
+
+fn accounts_dir() -> Result<PathBuf, String> {
+    Ok(home_dir()?.join(".squirrel").join("git-account"))
+}
+
+fn ensure_secure_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("Security error: '{}' must not be a symlink", dir.display()));
+        }
+        if !meta.is_dir() {
+            return Err(format!("'{}' exists and is not a directory", dir.display()));
+        }
+    } else {
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir).map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::symlink_metadata(dir).map_err(|e| format!("Failed to inspect {}: {}", dir.display(), e))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("Security error: '{}' is not a regular directory", dir.display()));
+        }
+        let my_uid = unsafe { libc::getuid() };
+        if meta.uid() != my_uid {
+            return Err(format!("Security error: '{}' is owned by uid {}, expected {}", dir.display(), meta.uid(), my_uid));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Failed to restrict permissions on {}: {}", dir.display(), e))?;
+        }
+    }
+
+    Ok(())
 }
 
 fn ensure_accounts_dir() -> Result<PathBuf, String> {
-    let dir = accounts_dir();
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    }
+    let sq_root = home_dir()?.join(".squirrel");
+    ensure_secure_dir(&sq_root)?;
+    let dir = sq_root.join("git-account");
+    ensure_secure_dir(&dir)?;
     Ok(dir)
 }
 
-fn save_account(record: &GitAccountRecord) -> Result<(), String> {
-    let dir = ensure_accounts_dir()?;
-    let path = dir.join(&record.name);
-    let mut json = serde_json::to_string_pretty(record).map_err(|e| format!("Failed to serialize account: {}", e))?;
-    json.push('\n');
-    fs::write(&path, json).map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
+fn short_fallback_cache_dir(create: bool) -> Result<PathBuf, String> {
     #[cfg(unix)]
+    let uid = unsafe { libc::getuid() };
+    #[cfg(not(unix))]
+    let uid = 0u32;
+
+    // Prefer user-private runtime directories (XDG_RUNTIME_DIR on Linux, per-user TMPDIR on macOS)
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg.is_empty()
+        && Path::new(&xdg).is_absolute()
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        candidates.push(PathBuf::from(xdg).join("sq-gc"));
+    }
+    if let Ok(tmp) = std::env::var("TMPDIR")
+        && !tmp.is_empty()
+        && Path::new(&tmp).is_absolute()
+    {
+        candidates.push(PathBuf::from(tmp).join(format!("sq-gc-{}", uid)));
+    }
+    candidates.push(PathBuf::from(format!("/tmp/sq-gc-{}", uid)));
+
+    let mut last_err = String::from("Could not resolve a secure cache socket directory");
+    for cand in candidates {
+        // Ensure candidate + "/xxxxxxxxxxxx.sock" fits within macOS 104-byte sun_path limit
+        if cand.to_string_lossy().len() + 18 > 96 {
+            continue;
+        }
+        if !create {
+            if fs::symlink_metadata(&cand).is_ok() && ensure_secure_dir(&cand).is_ok() {
+                return Ok(cand);
+            }
+            continue;
+        }
+        match ensure_secure_dir(&cand) {
+            Ok(()) => return Ok(cand),
+            Err(e) => last_err = e,
+        }
+    }
+
+    Err(last_err)
+}
+
+fn cache_socket_path(account_name: &str) -> Result<PathBuf, String> {
+    if !is_valid_account_name(account_name) {
+        return Err(format!("Invalid git account name '{}'", account_name));
+    }
+
+    let cache_dir = ensure_accounts_dir()?.join(".cache");
+    ensure_secure_dir(&cache_dir)?;
+
+    let candidate = cache_dir.join(format!("{}.sock", account_name));
+    // macOS Unix domain socket paths are capped at 104 bytes; fall back to a short hashed path if needed
+    if candidate.to_string_lossy().len() <= 96 {
+        return Ok(candidate);
+    }
+
+    let digest = Sha256::digest(account_name.as_bytes());
+    let short_hex: String = digest.iter().take(6).map(|b| format!("{:02x}", b)).collect();
+    let fallback_dir = short_fallback_cache_dir(true)?;
+    Ok(fallback_dir.join(format!("{}.sock", short_hex)))
+}
+
+fn existing_cache_socket_path(account_name: &str) -> Result<Option<PathBuf>, String> {
+    if !is_valid_account_name(account_name) {
+        return Err(format!("Invalid git account name '{}'", account_name));
+    }
+
+    let primary = accounts_dir()?.join(".cache").join(format!("{}.sock", account_name));
+    if primary.to_string_lossy().len() <= 96 {
+        return Ok(fs::symlink_metadata(&primary).ok().map(|_| primary));
+    }
+
+    let digest = Sha256::digest(account_name.as_bytes());
+    let short_hex: String = digest.iter().take(6).map(|b| format!("{:02x}", b)).collect();
+    if let Ok(fallback_dir) = short_fallback_cache_dir(false) {
+        let p = fallback_dir.join(format!("{}.sock", short_hex));
+        if fs::symlink_metadata(&p).is_ok() {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
+}
+
+fn existing_cache_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(d) = accounts_dir() {
+        let c = d.join(".cache");
+        if fs::symlink_metadata(&c).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+            dirs.push(c);
+        }
+    }
+    if let Ok(fb) = short_fallback_cache_dir(false) {
+        dirs.push(fb);
+    }
+    dirs
+}
+
+fn credential_scope(protocol: &str, host: &str) -> String {
+    format!("{}://{}", protocol.to_ascii_lowercase(), host.to_ascii_lowercase())
+}
+
+fn format_cache_helper_spec(sock: &Path) -> String {
+    let quoted_sock = util::shell_single_quote(&sock.to_string_lossy());
+    format!("cache --timeout={} --socket={}", CREDENTIAL_CACHE_TIMEOUT_SECS, quoted_sock)
+}
+
+fn resolve_sq_executable() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        let s = exe.to_string_lossy().to_string();
+        // Avoid pinning ephemeral cargo build/test paths if running from a cargo target directory
+        if !s.contains("/target/debug/") && !s.contains("/target/release/") && !s.is_empty() {
+            return s;
+        }
+    }
+    "sq".to_string()
+}
+
+fn format_sq_credential_helper_spec(account_name: &str, protocol: &str, host: &str) -> String {
+    let sq_bin = util::shell_single_quote(&resolve_sq_executable());
+    let acc = util::shell_single_quote(account_name);
+    let proto = util::shell_single_quote(&protocol.to_ascii_lowercase());
+    let h = util::shell_single_quote(&host.to_ascii_lowercase());
+    format!("!{} git-account _credential --account {} --protocol {} --host {}", sq_bin, acc, proto, h)
+}
+
+fn prime_ram_cache(sock: &Path, protocol: &str, host: &str, username: &str, token: &str) -> Result<(), String> {
+    validate_credential_value("protocol", protocol)?;
+    validate_credential_value("host", host)?;
+    validate_credential_value("username", username)?;
+    validate_credential_value("token", token)?;
+
+    let mut payload = format!(
+        "protocol={}\nhost={}\nusername={}\npassword={}\n\n",
+        protocol.to_ascii_lowercase(),
+        host.to_ascii_lowercase(),
+        username,
+        token
+    );
+
+    let mut child = Command::new("git")
+        .args([
+            "credential-cache",
+            &format!("--timeout={}", CREDENTIAL_CACHE_TIMEOUT_SECS),
+            &format!("--socket={}", sock.to_string_lossy()),
+            "store",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            secret_crypto::zeroize_string(&mut payload);
+            format!("Failed to spawn git credential-cache: {}", e)
+        })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(payload.as_bytes());
+    }
+    secret_crypto::zeroize_string(&mut payload);
+
+    let out = child.wait_with_output().map_err(|e| format!("Failed waiting for git credential-cache: {}", e))?;
+    if !out.status.success() {
+        return Err(redact_secret(&String::from_utf8_lossy(&out.stderr), token).trim().to_string());
     }
     Ok(())
 }
 
+fn evict_socket_file(sock: &Path) {
+    if fs::symlink_metadata(sock).is_err() {
+        return;
+    }
+    let status = Command::new("git")
+        .args(["credential-cache", &format!("--socket={}", sock.to_string_lossy()), "exit"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    match status {
+        Ok(s) if s.success() => {
+            let _ = fs::remove_file(sock);
+        }
+        _ => {
+            // Only remove stale socket if daemon is no longer listening; warn if exit command failed
+            if fs::symlink_metadata(sock).is_ok() {
+                eprintln!("{}", color::yellow(&format!("⚠ could not cleanly stop credential cache daemon for {}", sock.display())));
+            }
+        }
+    }
+}
+
+fn evict_account_cache(account_name: &str) {
+    if let Ok(Some(sock)) = existing_cache_socket_path(account_name) {
+        evict_socket_file(&sock);
+    }
+}
+
+fn configure_repo_auth(repo_dir: Option<&str>, account: &GitAccountRecord, sock: &Path, protocol: &str, host: &str) -> Result<(), String> {
+    if !is_valid_account_name(&account.name) {
+        return Err(format!("Invalid git account name '{}'", account.name));
+    }
+
+    let prev_account = {
+        let mut cmd = Command::new("git");
+        if let Some(dir) = repo_dir {
+            cmd.args(["-C", dir]);
+        }
+        cmd.args(["config", "--local", "--get", "--", "squirrel.account"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
+    let run_cfg = |extra: &[&str]| -> Result<(), String> {
+        let mut cmd = Command::new("git");
+        if let Some(dir) = repo_dir {
+            cmd.args(["-C", dir]);
+        }
+        cmd.arg("config").arg("--local").args(extra);
+        let out = cmd.output().map_err(|e| format!("Failed to run git config: {}", e))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(())
+    };
+
+    let unset_cfg = |key: &str| {
+        let mut cmd = Command::new("git");
+        if let Some(dir) = repo_dir {
+            cmd.args(["-C", dir]);
+        }
+        let _ = cmd.args(["config", "--local", "--unset-all", "--", key]).output();
+    };
+
+    run_cfg(&["--", "squirrel.account", &account.name])?;
+
+    // Clean up any legacy unscoped credential.helper entries written by earlier sq versions
+    unset_cfg("credential.helper");
+    unset_cfg("credential.useHttpPath");
+
+    let scope = credential_scope(protocol, host);
+    let helper_key = format!("credential.{}.helper", scope);
+    let http_path_key = format!("credential.{}.useHttpPath", scope);
+
+    unset_cfg(&helper_key);
+    run_cfg(&["--", &http_path_key, "false"])?;
+
+    let cache_spec = format_cache_helper_spec(sock);
+    let sq_spec = format_sq_credential_helper_spec(&account.name, protocol, host);
+
+    run_cfg(&["--add", "--", &helper_key, ""])?;
+    run_cfg(&["--add", "--", &helper_key, &cache_spec])?;
+    run_cfg(&["--add", "--", &helper_key, &sq_spec])?;
+
+    let switched_account = prev_account.as_deref().is_some_and(|p| p != account.name);
+    if !account.display_name.is_empty() {
+        run_cfg(&["--", "user.name", &account.display_name])?;
+    } else if switched_account {
+        unset_cfg("user.name");
+    }
+
+    if !account.email.is_empty() {
+        run_cfg(&["--", "user.email", &account.email])?;
+    } else if switched_account {
+        unset_cfg("user.email");
+    }
+
+    Ok(())
+}
+
+fn save_account(record: &GitAccountRecord) -> Result<(), String> {
+    if !is_valid_account_name(&record.name) {
+        return Err(format!("Invalid git account name '{}'", record.name));
+    }
+    let dir = ensure_accounts_dir()?;
+    let path = dir.join(&record.name);
+    let mut json = serde_json::to_string_pretty(record).map_err(|e| format!("Failed to serialize account: {}", e))?;
+    json.push('\n');
+    secret_crypto::atomic_write_file(&path, json.as_bytes(), Some(0o600))
+}
+
+fn load_account_by_name(name: &str) -> Option<GitAccountRecord> {
+    if !is_valid_account_name(name) {
+        return None;
+    }
+    let path = accounts_dir().ok()?.join(name);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let content = fs::read_to_string(&path).ok()?;
+    let mut rec = serde_json::from_str::<GitAccountRecord>(&content).ok()?;
+    // Filename is always authoritative to prevent JSON name tampering / path traversal
+    rec.name = name.to_string();
+    Some(rec)
+}
+
 fn load_all_accounts() -> Vec<GitAccountRecord> {
-    let dir = accounts_dir();
+    let Ok(dir) = accounts_dir() else {
+        return Vec::new();
+    };
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
     };
 
     let mut accounts = Vec::new();
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
         let path = entry.path();
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if fname.starts_with('.') || !path.is_file() {
+        if !is_valid_account_name(fname) {
             continue;
         }
         if let Ok(content) = fs::read_to_string(&path)
             && let Ok(mut rec) = serde_json::from_str::<GitAccountRecord>(&content)
         {
-            if rec.name.is_empty() {
-                rec.name = fname.to_string();
-            }
+            rec.name = fname.to_string();
             accounts.push(rec);
         }
     }
@@ -604,12 +1394,15 @@ fn select_account(accounts: &[GitAccountRecord], prompt: &str) -> Option<GitAcco
     let mut fzf_input = String::new();
     for a in accounts {
         let pad = " ".repeat(max_name - a.name.len() + 3);
-        let extra = if a.email.is_empty() { a.username.clone() } else { format!("{} <{}>", a.username, a.email) };
+        let safe_user = sanitize_display(&a.username);
+        let safe_email = sanitize_display(&a.email);
+        let extra = if safe_email.is_empty() { safe_user } else { format!("{} <{}>", safe_user, safe_email) };
         fzf_input.push_str(&format!("{}\t\x1b[97m{}\x1b[0m{}{}\n", a.name, a.name, pad, color::gray(&extra)));
     }
 
     let mut cmd = Command::new("fzf");
-    cmd.arg("--ansi")
+    cmd.env("SHELL", "/bin/sh")
+        .arg("--ansi")
         .arg("--no-sort")
         .arg("--layout=reverse")
         .arg("--height=~50%")
@@ -621,64 +1414,91 @@ fn select_account(accounts: &[GitAccountRecord], prompt: &str) -> Option<GitAcco
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
 
-    if let Ok(mut child) = cmd.spawn() {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(fzf_input.as_bytes());
-        }
-        if let Ok(out) = child.wait_with_output() {
-            if !out.status.success() {
-                return None;
+    match cmd.spawn() {
+        Ok(mut child) => {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(fzf_input.as_bytes());
             }
-            let sel = String::from_utf8_lossy(&out.stdout);
-            let name = sel.trim_end_matches(['\r', '\n']).split('\t').next().unwrap_or("").trim();
-            return accounts.iter().find(|a| a.name == name).cloned();
+            if let Ok(out) = child.wait_with_output() {
+                if !out.status.success() {
+                    // fzf exit code 130/1 means user cancelled; exit code 2 means fatal fzf error
+                    if out.status.code() == Some(2) {
+                        return select_account_numbered(accounts, prompt);
+                    }
+                    return None;
+                }
+                let sel = String::from_utf8_lossy(&out.stdout);
+                let name = sel.trim_end_matches(['\r', '\n']).split('\t').next().unwrap_or("").trim();
+                return accounts.iter().find(|a| a.name == name).cloned();
+            }
+            None
         }
-    }
-
-    // Fallback when fzf is not installed
-    println!("{}", color::bold_green("git accounts:"));
-    for (idx, a) in accounts.iter().enumerate() {
-        println!("  [{}] {} ({})", idx + 1, color::cyan(&a.name), a.username);
-    }
-    loop {
-        print!("select account [1-{}]: ", accounts.len());
-        let _ = io::stdout().flush();
-        let mut input = String::new();
-        if io::stdin().read_line(&mut input).unwrap_or(0) == 0 {
-            return None;
-        }
-        let trimmed = input.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        if let Ok(num) = trimmed.parse::<usize>()
-            && num >= 1
-            && num <= accounts.len()
-        {
-            return Some(accounts[num - 1].clone());
-        }
-        eprintln!("{}", color::red("Invalid selection."));
+        Err(_) => select_account_numbered(accounts, prompt),
     }
 }
 
+fn select_account_numbered(accounts: &[GitAccountRecord], prompt: &str) -> Option<GitAccountRecord> {
+    println!("{}", color::bold_green("select git account:"));
+    for (idx, a) in accounts.iter().enumerate() {
+        let safe_user = sanitize_display(&a.username);
+        let safe_email = sanitize_display(&a.email);
+        let extra = if safe_email.is_empty() { safe_user } else { format!("{} <{}>", safe_user, safe_email) };
+        println!("  {}) {}  {}", color::cyan(&(idx + 1).to_string()), a.name, color::gray(&extra));
+    }
+    print!("{}", prompt);
+    let _ = io::stdout().flush();
+    let mut input = String::new();
+    if io::stdin().read_line(&mut input).is_err() {
+        return None;
+    }
+    let trimmed = input.trim();
+    if let Ok(n) = trimmed.parse::<usize>()
+        && n >= 1
+        && n <= accounts.len()
+    {
+        return Some(accounts[n - 1].clone());
+    }
+    accounts.iter().find(|a| a.name == trimmed).cloned()
+}
+
 fn decrypt_account_token(account: &GitAccountRecord) -> String {
+    if let Err(e) = secret_crypto::validate_encrypted_envelope(&account.token_encrypted) {
+        eprintln!("{}", color::bold_red(&format!("Corrupted encrypted token for '{}': {}", account.name, e)));
+        std::process::exit(1);
+    }
+
     let prompt = format!("encryption key for {}: ", account.name);
-    loop {
-        let key = match secret_crypto::read_password(&prompt) {
+    for attempt in 0..MAX_KEY_ATTEMPTS {
+        let mut key = match secret_crypto::read_password(&prompt) {
             Ok(k) => k,
             Err(e) => {
-                eprintln!("{}", color::bold_red(&format!("Error: {}", e)));
+                eprintln!("{}", color::bold_red(&format!("Error reading key: {}", e)));
                 std::process::exit(1);
             }
         };
 
-        match secret_crypto::decrypt_text(&account.token_encrypted, &key) {
+        if key.is_empty() {
+            eprintln!("{}", color::yellow("cancelled"));
+            std::process::exit(1);
+        }
+
+        let res = secret_crypto::decrypt_text(&account.token_encrypted, &key);
+        secret_crypto::zeroize_string(&mut key);
+
+        match res {
             Ok(token) => return token,
             Err(_) => {
-                eprintln!("{}", color::red("Incorrect encryption key. Please try again (Ctrl+C to cancel)."));
+                if attempt + 1 < MAX_KEY_ATTEMPTS {
+                    eprintln!("{}", color::red("Incorrect encryption key. Please try again."));
+                } else {
+                    eprintln!("{}", color::bold_red(&format!("Incorrect encryption key ({} attempts failed).", MAX_KEY_ATTEMPTS)));
+                    std::process::exit(1);
+                }
             }
         }
     }
+
+    std::process::exit(1);
 }
 
 fn prompt_new_encryption_key() -> Option<String> {
@@ -691,9 +1511,9 @@ fn prompt_new_encryption_key() -> Option<String> {
     }
 }
 
-fn prompt_required_text(prompt: &str) -> Option<String> {
+fn prompt_required_text(label: &str) -> Option<String> {
     loop {
-        print!("{}", prompt);
+        print!("{}", label);
         let _ = io::stdout().flush();
         let mut buf = String::new();
         match io::stdin().read_line(&mut buf) {
@@ -745,8 +1565,30 @@ fn prompt_optional_text_with_default(label: &str, default_val: &str) -> Option<S
 fn is_valid_account_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
+        && !name.starts_with('-')
         && !name.contains("..")
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+fn validate_credential_value(field: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("Error: {} cannot be empty", field));
+    }
+    if value.chars().any(|c| c == '\n' || c == '\r' || c == '\0' || c.is_control()) {
+        return Err(format!("Error: {} contains invalid control or newline characters", field));
+    }
+    Ok(())
+}
+
+fn validate_no_control_chars(field: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(|c| c == '\n' || c == '\r' || c == '\0' || c.is_control()) {
+        return Err(format!("Error: {} contains invalid control or newline characters", field));
+    }
+    Ok(())
+}
+
+fn sanitize_display(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
 }
 
 fn current_timestamp() -> u64 {
@@ -764,11 +1606,39 @@ fn ensure_git_repo() {
     }
 }
 
-fn percent_encode_userinfo(s: &str) -> String {
+fn strip_url_credentials(url: &str) -> String {
+    let trimmed = url.trim();
+    if let Some(scheme_idx) = trimmed.find("://") {
+        let after_scheme = &trimmed[scheme_idx + 3..];
+        let auth_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
+        if let Some(at_idx) = authority.rfind('@') {
+            return format!("{}{}", &trimmed[..scheme_idx + 3], &after_scheme[at_idx + 1..]);
+        }
+    }
+    trimmed.to_string()
+}
+
+fn parse_http_url_parts(clean_url: &str) -> Option<(String, String, String)> {
+    if clean_url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let (raw_protocol, rest) = clean_url.split_once("://")?;
+    let protocol = raw_protocol.to_ascii_lowercase();
+    if protocol != "https" && protocol != "http" {
+        return None;
+    }
+    let (host, path) = rest.split_once('/')?;
+    if host.is_empty() || path.is_empty() || host.contains('@') {
+        return None;
+    }
+    Some((protocol, host.to_ascii_lowercase(), path.to_string()))
+}
+
+fn percent_encode_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
-        let is_unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
-        if is_unreserved {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{:02X}", b));
@@ -777,60 +1647,163 @@ fn percent_encode_userinfo(s: &str) -> String {
     out
 }
 
-fn strip_url_credentials(url: &str) -> String {
-    let trimmed = url.trim();
-    if let Some(scheme_idx) = trimmed.find("://") {
-        let after_scheme = &trimmed[scheme_idx + 3..];
-        let path_start = after_scheme.find('/').unwrap_or(after_scheme.len());
-        let authority = &after_scheme[..path_start];
+pub fn redact_url_creds_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("://") {
+        out.push_str(&rest[..idx + 3]);
+        let after = &rest[idx + 3..];
+        let token_end = after.find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == '>').unwrap_or(after.len());
+        let url_body = &after[..token_end];
+        let auth_end = url_body.find(['/', '?', '#']).unwrap_or(url_body.len());
+        let authority = &url_body[..auth_end];
         if let Some(at_idx) = authority.rfind('@') {
-            return format!("{}{}", &trimmed[..scheme_idx + 3], &after_scheme[at_idx + 1..]);
+            out.push_str("***@");
+            out.push_str(&url_body[at_idx + 1..]);
+        } else {
+            out.push_str(url_body);
         }
+        rest = &after[token_end..];
     }
-    trimmed.to_string()
-}
-
-fn inject_url_credentials(clean_url: &str, username: &str, token: &str) -> Result<String, String> {
-    let Some(scheme_idx) = clean_url.find("://") else {
-        return Err("URL must include scheme (e.g. https://)".to_string());
-    };
-    let scheme = &clean_url[..scheme_idx + 3];
-    let rest = &clean_url[scheme_idx + 3..];
-    let enc_user = percent_encode_userinfo(username);
-    let enc_token = percent_encode_userinfo(token);
-    Ok(format!("{}{}:{}@{}", scheme, enc_user, enc_token, rest))
+    out.push_str(rest);
+    out
 }
 
 fn redact_secret(text: &str, token: &str) -> String {
-    if token.is_empty() {
-        return text.to_string();
+    let mut cleaned = redact_url_creds_in_text(text);
+    if !token.is_empty() {
+        cleaned = cleaned.replace(token, "***");
+        let encoded_upper = percent_encode_component(token);
+        if encoded_upper != token {
+            cleaned = cleaned.replace(&encoded_upper, "***");
+            let encoded_lower = encoded_upper.to_ascii_lowercase();
+            if encoded_lower != encoded_upper {
+                cleaned = cleaned.replace(&encoded_lower, "***");
+            }
+        }
     }
-    let encoded = percent_encode_userinfo(token);
-    text.replace(token, "***").replace(&encoded, "***")
+    cleaned
 }
 
-fn infer_clone_dir(clean_url: &str, explicit_dir: Option<&str>) -> Option<String> {
+fn git_clone_flag_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-b" | "--branch"
+            | "-o"
+            | "--origin"
+            | "--depth"
+            | "--shallow-since"
+            | "--shallow-exclude"
+            | "--reference"
+            | "--reference-if-able"
+            | "--separate-git-dir"
+            | "-c"
+            | "--config"
+            | "-j"
+            | "--jobs"
+            | "-u"
+            | "--upload-pack"
+            | "--template"
+            | "--filter"
+            | "--server-option"
+            | "--bundle-uri"
+            | "--ref-format"
+    )
+}
+
+fn parse_git_clone_args(args: &[String]) -> Result<ParsedCloneArgs, String> {
+    let mut account_flag: Option<String> = None;
+    let mut git_args: Vec<String> = Vec::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut is_bare = false;
+    let mut after_double_dash = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if after_double_dash {
+            positional.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-a" || arg == "--account" {
+            if i + 1 >= args.len() {
+                return Err("--account requires an account name".to_string());
+            }
+            account_flag = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--account=") {
+            if val.is_empty() {
+                return Err("--account requires an account name".to_string());
+            }
+            account_flag = Some(val.to_string());
+            i += 1;
+        } else if arg.starts_with('-') {
+            if arg == "--bare" || arg == "--mirror" {
+                is_bare = true;
+            }
+            git_args.push(arg.clone());
+            if git_clone_flag_takes_value(arg) && i + 1 < args.len() {
+                git_args.push(args[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            positional.push(arg.clone());
+            i += 1;
+        }
+    }
+
+    let url = positional.first().cloned().ok_or_else(|| "repository URL is required".to_string())?;
+    let explicit_dir = positional.get(1).cloned();
+    if positional.len() > 2 {
+        return Err(format!("unexpected extra argument: {}", positional[2]));
+    }
+
+    Ok(ParsedCloneArgs { url, account_flag, git_args, explicit_dir, is_bare })
+}
+
+fn infer_clone_dir(clean_url: &str, explicit_dir: Option<&str>, is_bare: bool) -> Option<String> {
     if let Some(d) = explicit_dir {
         return Some(d.to_string());
     }
-    let trimmed = clean_url.trim_end_matches('/');
+    let without_query = clean_url.split(['?', '#']).next().unwrap_or(clean_url);
+    let trimmed = without_query.trim_end_matches('/');
     let last = trimmed.rsplit('/').next()?;
-    let dir = last.strip_suffix(".git").unwrap_or(last);
-    if dir.is_empty() { None } else { Some(dir.to_string()) }
+    let base = last.strip_suffix(".git").unwrap_or(last);
+    if base.is_empty() {
+        return None;
+    }
+    if is_bare { Some(format!("{}.git", base)) } else { Some(base.to_string()) }
+}
+
+fn is_cloned_git_dir(dir: &str, is_bare: bool) -> bool {
+    let p = Path::new(dir);
+    if !p.is_dir() {
+        return false;
+    }
+    if is_bare { p.join("HEAD").is_file() && p.join("config").is_file() } else { p.join(".git").exists() }
 }
 
 fn print_git_account_help() {
     let commands = color::bold_green("commands:");
     util::print(format!(
         r#"
-info : manage encrypted git personal access tokens in ~/.squirrel/git-account
+info : manage encrypted git personal access tokens in ~/.squirrel/git-account (1h RAM-only cache)
 usage: sq git-account <command>
 
 {commands}
   ls        list stored git accounts
   add       add a new encrypted git account (username, PAT, name, encryption key)
   edit      edit an existing git account (same as 'sq git-edit')
-  rm        remove a stored git account"#
+  rm        remove a stored git account
+  lock      immediately clear the 1-hour RAM credential cache [account-name]"#
     ));
 }
 
@@ -838,7 +1811,7 @@ fn print_git_edit_help() {
     let arguments = color::bold_green("arguments:");
     util::print(format!(
         r#"
-info : edit username, email, or personal access token for a stored git account
+info : edit username, display name, email, or personal access token for a stored git account
 usage: sq git-edit [account-name]
 
 {arguments}
@@ -851,7 +1824,7 @@ fn print_git_clone_help() {
     let options = color::bold_green("options:");
     util::print(format!(
         r#"
-info : clone an HTTP(S) git repository using a stored encrypted personal access token
+info : clone an HTTP(S) git repository using a stored encrypted PAT (zero PAT in .git/config, 1h RAM cache)
 usage: sq git-clone <url> [directory] [options]
 
 {arguments}
@@ -868,7 +1841,7 @@ fn print_git_resolve_help() {
     let options = color::bold_green("options:");
     util::print(format!(
         r#"
-info : refresh an expired personal access token on the current git repository
+info : scrub plaintext PATs, refresh credential helper (1h RAM cache), and verify access on current repo
 usage: sq git-resolve [account-name] [options]
 
 {options}
@@ -884,23 +1857,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_url_credentials_and_encoding() {
+    fn test_strip_and_parse_http_url() {
         let clean = strip_url_credentials("https://olduser:old_pat@github.com/org/repo.git");
         assert_eq!(clean, "https://github.com/org/repo.git");
 
-        let authed = inject_url_credentials(&clean, "andy@work", "ghp_123+456/789").unwrap();
-        assert_eq!(authed, "https://andy%40work:ghp_123%2B456%2F789@github.com/org/repo.git");
+        // Query strings containing '@' must not be stripped
+        assert_eq!(strip_url_credentials("https://github.com?email=a@b"), "https://github.com?email=a@b");
 
-        let redacted = redact_secret(&format!("fatal: could not read from {}", authed), "ghp_123+456/789");
-        assert!(!redacted.contains("ghp_123"));
-        assert!(redacted.contains("***"));
+        let parts = parse_http_url_parts("HTTPS://GitHub.com/org/repo.git").unwrap();
+        assert_eq!(parts, ("https".to_string(), "github.com".to_string(), "org/repo.git".to_string()));
+        assert!(parse_http_url_parts("git@github.com:org/repo.git").is_none());
+        assert!(parse_http_url_parts("https://evil.com\nhost=github.com/org/repo.git").is_none());
+
+        let redacted = redact_secret("fatal: auth failed for https://u:ghp_a+b/c@github.com/o/r and ghp_a%2Bb%2Fc", "ghp_a+b/c");
+        assert!(!redacted.contains("ghp_a+b/c"));
+        assert!(!redacted.contains("ghp_a%2Bb%2Fc"));
+        assert!(redacted.contains("***@github.com"));
     }
 
     #[test]
     fn test_infer_clone_dir() {
-        assert_eq!(infer_clone_dir("https://github.com/andypangaribuan/squirrel.git", None), Some("squirrel".to_string()));
-        assert_eq!(infer_clone_dir("https://github.com/andypangaribuan/squirrel/", None), Some("squirrel".to_string()));
-        assert_eq!(infer_clone_dir("https://github.com/andypangaribuan/squirrel.git", Some("my-dir")), Some("my-dir".to_string()));
+        assert_eq!(infer_clone_dir("https://github.com/andypangaribuan/squirrel.git", None, false), Some("squirrel".to_string()));
+        assert_eq!(infer_clone_dir("https://github.com/andypangaribuan/squirrel/", None, false), Some("squirrel".to_string()));
+        assert_eq!(infer_clone_dir("https://github.com/andypangaribuan/squirrel.git?ref=main", None, false), Some("squirrel".to_string()));
+        assert_eq!(infer_clone_dir("https://github.com/andypangaribuan/squirrel.git", None, true), Some("squirrel.git".to_string()));
+        assert_eq!(infer_clone_dir("https://github.com/andypangaribuan/squirrel.git", Some("my-dir"), false), Some("my-dir".to_string()));
+    }
+
+    #[test]
+    fn test_parse_git_clone_args_with_flags() {
+        let args: Vec<String> =
+            vec!["--depth", "1", "-b", "main", "https://github.com/o/r.git", "-a", "github-x"].into_iter().map(String::from).collect();
+        let parsed = parse_git_clone_args(&args).unwrap();
+        assert_eq!(parsed.url, "https://github.com/o/r.git");
+        assert_eq!(parsed.account_flag.as_deref(), Some("github-x"));
+        assert_eq!(parsed.explicit_dir, None);
+        assert_eq!(parsed.git_args, vec!["--depth", "1", "-b", "main"]);
+        assert!(!parsed.is_bare);
+
+        // Missing -a value must error
+        let bad: Vec<String> = vec!["https://github.com/o/r.git", "-a"].into_iter().map(String::from).collect();
+        assert!(parse_git_clone_args(&bad).is_err());
     }
 
     #[test]
@@ -909,7 +1906,22 @@ mod tests {
         assert!(is_valid_account_name("gitlab_work.01"));
         assert!(!is_valid_account_name(""));
         assert!(!is_valid_account_name(".hidden"));
+        assert!(!is_valid_account_name("-flag"));
+        assert!(!is_valid_account_name("--help"));
         assert!(!is_valid_account_name("../escape"));
         assert!(!is_valid_account_name("bad/name"));
+    }
+
+    #[test]
+    fn test_parse_credential_stdin_and_helper_quoting() {
+        let (p, h) = parse_credential_stdin("protocol=https\nhost=github.com\npath=org/repo.git\n\n");
+        assert_eq!(p.as_deref(), Some("https"));
+        assert_eq!(h.as_deref(), Some("github.com"));
+
+        let spec = format_cache_helper_spec(Path::new("/Users/John Doe/.squirrel/git-account/.cache/github-x.sock"));
+        assert!(spec.contains("--socket='/Users/John Doe/.squirrel/git-account/.cache/github-x.sock'"));
+
+        assert!(validate_credential_value("token", "abc\nquit=1").is_err());
+        assert!(validate_credential_value("token", "ghp_valid123").is_ok());
     }
 }

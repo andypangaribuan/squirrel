@@ -15,10 +15,10 @@
 | `sq gitb` | Interactive `fzf` branch switcher grouped into local & remote branches (or direct checkout with `[branch]`) | `git`, `fzf` |
 | `sq gitd` | Prints full, pager-free, colorized git diff with old/new line numbers and clean per-file headers (`--staged`, `[path...]`) | `git` |
 | `sq gitl` | Compact colored commit graph log (`[count]` or `-n <count>`, default `20`) | `git` |
-| `sq git-account` | Manage AES-256-GCM encrypted Git personal access tokens in `~/.squirrel/git-account/` (`ls`, `add`, `edit`, `rm`) | Built-in (`aes-gcm`) |
-| `sq git-clone` | Clone an HTTP(S) git repository using a stored encrypted account selected via `fzf` | `git`, `fzf` |
-| `sq git-edit` | Update username, email, or personal access token for an existing account in `~/.squirrel/git-account/` | `fzf` |
-| `sq git-resolve` | Refresh an expired personal access token on the current repository's remote URL and verify via `git ls-remote` | `git`, `fzf` |
+| `sq git-account` | Manage AES-256-GCM encrypted Git personal access tokens in `~/.squirrel/git-account/` (`ls`, `add`, `edit`, `rm`, `lock`) | Built-in (`aes-gcm`) |
+| `sq git-clone` | Clone an HTTP(S) git repository using a stored encrypted account (`fzf`) with zero plaintext PAT in `.git/config` and a 1-hour RAM-only cache | `git`, `fzf` |
+| `sq git-edit` | Update username, display name, email, or personal access token for an existing account in `~/.squirrel/git-account/` (and evict its RAM cache) | `fzf` |
+| `sq git-resolve` | Configure/refresh encrypted `sq` credential helper + 1h RAM cache on the current repo (scrubbing any plaintext PAT from remote URL) and verify via `git ls-remote` | `git`, `fzf` |
 | `sq kube` | Kubernetes pod dashboards, YAML templating, secret encryption/diffing, and pod operations | `kubectl`, `stern`, `watch`, `unbuffer` (`expect`), optional `docker` (`--cloud-sdk-container`) |
 | `sq ls` | Colorized tree-formatted directory and file listing with configurable depth (`--d<N>`) and recursive size calculation (`--size`) | Built-in |
 | `sq prereq` | Shows third-party CLI prerequisite status and install instructions for the current OS (macOS or Debian Linux) | Built-in |
@@ -84,7 +84,7 @@ Centralizes shell execution, resilient `kubectl` invocation, container-proxied e
    - For `kubectl delete`, retries **only** on pre-flight connection failures (`i/o timeout`, `tls handshake timeout`, `unable to connect to the server`).
 3. **Cloud SDK Container Execution (`--cloud-sdk-container`):**
    - `wrap_kube_tty_cmd`: Runs interactive commands (`kubectl exec -it`) via `docker exec -it <container> sh -c 'exec ...'`.
-   - `wrap_kube_watched_cmd`: Binds container process lifetime to `docker exec -i` stdin using fd 3 + background `cat <&3` watcher, ensuring Ctrl+C / process termination on the host immediately terminates `stern` or `kubectl` inside the container with zero orphaned processes.
+   - `wrap_kube_watched_cmd`: Binds container process lifetime to `docker exec -i` stdin using fd 3 + background `read -r _ <&3` watcher, ensuring Ctrl+C / process termination on the host immediately terminates `stern` or `kubectl` inside the container with zero orphaned processes.
    - `wrap_kube_stdin_cmd`: Streams YAML manifests over stdin into `docker exec -i <container>` with container-side `timeout -k 1 <N>s` guard.
 4. **Table Utilities (`table_loader`, `table_to_items`, `table_print`):**
    - `table_loader`: Parses column-aligned tabular CLI output (`docker ps`, `docker images`, `kubectl get`, `kubectl top`) by detecting header column start offsets separated by 2+ spaces, ignoring empty lines and `WARNING:` lines.

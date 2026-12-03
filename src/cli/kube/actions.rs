@@ -25,10 +25,17 @@ pub(super) fn exec_kube_action_yml(opt_value: &str, yml_templates: &[String], ym
 }
 
 // command: task diff (from "sq kube action")
-pub(super) fn exec_kube_action_diff(opt_value: &str, yml_templates: &[String], yml_version: &str, cloud_sdk_container: &str) {
+pub(super) fn exec_kube_action_diff(
+    opt_value: &str,
+    yml_templates: &[String],
+    yml_version: &str,
+    app_name: &str,
+    namespace: &str,
+    cloud_sdk_container: &str,
+) {
     let lines = get_yml_lines(opt_value, yml_templates, yml_version);
     if opt_value == "secret" {
-        help::exec_kube_secret_diff(&lines, cloud_sdk_container);
+        help::exec_kube_secret_diff(&lines, app_name, namespace, cloud_sdk_container);
         return;
     }
 

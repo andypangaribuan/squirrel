@@ -9,9 +9,11 @@
 
 use crate::color;
 use crate::util;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TaskItem {
     name: String,
     description: String,
@@ -44,14 +46,14 @@ pub fn run(args: &[String]) {
             i += 1;
         } else if arg == "--file" {
             if i + 1 < args.len() {
-                file_paths_opt = args[i + 1].split(',').map(|s| s.trim().to_string()).collect();
+                file_paths_opt.extend(args[i + 1].split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
                 i += 2;
             } else {
                 eprintln!("run 'sq taskfile --help' for more information");
                 std::process::exit(1);
             }
         } else if let Some(val) = arg.strip_prefix("--file=") {
-            file_paths_opt = val.split(',').map(|s| s.trim().to_string()).collect();
+            file_paths_opt.extend(val.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
             i += 1;
         } else {
             remains.push(arg.clone());
@@ -65,7 +67,8 @@ pub fn run(args: &[String]) {
     }
 
     if is_execute {
-        cli_taskfile_execute(&execute_args);
+        let taskfile_path = file_paths_opt.first().map(|s| s.as_str()).unwrap_or(".taskfile");
+        cli_taskfile_execute(taskfile_path, &execute_args);
         return;
     }
 
@@ -90,32 +93,34 @@ usage: sq taskfile
     ));
 }
 
-fn cli_taskfile_execute(args: &[String]) {
-    let taskfile_path = ".taskfile";
-    if !std::path::Path::new(taskfile_path).exists() {
+fn normalize_source_path(path: &str) -> String {
+    if path.contains('/') { path.to_string() } else { format!("./{}", path) }
+}
+
+fn cli_taskfile_execute(taskfile_path: &str, args: &[String]) {
+    if !Path::new(taskfile_path).is_file() {
         eprintln!("Error: {} not found", taskfile_path);
-        return;
+        std::process::exit(1);
     }
 
-    let real_args: Vec<String> = args.iter().filter(|s| !s.trim().is_empty()).cloned().collect();
-
-    if real_args.is_empty() {
+    if args.is_empty() || args[0].trim().is_empty() {
         execute_help(taskfile_path);
         return;
     }
 
-    execute_task(taskfile_path, &real_args);
+    execute_task(taskfile_path, args);
 }
 
 fn execute_task(path: &str, args: &[String]) {
-    let script = format!(
-        r#"
-# Enable alias expansion
+    // Pass the normalized taskfile path as positional $1 so Bash never interpolates paths or searches $PATH
+    let script = r#"
 shopt -s expand_aliases
+taskfile_path="$1"
+shift
 
-if [ -f .taskfile.env ]; then
+if [ -f ./.taskfile.env ]; then
 	set -a
-	source .taskfile.env
+	source ./.taskfile.env
 	set +a
 fi
 
@@ -123,18 +128,18 @@ if [ -f ~/.bash_aliases ]; then
 	source ~/.bash_aliases
 fi
 
-source {}
-if type "$1" >/dev/null 2>&1 || alias "$1" >/dev/null 2>&1; then
+source "$taskfile_path"
+if declare -F "$1" >/dev/null 2>&1; then
 	"$@"
 else
-	echo "command not found: $1"
+	echo "command not found: $1" >&2
 	exit 127
-fi"#,
-        path
-    );
+fi"#;
+
+    let normalized_path = normalize_source_path(path);
 
     let mut command = Command::new("bash");
-    command.arg("-c").arg(script).arg("taskfile");
+    command.arg("-c").arg(script).arg("taskfile").arg(&normalized_path);
     for arg in args {
         command.arg(arg);
     }
@@ -159,21 +164,28 @@ fi"#,
 }
 
 fn exec_taskfile(extra_paths: &[String]) {
-    let mut file_paths = Vec::new();
-    let current_dot_taskfile = ".taskfile";
+    let mut file_paths: Vec<String> = Vec::new();
+    let mut seen_canon: HashSet<PathBuf> = HashSet::new();
 
-    if std::path::Path::new(current_dot_taskfile).exists() {
-        file_paths.push(current_dot_taskfile.to_string());
-    }
-
-    for path in extra_paths {
-        if std::path::Path::new(path).exists() && !file_paths.contains(path) {
-            file_paths.push(path.clone());
+    let mut add_if_exists = |p: &str| {
+        let path_obj = Path::new(p);
+        if !path_obj.is_file() {
+            return;
         }
+        let key = std::fs::canonicalize(path_obj).unwrap_or_else(|_| path_obj.to_path_buf());
+        if seen_canon.insert(key) {
+            file_paths.push(p.to_string());
+        }
+    };
+
+    add_if_exists(".taskfile");
+    for path in extra_paths {
+        add_if_exists(path);
     }
 
     if file_paths.is_empty() {
-        return;
+        eprintln!("Error: .taskfile not found");
+        std::process::exit(1);
     }
 
     let mut all_tasks = Vec::new();
@@ -190,12 +202,7 @@ fn execute_help(path: &str) {
     print_tasks(&tasks);
 }
 
-fn read_tasks_from_file(path: &str) -> Vec<TaskItem> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-
+fn read_tasks_from_str(content: &str) -> Vec<TaskItem> {
     let mut tasks = Vec::new();
     let mut last_comment: Option<String> = None;
 
@@ -218,10 +225,19 @@ fn read_tasks_from_file(path: &str) -> Vec<TaskItem> {
                 tasks.push(TaskItem { name, description: comment.clone(), is_space: false });
             }
             last_comment = None;
+        } else if !line.starts_with('#') {
+            last_comment = None;
         }
     }
 
     tasks
+}
+
+fn read_tasks_from_file(path: &str) -> Vec<TaskItem> {
+    match std::fs::read_to_string(path) {
+        Ok(c) => read_tasks_from_str(&c),
+        Err(_) => Vec::new(),
+    }
 }
 
 fn parse_function_name(line: &str) -> Option<String> {
@@ -231,7 +247,13 @@ fn parse_function_name(line: &str) -> Option<String> {
     }
     let line = line[..line.len() - 1].trim();
 
-    let line = line.strip_prefix("function").map_or(line, |s| s.trim());
+    let line = if let Some(rest) = line.strip_prefix("function")
+        && rest.starts_with(|c: char| c.is_ascii_whitespace())
+    {
+        rest.trim()
+    } else {
+        line
+    };
     let line = line.strip_suffix("()").map_or(line, |s| s.trim());
 
     if !line.is_empty() && line.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') { Some(line.to_string()) } else { None }
@@ -242,12 +264,7 @@ fn print_tasks(tasks: &[TaskItem]) {
         return;
     }
 
-    let mut global_max_len = 0;
-    for task in tasks {
-        if !task.is_space && task.name.len() > global_max_len {
-            global_max_len = task.name.len();
-        }
-    }
+    let global_max_len = tasks.iter().filter(|t| !t.is_space).map(|t| util::visible_width(&t.name)).max().unwrap_or(0);
 
     let mut parsed_tasks = Vec::new();
     for task in tasks {
@@ -293,19 +310,46 @@ fn print_tasks(tasks: &[TaskItem]) {
             continue;
         }
 
-        let mut local_max_p1_len = 0;
-        for task in &block {
-            if task.p1.len() > local_max_p1_len {
-                local_max_p1_len = task.p1.len();
-            }
-        }
+        let local_max_p1_len = block.iter().map(|t| util::visible_width(&t.p1)).max().unwrap_or(0);
 
         for task in block {
+            let name_pad = " ".repeat(global_max_len.saturating_sub(util::visible_width(&task.item.name)) + 3);
             if !task.p2.is_empty() {
-                println!("  {:<global_max_len$}   {:<local_max_p1_len$}   {} {}", task.item.name, task.p1, p2_separator, task.p2);
+                let p1_pad = " ".repeat(local_max_p1_len.saturating_sub(util::visible_width(&task.p1)) + 3);
+                println!("  {}{}{}{}{} {}", task.item.name, name_pad, task.p1, p1_pad, p2_separator, task.p2);
             } else {
-                println!("  {:<global_max_len$}   {}", task.item.name, task.p1);
+                println!("  {}{}{}", task.item.name, name_pad, task.p1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_function_name_preserves_function_prefix_identifiers() {
+        assert_eq!(parse_function_name("function build() {"), Some("build".to_string()));
+        assert_eq!(parse_function_name("function_test() {"), Some("function_test".to_string()));
+        assert_eq!(parse_function_name("functional() {"), Some("functional".to_string()));
+        assert_eq!(parse_function_name("deploy-prod() {"), Some("deploy-prod".to_string()));
+        assert_eq!(parse_function_name("echo hi"), None);
+    }
+
+    #[test]
+    fn test_read_tasks_clears_stray_comments() {
+        let sample = "#: stray comment\nFOO=bar\n\nundoc() {\n  echo no\n}\n\n#: build app\nbuild() {\n  echo ok\n}\n";
+        let tasks = read_tasks_from_str(sample);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].name, "build");
+        assert_eq!(tasks[0].description, "build app");
+    }
+
+    #[test]
+    fn test_normalize_source_path() {
+        assert_eq!(normalize_source_path(".taskfile"), "./.taskfile");
+        assert_eq!(normalize_source_path("./.taskfile"), "./.taskfile");
+        assert_eq!(normalize_source_path("/tmp/.taskfile"), "/tmp/.taskfile");
     }
 }

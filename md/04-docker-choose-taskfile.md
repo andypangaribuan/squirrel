@@ -28,7 +28,7 @@ sq docker images <file.tar.gz.enc> -gze
 
 - **List mode:** Automatically supports both modern Docker CLI output (`IMAGE`, `DISK USAGE`, `EXTRA`) and classic output (`REPOSITORY`, `TAG`, `SIZE`, normalized into `IMAGE` as `repo:tag`), with optional `-c`/`--contains` case-insensitive substring filter.
 - **Encrypted Export (`<image> -gze`):** Verifies the image exists locally, prompts for & confirms a password, streams `docker save <image> | gzip` through chunked authenticated **AES-256-GCM** (PBKDF2-HMAC-SHA256, `100,000` iterations, 64 KiB chunks, `SQGZE1\0\0` magic header) into `<name>.tar.gz.enc` (customizable via `-o`/`--output`), written atomically via temp file + rename.
-- **Encrypted Import (`<file.tar.gz.enc> -gze`):** Verifies the `SQGZE1` magic header, prompts for the password and authenticates chunk 0 *before* launching `gzip -d | docker load` (instant wrong-password rejection without touching Docker), then streams all authenticated chunks into Docker and detects any corruption or truncation.
+- **Encrypted Import (`<file.tar.gz.enc> -gze`):** Verifies the `SQGZE1` magic header, prompts for the password (up to 3 attempts), and authenticates the **entire archive** (every chunk, AEAD tag, and EOF) *before* launching `gzip -d | docker load`, guaranteeing zero unauthenticated or truncated plaintext ever reaches Docker.
 
 ### `sq docker compose`
 
@@ -93,14 +93,9 @@ sq taskfile --execute [task-name] [task-args...]
    - Supports visual section breaks using `#: space`.
    - Supports right-hand notes separated by `#:` inside the comment, rendered with a yellow `»` divider (e.g. `#: build app #: [opt] --release` renders as `build app   » [opt] --release`).
 2. **Execute Task (`--execute`):**
-   - If no task name is provided, prints the formatted task list from `./.taskfile`.
-   - Otherwise, runs `bash -c` with:
-     - `shopt -s expand_aliases`
-     - Auto-exports `.taskfile.env` (if present)
-     - Sources `~/.bash_aliases` (if present)
-     - Sources `.taskfile`
-     - Sets `TASKFILE_EXECUTOR=1` in the environment
-     - Executes the requested function/alias with all remaining arguments, inheriting stdio and propagating the exit code.
+   - Honors `--file <path>` if provided (defaults to `./.taskfile`).
+   - If no task name is provided, prints the formatted task list from the taskfile.
+   - Otherwise, runs `bash` (passing the taskfile path and remaining args safely as positional parameters so empty arguments are preserved), enables `shopt -s expand_aliases`, auto-exports `.taskfile.env` (if present), sources `~/.bash_aliases` (if present) and the taskfile, sets `TASKFILE_EXECUTOR=1`, verifies `declare -F "$1"` so **only functions defined in the taskfile** can be invoked (blocking arbitrary builtins or `PATH` commands), and propagates the exit code.
 
 ---
 
@@ -163,7 +158,7 @@ Interactive foreground SSH port-forward tunnel (`ssh -N -L <local-port>:<remote-
 Displays third-party CLI prerequisites used by `sq`, checks whether each binary is installed on `PATH` (`✓` / `✗`), and prints installation commands **exclusively for the current operating system**:
 
 - **macOS (`target_os = "macos"`):** Shows Homebrew (`brew install ...`) commands and a quick-install one-liner.
-- **Debian Linux (`target_os = "linux"`):** Shows `apt-get` commands for system tools, flags outdated `fzf` (`< 0.50`), and provides the GitHub latest-release install steps for `fzf` (since Debian's `apt` package ships an older `fzf` lacking `--highlight-line` and `transform:` bindings).
+- **Debian Linux (`target_os = "linux"`):** Shows `apt-get` commands for system tools, flags outdated `fzf` (`< 0.52`), and provides the architecture-aware (`amd64`/`arm64`) GitHub latest-release install steps for `fzf` (since Debian's `apt` package ships an older `fzf` lacking `--highlight-line` and `transform:` bindings).
 
 ```bash
 sq prereq
@@ -208,14 +203,24 @@ Implemented in `src/cli/git.rs`:
 
 ### `sq git-account` / `sq git-clone` / `sq git-edit` / `sq git-resolve`
 
-Implemented in `src/cli/git_account.rs`. Encrypted personal access token storage under `~/.squirrel/git-account/` (`0700` directory, `0600` per-account JSON files containing plaintext metadata `name`, `username`, optional `display_name`, optional `email`, `updated_at`, plus `token_encrypted` protected with AES-256-GCM + PBKDF2-HMAC-SHA256 `# SQUIRREL:ENCRYPTED:v1:...`):
+Implemented in `src/cli/git_account.rs`. Encrypted personal access token storage under `~/.squirrel/git-account/` (`0700` directory, `0600` per-account JSON files containing plaintext metadata `name`, `username`, optional `display_name`, optional `email`, `updated_at`, plus `token_encrypted` protected with AES-256-GCM + PBKDF2-HMAC-SHA256 `# SQUIRREL:ENCRYPTED:v1:...`).
 
+**Zero Plaintext PAT on Disk & 1-Hour RAM-Only Cache:**
+- No plaintext PAT is ever written into `<repo>/.git/config` or passed in `git clone` URLs. Remote URLs stay clean (`https://github.com/owner/repo.git`).
+- Repositories cloned via `sq git-clone` or updated via `sq git-resolve` configure a host-scoped repo-local Git `credential.<protocol>://<host>.helper` chain (clearing any legacy unscoped `credential.helper`):
+  1. Empty `credential.<protocol>://<host>.helper = ""` to clear global/system helpers so credentials never leak to OS keychains or other accounts.
+  2. Per-account 1-hour RAM-only cache: `cache --timeout=3600 --socket='<sock>'` (`git-credential-cache` daemon stores the decrypted token in memory only and automatically expires after 1 hour).
+  3. On-demand decryption fallback: `!'<sq>' git-account _credential --account '<name>' --protocol '<proto>' --host '<host>'` which verifies Git's stdin `protocol` and `host` match the configured target (preventing cross-host exfiltration or HTTP downgrade), prompts on `/dev/tty` for the encryption key, and decrypts `~/.squirrel/git-account/<name>` in memory.
+- Works seamlessly for both direct `git` commands (`git push`, `git pull`, `git fetch`) and `sq` commands (`sq gitz`, `sq gits`, `sq gitp`).
+
+Subcommands:
 - **`sq git-account ls`:** Lists all stored accounts (`NAME`, `USERNAME`, `DISPLAY NAME`, `EMAIL`, `PATH`) without requiring decryption.
-- **`sq git-account add`:** Prompts for username, hidden personal access token, account name (filename, e.g. `github-x`), optional display name (for `git config user.name`), optional email (for `git config user.email`), and confirmed encryption key.
-- **`sq git-account rm [name]`:** Removes a stored account via `fzf` (or by name) with `[y/N]` confirmation.
-- **`sq git-edit [name]`** *(alias: `sq git-account edit`)*: Picks an account via `fzf`, prefills existing username/display name/email as defaults, prompts for a new PAT (or keeps the current one by decrypting it), prompts for a confirmed encryption key, and updates `~/.squirrel/git-account/<name>`.
-- **`sq git-clone <url> [dir] [-a <account>]`:** Picks a stored account via `fzf`, decrypts the PAT, percent-encodes credentials into the clone URL (redacting the token from any error output), clones the repo, and saves `squirrel.account` (plus `user.name` from `display_name` and `user.email` from `email` if configured) in `.git/config`.
-- **`sq git-resolve [account] [-c|--choose] [-r <remote>]`:** Inside a git repo whose PAT has expired, auto-detects `squirrel.account` (or opens the `fzf` account picker with `-c`), decrypts the updated PAT, rewrites `remote.<remote>.url` cleanly, and verifies access immediately with `git ls-remote --heads`.
+- **`sq git-account add`:** Prompts for username, hidden personal access token, account name (filename, e.g. `github-x`), optional display name (for `git config user.name`), optional email (for `git config user.email`), and a 2-prompt confirmed encryption key.
+- **`sq git-account rm [name]`:** Removes a stored account via `fzf` (or by name) with `[y/N]` confirmation and evicts its RAM cache.
+- **`sq git-account lock [name]`:** Immediately clears the 1-hour RAM-only credential cache for one account (or all cached accounts if omitted), forcing the next Git operation to prompt for the encryption key.
+- **`sq git-edit [name]`** *(alias: `sq git-account edit`)*: Picks an account via `fzf`, prefills existing username/display name/email as defaults, prompts for a new PAT (or keeps the current one by decrypting it), prompts for a confirmed encryption key, atomically updates `~/.squirrel/git-account/<name>` (`0600`), and evicts the account's RAM cache.
+- **`sq git-clone <url> [dir] [-a <account>] [git clone flags...]`:** Picks a stored account via `fzf`, decrypts the PAT once to prime the account's 1-hour RAM cache, clones using the clean URL (zero PAT on CLI or in `.git/config`), and configures repo-local `squirrel.account`, host-scoped `credential.<protocol>://<host>.useHttpPath = false` and `credential.<protocol>://<host>.helper` chain, and `user.name`/`user.email`.
+- **`sq git-resolve [account] [-c|--choose] [-r <remote>]`:** Inside a git repo whose PAT has expired (or that still has an embedded plaintext PAT), auto-detects `squirrel.account` (or opens the `fzf` account picker with `-c`), decrypts and verifies access with `git ls-remote --heads` *before* mutating `.git/config`, scrubs any embedded credentials from both `remote.<remote>.url` and `remote.<remote>.pushurl`, configures the host-scoped repo-local credential helper chain, and primes the 1-hour RAM cache.
 
 ---
 

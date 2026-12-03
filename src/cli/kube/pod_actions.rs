@@ -41,21 +41,29 @@ pub(super) fn cli_kube_action_pods(
         }
 
         "watch" => {
-            let mut inner_cmd = format!("sq kube pods {}", app_name);
+            let mut inner_parts = vec!["sq".to_string(), "kube".to_string(), "pods".to_string()];
             if !namespace.is_empty() {
-                inner_cmd = format!("sq kube pods -n {} {}", namespace, app_name);
+                inner_parts.push("-n".to_string());
+                inner_parts.push(util::shell_single_quote(namespace));
             }
             if !cloud_sdk_container.is_empty() {
-                inner_cmd.push_str(&format!(" --cloud-sdk-container {}", cloud_sdk_container));
+                inner_parts.push("--cloud-sdk-container".to_string());
+                inner_parts.push(util::shell_single_quote(cloud_sdk_container));
             }
-            let cmd = format!("watch -t -n 1 \"{}\"", inner_cmd);
-            util::exec(&cmd, false, true);
+            inner_parts.push(util::shell_single_quote(app_name));
+            let inner_cmd = inner_parts.join(" ");
+            let _ = std::process::Command::new("watch")
+                .args(["-t", "-n", "1", &inner_cmd])
+                .stdin(std::process::Stdio::inherit())
+                .stdout(std::process::Stdio::inherit())
+                .stderr(std::process::Stdio::inherit())
+                .status();
         }
 
         "rollout" => {
-            let mut cmd = format!("kubectl rollout restart deploy {}", app_name);
+            let mut cmd = format!("kubectl rollout restart deploy {}", util::shell_single_quote(app_name));
             if !namespace.is_empty() {
-                cmd.push_str(&format!(" -n {}", namespace));
+                cmd.push_str(&format!(" -n {}", util::shell_single_quote(namespace)));
             }
             let (_, out) = util::exec_kube(&cmd, cloud_sdk_container, true, false);
             util::print(out);
@@ -65,9 +73,10 @@ pub(super) fn cli_kube_action_pods(
             let pod_arg = args.get(1).map(|s| s.as_str()).unwrap_or("");
             let pod_name = get_target_pod_name(namespace, app_name, pod_arg, cloud_sdk_container);
             if !pod_name.is_empty() {
-                let mut cmd = format!("kubectl delete pods {}", pod_name);
+                super::help::validate_kube_ident("pod name", &pod_name);
+                let mut cmd = format!("kubectl delete pods {}", util::shell_single_quote(&pod_name));
                 if !namespace.is_empty() {
-                    cmd.push_str(&format!(" -n {}", namespace));
+                    cmd.push_str(&format!(" -n {}", util::shell_single_quote(namespace)));
                 }
                 let (_, out) = util::exec_kube(&cmd, cloud_sdk_container, true, false);
                 util::print(out);
@@ -78,28 +87,39 @@ pub(super) fn cli_kube_action_pods(
             let pod_arg = args.get(1).map(|s| s.as_str()).unwrap_or("");
             let pod_name = get_target_pod_name(namespace, app_name, pod_arg, cloud_sdk_container);
             if !pod_name.is_empty() {
+                super::help::validate_kube_ident("pod name", &pod_name);
                 let mut shell = "sh";
-                let ns_flag = if namespace.is_empty() { String::new() } else { format!(" -n {}", namespace) };
-                let check_bash = format!("kubectl exec {} -c {}{} -- bash -c exit", pod_name, app_name, ns_flag);
+                let ns_flag = if namespace.is_empty() { String::new() } else { format!(" -n {}", util::shell_single_quote(namespace)) };
+                let check_bash = format!(
+                    "kubectl exec {} -c {}{} -- bash -c exit",
+                    util::shell_single_quote(&pod_name),
+                    util::shell_single_quote(app_name),
+                    ns_flag
+                );
                 let (err, _) = util::exec_kube(&check_bash, cloud_sdk_container, false, false);
                 if !err {
                     shell = "bash";
                 }
 
-                let exec_cmd = format!("kubectl exec -it {} -c {}{} -- {}", pod_name, app_name, ns_flag, shell);
+                let exec_cmd = format!(
+                    "kubectl exec -it {} -c {}{} -- {}",
+                    util::shell_single_quote(&pod_name),
+                    util::shell_single_quote(app_name),
+                    ns_flag,
+                    shell
+                );
                 util::exec_kube_tty(&exec_cmd, cloud_sdk_container, false);
             }
         }
 
         "scale" => {
-            let scale_num: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-            if scale_num == 0 {
+            let Some(scale_num) = args.get(1).and_then(|s| s.parse::<usize>().ok()) else {
                 eprintln!("{}", more_info);
                 std::process::exit(1);
-            }
-            let mut cmd = format!("kubectl scale --replicas={} deploy/{}", scale_num, app_name);
+            };
+            let mut cmd = format!("kubectl scale --replicas={} {}", scale_num, util::shell_single_quote(&format!("deploy/{}", app_name)));
             if !namespace.is_empty() {
-                cmd.push_str(&format!(" -n {}", namespace));
+                cmd.push_str(&format!(" -n {}", util::shell_single_quote(namespace)));
             }
             let (_, out) = util::exec_kube(&cmd, cloud_sdk_container, true, false);
             util::print(out);
@@ -137,7 +157,9 @@ pub(super) fn cli_kube_action_pods(
             let mut exclude_flags = String::new();
             for exc in &all_excludes {
                 let converted = convert_like_to_regex(exc);
-                exclude_flags.push_str(&format!(" -e \"{}\"", converted));
+                if !converted.is_empty() {
+                    exclude_flags.push_str(&format!(" -e {}", util::shell_single_quote(&converted)));
+                }
             }
 
             let hide_app_dt_sed = if hide_app_dt {
@@ -146,11 +168,21 @@ pub(super) fn cli_kube_action_pods(
                 ""
             };
 
-            let ns_flag = if namespace.is_empty() { String::new() } else { format!("-n {} ", namespace) };
+            let ns_flag = if namespace.is_empty() { String::new() } else { format!("-n {} ", util::shell_single_quote(namespace)) };
             let esc = "\x1b";
+            let sed_script = format!(
+                "s/{}-([a-zA-Z0-9-]+)/\\1/g; s/ ({}\\[[0-9;]*m)*{}({}\\[[0-9;]*m)*//g; s/ ›.*$//g;{} s/([0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})T([0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}})\\.[0-9]+([+-][0-9]{{2}}:[0-9]{{2}}|Z)/{}\\[34m\\1 \\2 \\3{}\\[0m/g",
+                app_name, esc, app_name, esc, hide_app_dt_sed, esc, esc
+            );
             let stern_cmd = format!(
-                "stern --color always {}{} -c {} -l app={} -t --since {}{} 2>&1 | sed -E -u \"s/{}-([a-zA-Z0-9-]+)/\\1/g; s/ ({}\\[[0-9;]*m)*{}({}\\[[0-9;]*m)*//g; s/ ›.*$//g;{} s/([0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})T([0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}})\\.[0-9]+([+-][0-9]{{2}}:[0-9]{{2}}|Z)/{}\\[34m\\1 \\2 \\3{}\\[0m/g\"",
-                ns_flag, app_name, app_name, app_name, since, exclude_flags, app_name, esc, app_name, esc, hide_app_dt_sed, esc, esc
+                "stern --color always {}{} -c {} -l {} -t --since {}{} 2>&1 | sed -E -u {}",
+                ns_flag,
+                util::shell_single_quote(app_name),
+                util::shell_single_quote(app_name),
+                util::shell_single_quote(&format!("app={}", app_name)),
+                util::shell_single_quote(&since),
+                exclude_flags,
+                util::shell_single_quote(&sed_script)
             );
             util::exec_kube_stream(&stern_cmd, cloud_sdk_container, false);
         }
@@ -158,16 +190,20 @@ pub(super) fn cli_kube_action_pods(
         "events" => {
             let is_watch = args.iter().any(|a| a == "--watch");
             if is_watch {
-                let mut sq_cmd = format!("sq kube action --app {} --yml dep", app_name);
+                let mut sq_cmd = format!("unbuffer sq kube action --app {} --yml dep", util::shell_single_quote(app_name));
                 if !namespace.is_empty() {
-                    sq_cmd.push_str(&format!(" --namespace {}", namespace));
+                    sq_cmd.push_str(&format!(" --namespace {}", util::shell_single_quote(namespace)));
                 }
                 if !cloud_sdk_container.is_empty() {
-                    sq_cmd.push_str(&format!(" --cloud-sdk-container {}", cloud_sdk_container));
+                    sq_cmd.push_str(&format!(" --cloud-sdk-container {}", util::shell_single_quote(cloud_sdk_container)));
                 }
                 sq_cmd.push_str(" pods events");
-                let watch_cmd = format!("watch -c -t -n 1 \"unbuffer {}\"", sq_cmd);
-                util::exec(&watch_cmd, false, true);
+                let _ = std::process::Command::new("watch")
+                    .args(["-c", "-t", "-n", "1", &sq_cmd])
+                    .stdin(std::process::Stdio::inherit())
+                    .stdout(std::process::Stdio::inherit())
+                    .stderr(std::process::Stdio::inherit())
+                    .status();
             } else {
                 exec_pods_events(namespace, app_name, cloud_sdk_container);
             }
@@ -262,9 +298,9 @@ fn exec_pods_events(namespace: &str, app_name: &str, cloud_sdk_container: &str) 
         let container = cloud_sdk_container.to_string();
         handles.push(thread::spawn(move || {
             let desc_cmd = if ns.is_empty() {
-                format!("kubectl describe pods {}", pod_name)
+                format!("kubectl describe pods {}", util::shell_single_quote(&pod_name))
             } else {
-                format!("kubectl describe pods -n {} {}", ns, pod_name)
+                format!("kubectl describe pods -n {} {}", util::shell_single_quote(&ns), util::shell_single_quote(&pod_name))
             };
 
             let (desc_err, desc_out) = util::exec_kube(&desc_cmd, &container, false, false);
@@ -286,26 +322,35 @@ fn exec_pods_events(namespace: &str, app_name: &str, cloud_sdk_container: &str) 
                 let lower = trimmed.to_lowercase();
 
                 if lower.starts_with("last state:") {
+                    let base_indent = line.len() - line.trim_start().len();
                     let state_val = trimmed.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
                     let mut reason = String::new();
                     let mut exit_code = String::new();
 
-                    if idx + 1 < lines.len() {
-                        let next1 = lines[idx + 1].trim();
-                        if next1.to_lowercase().starts_with("reason:") {
-                            reason = next1.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+                    for next_line in lines.iter().skip(idx + 1) {
+                        let next_trimmed = next_line.trim();
+                        if next_trimmed.is_empty() {
+                            continue;
                         }
-                    }
-                    if idx + 2 < lines.len() {
-                        let next2 = lines[idx + 2].trim();
-                        if next2.to_lowercase().starts_with("exit code:") {
-                            exit_code = next2.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+                        let next_indent = next_line.len() - next_line.trim_start().len();
+                        if next_indent <= base_indent {
+                            break;
+                        }
+                        let next_lower = next_trimmed.to_lowercase();
+                        if next_lower.starts_with("reason:") {
+                            reason = next_trimmed.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+                        } else if next_lower.starts_with("exit code:") {
+                            exit_code = next_trimmed.split_once(':').map(|(_, v)| v.trim().to_string()).unwrap_or_default();
                         }
                     }
 
                     last_state = format!("Last State: {}", state_val);
                     if !exit_code.is_empty() && !reason.is_empty() {
                         last_state.push_str(&format!(", [{}] {}", exit_code, reason));
+                    } else if !reason.is_empty() {
+                        last_state.push_str(&format!(", {}", reason));
+                    } else if !exit_code.is_empty() {
+                        last_state.push_str(&format!(", [{}]", exit_code));
                     }
                 }
 
@@ -499,7 +544,7 @@ fn get_info_pods(namespace: &str, app_name: &str, cloud_sdk_container: &str) -> 
         let (cpu, mem) = top_map.get(pod_name).cloned().unwrap_or(("-".to_string(), "-".to_string()));
         let (img, creation) = img_map.get(pod_name).cloned().unwrap_or(("-".to_string(), String::new()));
 
-        let short_name = pod_name.replace(&prefix, "");
+        let short_name = pod_name.strip_prefix(&prefix).unwrap_or(pod_name).to_string();
         let row_idx = (idx + 1).to_string();
 
         let row = vec![row_idx, short_name, ready.clone(), status.clone(), cpu, mem, age.clone(), img, restarts.clone()];
