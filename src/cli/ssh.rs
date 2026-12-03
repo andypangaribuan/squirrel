@@ -37,6 +37,12 @@ pub fn run(args: &[String]) {
         return;
     }
 
+    if let Some(host) = select_ssh_host("ssh: ") {
+        exec_ssh(&host);
+    }
+}
+
+pub fn select_ssh_host(prompt: &str) -> Option<String> {
     let entries = collect_ssh_entries(&ssh_dir());
     if entries.is_empty() {
         eprintln!("No SSH hosts found in ~/.ssh");
@@ -54,7 +60,7 @@ pub fn run(args: &[String]) {
         .arg("--layout=reverse")
         .arg("--height=~80%")
         .arg("--highlight-line")
-        .arg("--prompt=ssh: ")
+        .arg(format!("--prompt={}", prompt))
         .arg("--delimiter=\t")
         .arg("--with-nth=2")
         .arg("--bind")
@@ -91,7 +97,7 @@ pub fn run(args: &[String]) {
                     println!("{}", display);
                 }
             }
-            return;
+            return None;
         }
         Err(e) => {
             eprintln!("{}", color::bold_red(&format!("Error spawning fzf: {}", e)));
@@ -112,7 +118,7 @@ pub fn run(args: &[String]) {
     };
 
     if !output.status.success() {
-        return;
+        return None;
     }
 
     let stdout_str = String::from_utf8_lossy(&output.stdout);
@@ -122,9 +128,7 @@ pub fn run(args: &[String]) {
     let _display = parts.next();
     let host = parts.next().unwrap_or("").trim();
 
-    if kind == "I" && !host.is_empty() {
-        exec_ssh(host);
-    }
+    if kind == "I" && !host.is_empty() { Some(host.to_string()) } else { None }
 }
 
 fn ssh_dir() -> PathBuf {

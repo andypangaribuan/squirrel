@@ -35,6 +35,7 @@ fn main() {
         "ls" => cli::ls::run(&args[1..]),
         "prereq" => cli::prereq::run(&args[1..]),
         "ssh" => cli::ssh::run(&args[1..]),
+        "ssh-tunnel" => cli::ssh_tunnel::run(&args[1..]),
         "taskfile" => cli::taskfile::run(&args[1..]),
         "tunnel" => cli::tunnel::run(&args[1..]),
         "y-secret" => cli::y_secret::run(&args[1..]),
@@ -64,6 +65,7 @@ usage: sq
   ls         show files and directories in a tree list
   prereq     show third-party CLI prerequisites for current OS
   ssh        interactively select and connect to an SSH host
+  ssh-tunnel open a foreground auto-retrying SSH port-forward tunnel
   taskfile   execute taskfile cli
   tunnel     manage ssh and gcloud tunnels
   y-secret   scan for unencrypted .secret.yml files"#

@@ -142,6 +142,15 @@ sq ssh [host] [-h|--help]
   - Section headers (`H`) and blank section separators (`S`) remain visible during filtering, are automatically skipped on arrow/Ctrl-N/Ctrl-P navigation, and cannot be selected.
   - Falls back to printing the grouped host list when `fzf` is not installed.
 
+### `sq ssh-tunnel [host] [remote-port] [local-port]`
+
+Interactive foreground SSH port-forward tunnel (`ssh -N -L <local-port>:127.0.0.1:<remote-port> <host>`):
+
+- **Host Selection:** Uses the same `fzf` grouped picker (`~/.ssh/config` & `~/.ssh/config.d/*`) as `sq ssh`, or accepts `[host]` directly.
+- **Port Prompts:** Prompts for the remote server port (`1-65535`) and an optional local port (defaults to the remote port when left empty). Both can also be passed as positional arguments.
+- **Local Port Conflict Detection & Process Termination:** Checks both IPv4/IPv6 loopback availability and listening processes (`lsof -nP -iTCP:<port> -sTCP:LISTEN`, with `ss` fallback on Linux). If the local port is occupied, displays the owning process(es) with PID, user, bind addresses, and full command line so you can select one (or all) to terminate (`SIGTERM` -> `SIGKILL` fallback) before connecting.
+- **Synchronous Foreground Tunnel with Auto-Retry & `Ctrl+C`:** Runs `ssh -N` synchronously in the terminal with `ExitOnForwardFailure=yes`, `ServerAliveInterval=15`, `ServerAliveCountMax=3`, and `TCPKeepAlive=yes`. Automatically retries every 3 seconds on connection drop/failure, and handles `SIGINT` (`Ctrl+C`), `SIGTERM`, and `SIGHUP` to cleanly terminate `ssh` and exit immediately.
+
 ---
 
 ## 6. `sq prereq`

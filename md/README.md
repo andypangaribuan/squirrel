@@ -38,7 +38,8 @@ squirrel/
 │       ├── git.rs      # `sq gitz`, `sq gits`, `sq gitp`, `sq gitr`, `sq gitb`, `sq gitd`, `sq gitl` — git workflow shortcuts
 │       ├── ls.rs       # `sq ls` — colorized tree-formatted directory & size listing
 │       ├── prereq.rs   # `sq prereq` — OS-specific third-party CLI install guide (macOS / Debian Linux)
-│       ├── ssh.rs      # `sq ssh` — fzf-powered SSH host selector grouped by ~/.ssh/config & config.d
+│       ├── ssh.rs        # `sq ssh` — fzf-powered SSH host selector grouped by ~/.ssh/config & config.d
+│       ├── ssh_tunnel.rs # `sq ssh-tunnel` — interactive foreground SSH port-forward tunnel with port conflict killer & auto-retry
 │       ├── taskfile.rs # `sq taskfile` — `.taskfile` task parser & bash executor
 │       ├── y_secret.rs # `sq y-secret` — recursive unencrypted `.secret.yml` scanner & encryptor
 │       ├── kube/       # `sq kube` — pods viewer, YAML template renderer, apply/diff/delete, secret crypto

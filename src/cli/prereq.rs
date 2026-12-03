@@ -82,7 +82,12 @@ fn items_for_os(os: TargetOs) -> (&'static str, &'static str, Vec<PrereqItem>) {
             "macOS (Homebrew)",
             "brew install fzf watch expect kubernetes-cli stern",
             vec![
-                PrereqItem { bin: "fzf", name: "fzf", used_by: "sq choose, sq ssh", install_cmd: "brew install fzf" },
+                PrereqItem {
+                    bin: "fzf",
+                    name: "fzf",
+                    used_by: "sq choose, sq ssh, sq ssh-tunnel, sq gitb",
+                    install_cmd: "brew install fzf",
+                },
                 PrereqItem { bin: "watch", name: "watch", used_by: "sq kube pods -w, events --watch", install_cmd: "brew install watch" },
                 PrereqItem {
                     bin: "unbuffer",
@@ -98,7 +103,12 @@ fn items_for_os(os: TargetOs) -> (&'static str, &'static str, Vec<PrereqItem>) {
                     used_by: "sq docker, sq tunnel (gcloud/cloudsql), sq kube --cloud-sdk-container",
                     install_cmd: "brew install --cask docker  (or: brew install --cask orbstack)",
                 },
-                PrereqItem { bin: "ssh", name: "ssh", used_by: "sq ssh, sq tunnel (ssh-tunnel)", install_cmd: "built-in on macOS" },
+                PrereqItem {
+                    bin: "ssh",
+                    name: "ssh",
+                    used_by: "sq ssh, sq ssh-tunnel, sq tunnel (ssh-tunnel)",
+                    install_cmd: "built-in on macOS",
+                },
             ],
         ),
         TargetOs::DebianLinux => (
@@ -108,7 +118,7 @@ fn items_for_os(os: TargetOs) -> (&'static str, &'static str, Vec<PrereqItem>) {
                 PrereqItem {
                     bin: "fzf",
                     name: "fzf",
-                    used_by: "sq choose, sq ssh",
+                    used_by: "sq choose, sq ssh, sq ssh-tunnel, sq gitb",
                     install_cmd: "sudo apt-get update && sudo apt-get install -y fzf",
                 },
                 PrereqItem {
@@ -144,7 +154,7 @@ fn items_for_os(os: TargetOs) -> (&'static str, &'static str, Vec<PrereqItem>) {
                 PrereqItem {
                     bin: "ssh",
                     name: "ssh (openssh-client)",
-                    used_by: "sq ssh, sq tunnel (ssh-tunnel)",
+                    used_by: "sq ssh, sq ssh-tunnel, sq tunnel (ssh-tunnel)",
                     install_cmd: "sudo apt-get update && sudo apt-get install -y openssh-client",
                 },
             ],
