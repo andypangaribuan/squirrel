@@ -161,7 +161,7 @@ fn test_git_account_credential_helper_blocks_cross_host_and_http_downgrade() {
     let cross_host = run_sq_with_stdin(
         &home,
         tmp.path(),
-        &["git-account", "_credential", "--account", "github-x", "--protocol", "https", "--host", "github.com", "get"],
+        &["git", "account", "_credential", "--account", "github-x", "--protocol", "https", "--host", "github.com", "get"],
         b"protocol=https\nhost=evil.example.com\n\n",
     );
     assert!(
@@ -174,7 +174,7 @@ fn test_git_account_credential_helper_blocks_cross_host_and_http_downgrade() {
     let http_downgrade = run_sq_with_stdin(
         &home,
         tmp.path(),
-        &["git-account", "_credential", "--account", "github-x", "--protocol", "https", "--host", "github.com", "get"],
+        &["git", "account", "_credential", "--account", "github-x", "--protocol", "https", "--host", "github.com", "get"],
         b"protocol=http\nhost=github.com\n\n",
     );
     assert!(
@@ -187,7 +187,7 @@ fn test_git_account_credential_helper_blocks_cross_host_and_http_downgrade() {
     let missing_host = run_sq_with_stdin(
         &home,
         tmp.path(),
-        &["git-account", "_credential", "--account", "github-x", "--protocol", "https", "--host", "github.com", "get"],
+        &["git", "account", "_credential", "--account", "github-x", "--protocol", "https", "--host", "github.com", "get"],
         b"protocol=https\n\n",
     );
     assert!(missing_host.stdout.is_empty(), "missing host must never emit credentials");
@@ -196,10 +196,19 @@ fn test_git_account_credential_helper_blocks_cross_host_and_http_downgrade() {
     let traversal = run_sq_with_stdin(
         &home,
         tmp.path(),
-        &["git-account", "_credential", "--account", "../etc/passwd", "--protocol", "https", "--host", "github.com", "get"],
+        &["git", "account", "_credential", "--account", "../etc/passwd", "--protocol", "https", "--host", "github.com", "get"],
         b"protocol=https\nhost=github.com\n\n",
     );
     assert!(traversal.stdout.is_empty(), "invalid account name must never emit credentials");
+
+    // 5. Legacy hidden bridge `sq git-account _credential` still guards cross-host requests for previously cloned repos
+    let legacy_cross_host = run_sq_with_stdin(
+        &home,
+        tmp.path(),
+        &["git-account", "_credential", "--account", "github-x", "--protocol", "https", "--host", "github.com", "get"],
+        b"protocol=https\nhost=evil.example.com\n\n",
+    );
+    assert!(legacy_cross_host.stdout.is_empty(), "legacy credential helper bridge must never leak cross-host");
 }
 
 #[test]
@@ -209,27 +218,38 @@ fn test_git_account_ls_lock_rm_and_unset_home_fail_closed() {
     fs::create_dir_all(&home).unwrap();
 
     // Unset HOME must fail closed instead of falling back to /tmp
-    let no_home = Command::new(sq_bin()).current_dir(tmp.path()).env_remove("HOME").args(["git-account", "ls"]).output().unwrap();
-    assert!(!no_home.status.success(), "git-account ls must fail when HOME is unset");
+    let no_home = Command::new(sq_bin()).current_dir(tmp.path()).env_remove("HOME").args(["git", "account", "ls"]).output().unwrap();
+    assert!(!no_home.status.success(), "git account ls must fail when HOME is unset");
 
     // Empty isolated HOME -> clean empty message
-    let ls_empty = sq_cmd(&home, tmp.path()).args(["git-account", "ls"]).output().unwrap();
+    let ls_empty = sq_cmd(&home, tmp.path()).args(["git", "account", "ls"]).output().unwrap();
     assert!(ls_empty.status.success());
     assert!(String::from_utf8_lossy(&ls_empty.stdout).contains("No git accounts configured"));
 
     // Locking an unknown account fails cleanly and must not create .cache/ directory
-    let lock_unknown = sq_cmd(&home, tmp.path()).args(["git-account", "lock", "does-not-exist"]).output().unwrap();
+    let lock_unknown = sq_cmd(&home, tmp.path()).args(["git", "account", "lock", "does-not-exist"]).output().unwrap();
     assert!(!lock_unknown.status.success(), "lock on unknown account must fail closed");
     assert!(!home.join(".squirrel/git-account/.cache").exists(), "lock on unknown account must not create .cache");
 
     // rm --help prints help cleanly
-    let rm_help = sq_cmd(&home, tmp.path()).args(["git-account", "rm", "--help"]).output().unwrap();
+    let rm_help = sq_cmd(&home, tmp.path()).args(["git", "account", "rm", "--help"]).output().unwrap();
     assert!(rm_help.status.success());
-    assert!(String::from_utf8_lossy(&rm_help.stdout).contains("sq git-account"));
+    assert!(String::from_utf8_lossy(&rm_help.stdout).contains("sq git account"));
 
-    // git-clone with missing repo URL fails cleanly
-    let clone_no_url = sq_cmd(&home, tmp.path()).args(["git-clone", "--depth", "1"]).output().unwrap();
+    // git clone with missing repo URL when flags are given fails cleanly
+    let clone_no_url = sq_cmd(&home, tmp.path()).args(["git", "clone", "--depth", "1"]).output().unwrap();
     assert!(!clone_no_url.status.success());
+
+    // Interactive filters for `sq git` and `sq git account` work cleanly
+    let git_filter = sq_cmd(&home, tmp.path()).args(["git", "_filter"]).output().unwrap();
+    assert!(git_filter.status.success());
+    let gf_out = String::from_utf8_lossy(&git_filter.stdout);
+    assert!(gf_out.contains("\t-z") && gf_out.contains("\taccount") && gf_out.contains("\tresolve"), "{}", gf_out);
+
+    let acc_filter = sq_cmd(&home, tmp.path()).args(["git", "account", "_filter"]).output().unwrap();
+    assert!(acc_filter.status.success());
+    let af_out = String::from_utf8_lossy(&acc_filter.stdout);
+    assert!(af_out.contains("\tls") && af_out.contains("\tadd") && af_out.contains("\tedit") && af_out.contains("\trm"), "{}", af_out);
 }
 
 #[test]
@@ -253,46 +273,46 @@ fn test_git_helpers_redact_secrets_and_guard_destructive_states() {
     fs::write(repo.join("hello.txt"), "line 1\nline 2 updated\n").unwrap();
     fs::write(repo.join("café.txt"), "bonjour\n").unwrap();
 
-    // 1. sq gitz --no-fetch shows user identity and NEVER leaks embedded PAT from remote URL
-    let gitz = sq_cmd(&home, &repo).args(["gitz", "--no-fetch"]).output().unwrap();
-    assert!(gitz.status.success(), "gitz failed: {}", String::from_utf8_lossy(&gitz.stderr));
+    // 1. sq git -z --no-fetch shows user identity and NEVER leaks embedded PAT from remote URL
+    let gitz = sq_cmd(&home, &repo).args(["git", "-z", "--no-fetch"]).output().unwrap();
+    assert!(gitz.status.success(), "git -z failed: {}", String::from_utf8_lossy(&gitz.stderr));
     let gitz_out = format!("{}{}", String::from_utf8_lossy(&gitz.stdout), String::from_utf8_lossy(&gitz.stderr));
-    assert!(gitz_out.contains("Andy Pangaribuan <andy@example.com>"), "missing identity in gitz:\n{}", gitz_out);
-    assert!(gitz_out.contains("https://example.invalid/alice/demo.git"), "missing sanitized remote in gitz:\n{}", gitz_out);
-    assert!(!gitz_out.contains("ghp_SUPERSECRET999"), "CRITICAL: gitz leaked PAT from remote URL!\n{}", gitz_out);
+    assert!(gitz_out.contains("Andy Pangaribuan <andy@example.com>"), "missing identity in git -z:\n{}", gitz_out);
+    assert!(gitz_out.contains("https://example.invalid/alice/demo.git"), "missing sanitized remote in git -z:\n{}", gitz_out);
+    assert!(!gitz_out.contains("ghp_SUPERSECRET999"), "CRITICAL: git -z leaked PAT from remote URL!\n{}", gitz_out);
 
-    // 2. sq gitd displays diff cleanly without pager/panic
-    let gitd = sq_cmd(&home, &repo).args(["gitd"]).output().unwrap();
+    // 2. sq git -d displays diff cleanly without pager/panic
+    let gitd = sq_cmd(&home, &repo).args(["git", "-d"]).output().unwrap();
     assert!(gitd.status.success());
     let gitd_out = String::from_utf8_lossy(&gitd.stdout);
-    assert!(gitd_out.contains("hello.txt") && gitd_out.contains("line 2 updated"), "unexpected gitd output:\n{}", gitd_out);
+    assert!(gitd_out.contains("hello.txt") && gitd_out.contains("line 2 updated"), "unexpected git -d output:\n{}", gitd_out);
 
-    // 3. sq gitl validates count strictly
-    let gitl_ok = sq_cmd(&home, &repo).args(["gitl", "5"]).output().unwrap();
+    // 3. sq git -l validates count strictly
+    let gitl_ok = sq_cmd(&home, &repo).args(["git", "-l", "5"]).output().unwrap();
     assert!(gitl_ok.status.success());
-    let gitl_zero = sq_cmd(&home, &repo).args(["gitl", "0"]).output().unwrap();
-    assert!(!gitl_zero.status.success(), "gitl 0 must be rejected");
-    let gitl_bad = sq_cmd(&home, &repo).args(["gitl", "--bogus"]).output().unwrap();
-    assert!(!gitl_bad.status.success(), "gitl --bogus must be rejected");
+    let gitl_zero = sq_cmd(&home, &repo).args(["git", "-l", "0"]).output().unwrap();
+    assert!(!gitl_zero.status.success(), "git -l 0 must be rejected");
+    let gitl_bad = sq_cmd(&home, &repo).args(["git", "-l", "--bogus"]).output().unwrap();
+    assert!(!gitl_bad.status.success(), "git -l --bogus must be rejected");
 
-    // 4. sq gitb rejects leading-dash branch names (flag injection)
-    let gitb_flag = sq_cmd(&home, &repo).args(["gitb", "--orphan"]).output().unwrap();
-    assert!(!gitb_flag.status.success(), "gitb must reject leading-dash target");
+    // 4. sq git -b rejects leading-dash branch names (flag injection)
+    let gitb_flag = sq_cmd(&home, &repo).args(["git", "-b", "--orphan"]).output().unwrap();
+    assert!(!gitb_flag.status.success(), "git -b must reject leading-dash target");
 
-    // 5. sq gits blocks commit when unencrypted .secret.yml is present
+    // 5. sq git -s blocks commit when unencrypted .secret.yml is present
     fs::write(repo.join(".secret.yml"), "PASSWORD: plain\n").unwrap();
-    let gits_secret = sq_cmd(&home, &repo).args(["gits", "should-fail"]).output().unwrap();
-    assert!(!gits_secret.status.success(), "gits must abort when unencrypted .secret.yml exists");
+    let gits_secret = sq_cmd(&home, &repo).args(["git", "-s", "should-fail"]).output().unwrap();
+    assert!(!gits_secret.status.success(), "git -s must abort when unencrypted .secret.yml exists");
     fs::remove_file(repo.join(".secret.yml")).unwrap();
 
-    // 6. sq gits aborts cleanly on detached HEAD before staging or committing
+    // 6. sq git -s aborts cleanly on detached HEAD before staging or committing
     let head_sha = String::from_utf8_lossy(&run_git(&repo, &["rev-parse", "HEAD"]).stdout).trim().to_string();
     run_git(&repo, &["checkout", "--detach", &head_sha]);
-    let gits_detached = sq_cmd(&home, &repo).args(["gits", "detached-msg"]).output().unwrap();
-    assert!(!gits_detached.status.success(), "gits must abort on detached HEAD");
+    let gits_detached = sq_cmd(&home, &repo).args(["git", "-s", "detached-msg"]).output().unwrap();
+    assert!(!gits_detached.status.success(), "git -s must abort on detached HEAD");
     // Verify HEAD did not move (no orphan commit created!)
     let head_after = String::from_utf8_lossy(&run_git(&repo, &["rev-parse", "HEAD"]).stdout).trim().to_string();
-    assert_eq!(head_sha, head_after, "gits must not create a commit on detached HEAD");
+    assert_eq!(head_sha, head_after, "git -s must not create a commit on detached HEAD");
 }
 
 #[test]
@@ -562,49 +582,49 @@ fn test_git_full_happy_path_workflow_end_to_end() {
     run_git(&repo_a, &["config", "user.email", "alice@example.com"]);
     run_git(&repo_a, &["remote", "add", "origin", remote.to_str().unwrap()]);
 
-    // 1. sq gits on unborn branch commits & pushes with -u origin main
+    // 1. sq git -s on unborn branch commits & pushes with -u origin main
     fs::write(repo_a.join("README.md"), "hello v1\n").unwrap();
-    let gits1 = sq_cmd(&home, &repo_a).args(["gits", "initial", "commit"]).output().unwrap();
+    let gits1 = sq_cmd(&home, &repo_a).args(["git", "-s", "initial", "commit"]).output().unwrap();
     assert!(
         gits1.status.success(),
-        "sq gits initial push failed:\nstdout: {}\nstderr: {}",
+        "sq git -s initial push failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&gits1.stdout),
         String::from_utf8_lossy(&gits1.stderr)
     );
 
-    // 2. Clone into repo_b, push a 2nd commit from repo_a, then pull with sq gitp in repo_b
+    // 2. Clone into repo_b, push a 2nd commit from repo_a, then pull with sq git -p in repo_b
     run_git(tmp.path(), &["clone", remote.to_str().unwrap(), repo_b.to_str().unwrap()]);
     run_git(&repo_b, &["config", "user.name", "Bob"]);
     run_git(&repo_b, &["config", "user.email", "bob@example.com"]);
 
     fs::write(repo_a.join("README.md"), "hello v2\n").unwrap();
-    let gits2 = sq_cmd(&home, &repo_a).args(["gits", "update to v2"]).output().unwrap();
-    assert!(gits2.status.success(), "sq gits second push failed: {}", String::from_utf8_lossy(&gits2.stderr));
+    let gits2 = sq_cmd(&home, &repo_a).args(["git", "-s", "update to v2"]).output().unwrap();
+    assert!(gits2.status.success(), "sq git -s second push failed: {}", String::from_utf8_lossy(&gits2.stderr));
 
-    let gitp = sq_cmd(&home, &repo_b).args(["gitp"]).output().unwrap();
-    assert!(gitp.status.success(), "sq gitp failed: {}", String::from_utf8_lossy(&gitp.stderr));
+    let gitp = sq_cmd(&home, &repo_b).args(["git", "-p"]).output().unwrap();
+    assert!(gitp.status.success(), "sq git -p failed: {}", String::from_utf8_lossy(&gitp.stderr));
     assert_eq!(fs::read_to_string(repo_b.join("README.md")).unwrap(), "hello v2\n");
 
-    // 3. sq gitz shows clean & synced status
-    let gitz = sq_cmd(&home, &repo_b).args(["gitz"]).output().unwrap();
-    assert!(gitz.status.success(), "sq gitz failed: {}", String::from_utf8_lossy(&gitz.stderr));
+    // 3. sq git -z shows clean & synced status
+    let gitz = sq_cmd(&home, &repo_b).args(["git", "-z"]).output().unwrap();
+    assert!(gitz.status.success(), "sq git -z failed: {}", String::from_utf8_lossy(&gitz.stderr));
     let gitz_out = String::from_utf8_lossy(&gitz.stdout);
-    assert!(gitz_out.contains("main") && gitz_out.contains("up to date"), "unexpected gitz:\n{}", gitz_out);
+    assert!(gitz_out.contains("main") && gitz_out.contains("up to date"), "unexpected git -z:\n{}", gitz_out);
 
-    // 4. sq gitb switches branches directly
+    // 4. sq git -b switches branches directly
     run_git(&repo_b, &["checkout", "-b", "feat-test"]);
-    let gitb = sq_cmd(&home, &repo_b).args(["gitb", "main"]).output().unwrap();
-    assert!(gitb.status.success(), "sq gitb main failed: {}", String::from_utf8_lossy(&gitb.stderr));
+    let gitb = sq_cmd(&home, &repo_b).args(["git", "-b", "main"]).output().unwrap();
+    assert!(gitb.status.success(), "sq git -b main failed: {}", String::from_utf8_lossy(&gitb.stderr));
     let cur_branch = String::from_utf8_lossy(&run_git(&repo_b, &["branch", "--show-current"]).stdout).trim().to_string();
     assert_eq!(cur_branch, "main");
 
-    // 5. sq gitr -y resets dirty modifications & cleans untracked files
+    // 5. sq git -r -y resets dirty modifications & cleans untracked files
     fs::write(repo_b.join("README.md"), "dirty edit\n").unwrap();
     fs::write(repo_b.join("untracked.tmp"), "junk\n").unwrap();
-    let gitr = sq_cmd(&home, &repo_b).args(["gitr", "-y"]).output().unwrap();
-    assert!(gitr.status.success(), "sq gitr -y failed: {}", String::from_utf8_lossy(&gitr.stderr));
+    let gitr = sq_cmd(&home, &repo_b).args(["git", "-r", "-y"]).output().unwrap();
+    assert!(gitr.status.success(), "sq git -r -y failed: {}", String::from_utf8_lossy(&gitr.stderr));
     assert_eq!(fs::read_to_string(repo_b.join("README.md")).unwrap(), "hello v2\n");
-    assert!(!repo_b.join("untracked.tmp").exists(), "sq gitr -y should clean untracked files");
+    assert!(!repo_b.join("untracked.tmp").exists(), "sq git -r -y should clean untracked files");
 }
 
 #[test]
@@ -627,7 +647,7 @@ fn test_choose_ssh_filter_taskfile_aliases_tunnel_ls_and_ls_tree() {
     let filter_cmd = sq_cmd(&home, &work).args(["_filter-cmd", "git"]).output().unwrap();
     assert!(filter_cmd.status.success());
     let f_out = String::from_utf8_lossy(&filter_cmd.stdout);
-    assert!(f_out.contains("I\t") && f_out.contains("gitz") && f_out.contains("git-clone"), "unexpected _filter-cmd:\n{}", f_out);
+    assert!(f_out.contains("I\t") && f_out.contains("\tgit"), "unexpected _filter-cmd:\n{}", f_out);
 
     // 3. sq ssh _filter parses ~/.ssh/config and ~/.ssh/config.d/*
     fs::create_dir_all(home.join(".ssh/config.d")).unwrap();
@@ -762,9 +782,9 @@ fn test_git_account_ram_cache_is_memory_only_and_lock_evicts_daemon() {
         }
     }
 
-    // Now lock the account via `sq git-account lock gx` and confirm cache daemon is evicted
-    let lock_out = sq_cmd(&home, tmp.path()).args(["git-account", "lock", "gx"]).output().unwrap();
-    assert!(lock_out.status.success(), "sq git-account lock gx failed: {}", String::from_utf8_lossy(&lock_out.stderr));
+    // Now lock the account via `sq git account lock gx` and confirm cache daemon is evicted
+    let lock_out = sq_cmd(&home, tmp.path()).args(["git", "account", "lock", "gx"]).output().unwrap();
+    assert!(lock_out.status.success(), "sq git account lock gx failed: {}", String::from_utf8_lossy(&lock_out.stderr));
     assert!(!sock.exists(), "socket should be removed after lock");
 
     let mut get2 = Command::new("git")

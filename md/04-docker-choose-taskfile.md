@@ -166,61 +166,63 @@ sq prereq
 
 ---
 
-## 7. Git Shortcuts (`sq gitz`, `sq gits`, `sq gitp`, `sq gitr`, `sq gitb`, `sq gitd`, `sq gitl`)
+## 7. Git Toolkit (`sq git`)
 
-Implemented in `src/cli/git.rs`:
+Implemented in `src/cli/git.rs` and `src/cli/git_account.rs`. Running `sq git` with no arguments opens an interactive grouped `fzf` menu (styled like `sq ssh`) covering both **workflow** (`-z`, `-d`, `-s`, `-p`, `-r`, `-b`, `-l`) and **account & auth** (`account`, `clone`, `edit`, `resolve`).
 
-### `sq gitz [--no-fetch]`
+### `sq git -z [--no-fetch]`
 - Runs `git fetch --prune --quiet` (unless `--no-fetch` is passed; gracefully warns if offline).
 - Prints repository name, active branch, remote repository URL (sanitized of embedded HTTP credentials), active git identity (`user.name` & `user.email`), and sync status against upstream (`up to date`, `ahead` / unpushed, `behind` / incoming, or `diverged`).
 - Lists up to 15 unpushed commits (`@{u}..HEAD`) and incoming remote commits (`HEAD..@{u}`) with short SHA, relative time, and subject.
 - Groups working tree changes into `conflicts`, `staged`, `modified`, and `untracked`, plus stash count if any.
 
-### `sq gits [message] [--allow-secret]`
+### `sq git -s [message] [--allow-secret]`
 - **Secret Guard:** Scans the repository root via `y_secret::find_unencrypted_secrets` and aborts if any plaintext `.secret.yml`/`.secret.yaml` files exist (override with `--allow-secret`).
+- Aborts cleanly on detached `HEAD` or unresolved merge conflicts before staging.
 - If local working tree changes exist: runs `git add -A` and `git commit -m <message>` (defaults to `"updated"` when no message is given).
 - If no working tree changes exist: skips commit and pushes any unpushed commits directly (exits cleanly if already up to date).
-- Pushes with up to **3 attempts**, sleeping **1 second** between failed attempts (auto-sets `-u origin <branch>` when no upstream tracking branch exists).
+- Pushes with up to **3 attempts** on transient errors, sleeping **1 second** between retries (auto-sets `-u <remote> refs/heads/<branch>` when no upstream tracking branch exists).
 
-### `sq gitp`
+### `sq git -p`
 - Runs `git pull --rebase --autostash` with up to **3 attempts** and **1-second sleep** on transient network errors.
 - Detects rebase conflicts immediately (without retrying) and instructs the user to resolve them.
 
-### `sq gitr [-y|-f|--yes|--force]`
+### `sq git -r [-y|-f|--yes|--force]`
 - Runs best-effort `git fetch --quiet`, summarizes exactly how many unpushed commits, modified/staged files, and untracked items will be dropped, and prompts `proceed with hard reset? [y/N]:` unless `-y`/`-f`/`--yes`/`--force` is passed.
-- Executes `git reset --hard <target>` (`@{u}`, falling back to `origin/<branch>`, then `HEAD`) followed by `git clean -fd`.
+- Executes `git reset --hard <target>` (`@{u}`, falling back to `<remote>/<branch>`, then `HEAD`) followed by `git clean -fd` at the repo root.
 
-### `sq gitb [branch]`
-- With `[branch]`: runs `git checkout <branch>` directly.
-- Without arguments: launches `fzf` grouped into `local` (with active branch marked `* `) and `remote` (excluding `HEAD` and branches already present locally), separated by a non-selectable blank separator (`S`). Selecting a remote branch runs `git checkout --track <remote-branch>`.
+### `sq git -b [branch]`
+- With `[branch]`: runs `git switch -- <branch>` directly (rejects leading `-`).
+- Without arguments: launches `fzf` grouped into `local` (with active branch marked `* `) and `remote` (excluding symbolic `HEAD` and branches already present locally), separated by a non-selectable blank separator (`S`). Selecting a remote branch runs `git switch --track -- <remote-branch>`.
 
-### `sq gitd [-s|--staged|--cached] [path...]`
+### `sq git -d [-s|--staged|--cached] [path...]`
 - Prints the full diff directly to stdout (no pager) with clean per-file headers (`<path>  +<added> -<deleted>` and `[new]`/`[deleted]`/`[renamed]`/`[binary]` badges), stripping noisy `diff --git`, `index`, `---`/`+++`, and `@@` boilerplate.
 - Renders aligned old/new line numbers with colorized `+` (green), `-` (red), and context lines, separated by `⋮` between hunks.
 
-### `sq gitl [count | -n <count>]`
+### `sq git -l [count | -n <count>]`
 - Prints a compact, colored visual commit graph log (`git log --graph --decorate --color=always`, default `20` commits) showing short SHA, refs, subject, relative time, and author.
 
-### `sq git-account` / `sq git-clone` / `sq git-edit` / `sq git-resolve`
+### `sq git account` / `sq git clone` / `sq git edit` / `sq git resolve`
 
 Implemented in `src/cli/git_account.rs`. Encrypted personal access token storage under `~/.squirrel/git-account/` (`0700` directory, `0600` per-account JSON files containing plaintext metadata `name`, `username`, optional `display_name`, optional `email`, `updated_at`, plus `token_encrypted` protected with AES-256-GCM + PBKDF2-HMAC-SHA256 `# SQUIRREL:ENCRYPTED:v1:...`).
 
 **Zero Plaintext PAT on Disk & 1-Hour RAM-Only Cache:**
 - No plaintext PAT is ever written into `<repo>/.git/config` or passed in `git clone` URLs. Remote URLs stay clean (`https://github.com/owner/repo.git`).
-- Repositories cloned via `sq git-clone` or updated via `sq git-resolve` configure a host-scoped repo-local Git `credential.<protocol>://<host>.helper` chain (clearing any legacy unscoped `credential.helper`):
+- Repositories cloned via `sq git clone` or updated via `sq git resolve` configure a host-scoped repo-local Git `credential.<protocol>://<host>.helper` chain (clearing any legacy unscoped `credential.helper`):
   1. Empty `credential.<protocol>://<host>.helper = ""` to clear global/system helpers so credentials never leak to OS keychains or other accounts.
   2. Per-account 1-hour RAM-only cache: `cache --timeout=3600 --socket='<sock>'` (`git-credential-cache` daemon stores the decrypted token in memory only and automatically expires after 1 hour).
-  3. On-demand decryption fallback: `!'<sq>' git-account _credential --account '<name>' --protocol '<proto>' --host '<host>'` which verifies Git's stdin `protocol` and `host` match the configured target (preventing cross-host exfiltration or HTTP downgrade), prompts on `/dev/tty` for the encryption key, and decrypts `~/.squirrel/git-account/<name>` in memory.
-- Works seamlessly for both direct `git` commands (`git push`, `git pull`, `git fetch`) and `sq` commands (`sq gitz`, `sq gits`, `sq gitp`).
+  3. On-demand decryption fallback: `!'<sq>' git account _credential --account '<name>' --protocol '<proto>' --host '<host>'` which verifies Git's stdin `protocol` and `host` match the configured target (preventing cross-host exfiltration or HTTP downgrade), prompts on `/dev/tty` for the encryption key, and decrypts `~/.squirrel/git-account/<name>` in memory.
+- Works seamlessly for both direct `git` commands (`git push`, `git pull`, `git fetch`) and `sq` commands (`sq git -z`, `sq git -s`, `sq git -p`).
 
 Subcommands:
-- **`sq git-account ls`:** Lists all stored accounts (`NAME`, `USERNAME`, `DISPLAY NAME`, `EMAIL`, `PATH`) without requiring decryption.
-- **`sq git-account add`:** Prompts for username, hidden personal access token, account name (filename, e.g. `github-x`), optional display name (for `git config user.name`), optional email (for `git config user.email`), and a 2-prompt confirmed encryption key.
-- **`sq git-account rm [name]`:** Removes a stored account via `fzf` (or by name) with `[y/N]` confirmation and evicts its RAM cache.
-- **`sq git-account lock [name]`:** Immediately clears the 1-hour RAM-only credential cache for one account (or all cached accounts if omitted), forcing the next Git operation to prompt for the encryption key.
-- **`sq git-edit [name]`** *(alias: `sq git-account edit`)*: Picks an account via `fzf`, prefills existing username/display name/email as defaults, prompts for a new PAT (or keeps the current one by decrypting it), prompts for a confirmed encryption key, atomically updates `~/.squirrel/git-account/<name>` (`0600`), and evicts the account's RAM cache.
-- **`sq git-clone <url> [dir] [-a <account>] [git clone flags...]`:** Picks a stored account via `fzf`, decrypts the PAT once to prime the account's 1-hour RAM cache, clones using the clean URL (zero PAT on CLI or in `.git/config`), and configures repo-local `squirrel.account`, host-scoped `credential.<protocol>://<host>.useHttpPath = false` and `credential.<protocol>://<host>.helper` chain, and `user.name`/`user.email`.
-- **`sq git-resolve [account] [-c|--choose] [-r <remote>]`:** Inside a git repo whose PAT has expired (or that still has an embedded plaintext PAT), auto-detects `squirrel.account` (or opens the `fzf` account picker with `-c`), decrypts and verifies access with `git ls-remote --heads` *before* mutating `.git/config`, scrubs any embedded credentials from both `remote.<remote>.url` and `remote.<remote>.pushurl`, configures the host-scoped repo-local credential helper chain, and primes the 1-hour RAM cache.
+- **`sq git account`** *(no args)*: Opens an interactive `fzf` menu (`ls`, `add`, `edit`, `rm`, `lock`).
+- **`sq git account ls`:** Lists all stored accounts (`NAME`, `USERNAME`, `DISPLAY NAME`, `EMAIL`, `PATH`) without requiring decryption.
+- **`sq git account add`:** Prompts for username, hidden personal access token, account name (filename, e.g. `github-x`), optional display name (for `git config user.name`), optional email (for `git config user.email`), and a 2-prompt confirmed encryption key.
+- **`sq git account rm [name]`:** Removes a stored account via `fzf` (or by name) with `[y/N]` confirmation and evicts its RAM cache.
+- **`sq git account lock [name]`:** Immediately clears the 1-hour RAM-only credential cache for one account (or all cached accounts if omitted), forcing the next Git operation to prompt for the encryption key.
+- **`sq git edit [name]`** *(alias: `sq git account edit`)*: Picks an account via `fzf`, prefills existing username/display name/email as defaults, prompts for a new PAT (or keeps the current one by decrypting it), prompts for a confirmed encryption key, atomically updates `~/.squirrel/git-account/<name>` (`0600`), and evicts the account's RAM cache.
+- **`sq git clone [url] [dir] [-a <account>] [git clone flags...]`:** Prompts for URL/dir if invoked without arguments, picks a stored account via `fzf`, decrypts the PAT once to prime the account's 1-hour RAM cache, clones using the clean URL (zero PAT on CLI or in `.git/config`), and configures repo-local `squirrel.account`, host-scoped `credential.<protocol>://<host>.useHttpPath = false` and `credential.<protocol>://<host>.helper` chain, and `user.name`/`user.email`.
+- **`sq git resolve [account] [-c|--choose] [-r <remote>]`:** Inside a git repo whose PAT has expired (or that still has an embedded plaintext PAT), auto-detects `squirrel.account` (or opens the `fzf` account picker with `-c`), decrypts and verifies access with `git ls-remote --heads` *before* mutating `.git/config`, scrubs any embedded credentials from both `remote.<remote>.url` and `remote.<remote>.pushurl`, configures the host-scoped repo-local credential helper chain, and primes the 1-hour RAM cache.
 
 ---
 

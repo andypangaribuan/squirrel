@@ -42,25 +42,164 @@ struct ParsedCloneArgs {
     is_bare: bool,
 }
 
+const ACCOUNT_MENU_ITEMS: &[(&str, &str)] = &[
+    ("ls", "list stored git accounts"),
+    ("add", "add a new encrypted git account (username, PAT, name, key)"),
+    ("edit", "edit username, display name, email, or PAT of an account"),
+    ("rm", "remove a stored git account"),
+    ("lock", "clear cached PAT(s) from the 1-hour RAM cache"),
+];
+
 pub fn run_git_account(args: &[String]) {
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-        print_git_account_help();
+    if args.is_empty() {
+        run_git_account_interactive();
         return;
     }
 
-    match args[0].as_str() {
-        "_credential" => exec_credential_helper(&args[1..]),
+    if args[0] == "_filter" {
+        let query = args.get(1..).map(|s| s.join(" ")).unwrap_or_default();
+        print!("{}", render_interactive_account_menu(&query));
+        return;
+    }
+
+    dispatch_git_account(args[0].as_str(), &args[1..]);
+}
+
+fn dispatch_git_account(cmd: &str, args: &[String]) {
+    match cmd {
+        "_credential" => exec_credential_helper(args),
         "ls" | "list" => exec_ls(),
-        "add" => exec_add(&args[1..]),
-        "edit" => run_git_edit(&args[1..]),
-        "rm" | "remove" | "delete" => exec_rm(&args[1..]),
-        "lock" => exec_lock(&args[1..]),
+        "add" => exec_add(args),
+        "edit" => run_git_edit(args),
+        "rm" | "remove" | "delete" => exec_rm(args),
+        "lock" => exec_lock(args),
+        "-h" | "--help" | "help" => print_git_account_help(),
         unknown => {
-            eprintln!("{}", color::bold_red(&format!("Unknown git-account subcommand: {}", unknown)));
+            eprintln!("{}", color::bold_red(&format!("Unknown git account subcommand: {}", unknown)));
             print_git_account_help();
             std::process::exit(1);
         }
     }
+}
+
+fn run_git_account_interactive() {
+    let initial_output = render_interactive_account_menu("");
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sq"));
+
+    let mut cmd = Command::new("fzf");
+    cmd.env("SHELL", "/bin/sh")
+        .env("SQ_BIN", &exe_path)
+        .arg("--ansi")
+        .arg("--disabled")
+        .arg("--no-sort")
+        .arg("--layout=reverse")
+        .arg("--height=~60%")
+        .arg("--highlight-line")
+        .arg("--prompt=git account: ")
+        .arg("--delimiter=\t")
+        .arg("--with-nth=2")
+        .arg("--bind")
+        .arg("change:reload:\"$SQ_BIN\" git account _filter {q}")
+        .arg("--bind")
+        .arg("load:pos(2)")
+        .arg("--bind")
+        .arg("down:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
+        .arg("--bind")
+        .arg("ctrl-n:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
+        .arg("--bind")
+        .arg("ctrl-j:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
+        .arg("--bind")
+        .arg("up:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("--bind")
+        .arg("ctrl-p:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("--bind")
+        .arg("ctrl-k:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("--bind")
+        .arg("enter:transform:[ {1} = I ] && echo accept")
+        .arg("--bind")
+        .arg("double-click:transform:[ {1} = I ] && echo accept")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            print_git_account_help();
+            return;
+        }
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&format!("Error spawning fzf: {}", e)));
+            std::process::exit(1);
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(initial_output.as_bytes());
+    }
+
+    let output = match child.wait_with_output() {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&format!("Error running fzf: {}", e)));
+            std::process::exit(1);
+        }
+    };
+
+    if !output.status.success() {
+        return;
+    }
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let selected_line = stdout_str.trim_end_matches(['\r', '\n']);
+    let mut parts = selected_line.split('\t');
+    let kind = parts.next().unwrap_or("");
+    let _display = parts.next();
+    let selected_cmd = parts.next().unwrap_or("").trim();
+
+    if kind == "I" && !selected_cmd.is_empty() {
+        dispatch_git_account(selected_cmd, &[]);
+    }
+}
+
+fn fuzzy_match(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() || hay.contains(needle) {
+        return true;
+    }
+    let mut hay_chars = hay.chars();
+    for nc in needle.chars() {
+        if !hay_chars.any(|hc| hc == nc) {
+            return false;
+        }
+    }
+    true
+}
+
+fn render_interactive_account_menu(query: &str) -> String {
+    let q_lower = query.to_lowercase();
+    let terms: Vec<&str> = q_lower.split_whitespace().collect();
+    let max_len = ACCOUNT_MENU_ITEMS.iter().map(|(name, _)| name.len()).max().unwrap_or(4);
+
+    let matched: Vec<(&str, &str)> = ACCOUNT_MENU_ITEMS
+        .iter()
+        .copied()
+        .filter(|(name, desc)| {
+            let hay = format!("git account {}", name).to_lowercase();
+            let desc_lower = desc.to_lowercase();
+            terms.iter().all(|t| fuzzy_match(&hay, t) || desc_lower.contains(t))
+        })
+        .collect();
+
+    if matched.is_empty() {
+        return String::new();
+    }
+
+    let mut out = format!("H\t\x1b[1;96mgit account\x1b[0m \x1b[90m({})\x1b[0m\t\n", matched.len());
+    for (name, desc) in matched {
+        let pad = " ".repeat(max_len - name.len() + 3);
+        out.push_str(&format!("I\t  \x1b[97m{}\x1b[0m{}\x1b[37m{}\x1b[0m\t{}\n", name, pad, desc, name));
+    }
+    out
 }
 
 pub fn run_git_edit(args: &[String]) {
@@ -80,7 +219,7 @@ pub fn run_git_edit(args: &[String]) {
 
     let accounts = load_all_accounts();
     if accounts.is_empty() {
-        eprintln!("{}", color::yellow("No git accounts found. Run 'sq git-account add' first."));
+        eprintln!("{}", color::yellow("No git accounts found. Run 'sq git account add' first."));
         std::process::exit(1);
     }
 
@@ -93,7 +232,7 @@ pub fn run_git_edit(args: &[String]) {
             }
         }
     } else {
-        match select_account(&accounts, "git-edit: ") {
+        match select_account(&accounts, "git edit: ") {
             Some(acc) => acc,
             None => return,
         }
@@ -193,18 +332,30 @@ pub fn run_git_clone(args: &[String]) {
         return;
     }
 
-    let parsed = match parse_git_clone_args(args) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("{}", color::bold_red(&format!("Error: {}", e)));
-            print_git_clone_help();
-            std::process::exit(1);
+    let parsed = if args.is_empty() {
+        let Some(url) = prompt_required_text("repository URL: ") else {
+            return;
+        };
+        let dir_opt = match prompt_optional_text_with_default("target directory (optional)", "") {
+            Some(d) if !d.is_empty() => Some(d),
+            Some(_) => None,
+            None => return,
+        };
+        ParsedCloneArgs { url, account_flag: None, git_args: Vec::new(), explicit_dir: dir_opt, is_bare: false }
+    } else {
+        match parse_git_clone_args(args) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{}", color::bold_red(&format!("Error: {}", e)));
+                print_git_clone_help();
+                std::process::exit(1);
+            }
         }
     };
 
     let clean_url = strip_url_credentials(&parsed.url);
     let Some((protocol, host, _path)) = parse_http_url_parts(&clean_url) else {
-        eprintln!("{}", color::bold_red("Error: sq git-clone expects an HTTP(S) repository URL (e.g. https://github.com/user/repo.git)"));
+        eprintln!("{}", color::bold_red("Error: sq git clone expects an HTTP(S) repository URL (e.g. https://github.com/user/repo.git)"));
         std::process::exit(1);
     };
 
@@ -214,7 +365,7 @@ pub fn run_git_clone(args: &[String]) {
 
     let accounts = load_all_accounts();
     if accounts.is_empty() {
-        eprintln!("{}", color::yellow("No git accounts found. Run 'sq git-account add' first."));
+        eprintln!("{}", color::yellow("No git accounts found. Run 'sq git account add' first."));
         std::process::exit(1);
     }
 
@@ -227,7 +378,7 @@ pub fn run_git_clone(args: &[String]) {
             }
         }
     } else {
-        match select_account(&accounts, "git-clone account: ") {
+        match select_account(&accounts, "git clone account: ") {
             Some(a) => a,
             None => return,
         }
@@ -314,7 +465,7 @@ pub fn run_git_clone(args: &[String]) {
         _ => {
             eprintln!(
                 "{}",
-                color::yellow("⚠ cloned, but could not determine target repository directory; cd into it and run 'sq git-resolve'.")
+                color::yellow("⚠ cloned, but could not determine target repository directory; cd into it and run 'sq git resolve'.")
             );
         }
     }
@@ -419,7 +570,7 @@ pub fn run_git_resolve(args: &[String]) {
 
     let accounts = load_all_accounts();
     if accounts.is_empty() {
-        eprintln!("{}", color::yellow("No git accounts found. Run 'sq git-account add' first."));
+        eprintln!("{}", color::yellow("No git accounts found. Run 'sq git account add' first."));
         std::process::exit(1);
     }
 
@@ -446,7 +597,7 @@ pub fn run_git_resolve(args: &[String]) {
         println!("{} {} {}", color::bold_green("detected account:"), color::cyan(&a.name), color::gray("(use -c to choose another)"));
         a.clone()
     } else {
-        match select_account(&accounts, "git-resolve account: ") {
+        match select_account(&accounts, "git resolve account: ") {
             Some(a) => a,
             None => return,
         }
@@ -503,7 +654,7 @@ pub fn run_git_resolve(args: &[String]) {
             let err = redact_secret(&String::from_utf8_lossy(&o.stderr), &token);
             secret_crypto::zeroize_string(&mut token);
             eprintln!("{}", color::bold_red(&format!("✗ remote verification failed: {}", err.trim())));
-            eprintln!("{}", color::yellow("Tip: run 'sq git-edit' to update the personal access token, then re-run 'sq git-resolve'."));
+            eprintln!("{}", color::yellow("Tip: run 'sq git edit' to update the personal access token, then re-run 'sq git resolve'."));
             std::process::exit(1);
         }
         Err(e) => {
@@ -756,7 +907,7 @@ fn exec_ls() {
 
     let accounts = load_all_accounts();
     if accounts.is_empty() {
-        println!("{}", color::yellow("No git accounts configured. Run 'sq git-account add' to add one."));
+        println!("{}", color::yellow("No git accounts configured. Run 'sq git account add' to add one."));
         return;
     }
 
@@ -827,7 +978,7 @@ fn exec_add(args: &[String]) {
         }
         let target = dir.join(&raw);
         if target.exists() {
-            eprintln!("{}", color::yellow(&format!("Account '{}' already exists. Use 'sq git-edit {}' to update it.", raw, raw)));
+            eprintln!("{}", color::yellow(&format!("Account '{}' already exists. Use 'sq git edit {}' to update it.", raw, raw)));
             continue;
         }
         break raw;
@@ -1177,7 +1328,7 @@ fn format_sq_credential_helper_spec(account_name: &str, protocol: &str, host: &s
     let acc = util::shell_single_quote(account_name);
     let proto = util::shell_single_quote(&protocol.to_ascii_lowercase());
     let h = util::shell_single_quote(&host.to_ascii_lowercase());
-    format!("!{} git-account _credential --account {} --protocol {} --host {}", sq_bin, acc, proto, h)
+    format!("!{} git account _credential --account {} --protocol {} --host {}", sq_bin, acc, proto, h)
 }
 
 fn prime_ram_cache(sock: &Path, protocol: &str, host: &str, username: &str, token: &str) -> Result<(), String> {
@@ -1796,12 +1947,12 @@ fn print_git_account_help() {
     util::print(format!(
         r#"
 info : manage encrypted git personal access tokens in ~/.squirrel/git-account (1h RAM-only cache)
-usage: sq git-account <command>
+usage: sq git account [command]   (no args: interactive fzf menu)
 
 {commands}
   ls        list stored git accounts
   add       add a new encrypted git account (username, PAT, name, encryption key)
-  edit      edit an existing git account (same as 'sq git-edit')
+  edit      edit an existing git account (same as 'sq git edit')
   rm        remove a stored git account
   lock      immediately clear the 1-hour RAM credential cache [account-name]"#
     ));
@@ -1812,7 +1963,7 @@ fn print_git_edit_help() {
     util::print(format!(
         r#"
 info : edit username, display name, email, or personal access token for a stored git account
-usage: sq git-edit [account-name]
+usage: sq git edit [account-name]
 
 {arguments}
   account-name   optional account name (default: interactive fzf selector)"#
@@ -1825,10 +1976,10 @@ fn print_git_clone_help() {
     util::print(format!(
         r#"
 info : clone an HTTP(S) git repository using a stored encrypted PAT (zero PAT in .git/config, 1h RAM cache)
-usage: sq git-clone <url> [directory] [options]
+usage: sq git clone [url] [directory] [options]
 
 {arguments}
-  url             HTTP(S) repository URL (e.g. https://github.com/user/repo.git)
+  url             HTTP(S) repository URL (e.g. https://github.com/user/repo.git; prompted if omitted)
   directory       optional target directory name
 
 {options}
@@ -1842,7 +1993,7 @@ fn print_git_resolve_help() {
     util::print(format!(
         r#"
 info : scrub plaintext PATs, refresh credential helper (1h RAM cache), and verify access on current repo
-usage: sq git-resolve [account-name] [options]
+usage: sq git resolve [account-name] [options]
 
 {options}
   -a, --account   [+name] use specific stored account
@@ -1923,5 +2074,23 @@ mod tests {
 
         assert!(validate_credential_value("token", "abc\nquit=1").is_err());
         assert!(validate_credential_value("token", "ghp_valid123").is_ok());
+    }
+
+    #[test]
+    fn test_render_interactive_account_menu_and_filter() {
+        let full = render_interactive_account_menu("");
+        let lines: Vec<&str> = full.lines().collect();
+        // 1 header + 5 actions (ls, add, edit, rm, lock) = 6 lines
+        assert_eq!(lines.len(), 6);
+        assert!(lines[0].starts_with("H\t") && lines[0].contains("git account"));
+        assert!(lines[1].ends_with("\tls"));
+        assert!(lines[2].ends_with("\tadd"));
+        assert!(lines[3].ends_with("\tedit"));
+        assert!(lines[4].ends_with("\trm"));
+        assert!(lines[5].ends_with("\tlock"));
+
+        let filtered = render_interactive_account_menu("rm");
+        assert!(filtered.lines().any(|l| l.ends_with("\trm")));
+        assert!(!filtered.lines().any(|l| l.ends_with("\tadd")));
     }
 }

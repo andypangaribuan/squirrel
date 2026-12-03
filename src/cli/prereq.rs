@@ -12,7 +12,7 @@ use std::env;
 use std::path::Path;
 use std::process::Command;
 
-// `sq -i`, `sq ssh`, `sq ssh-tunnel`, `sq gitb`, and `sq tmux ls` use `--highlight-line` (introduced in fzf 0.52.0)
+// `sq -i`, `sq git`, `sq ssh`, `sq ssh-tunnel`, and `sq tmux ls` use `--highlight-line` (introduced in fzf 0.52.0)
 const MIN_FZF_VERSION: (u32, u32) = (0, 52);
 
 struct PrereqItem {
@@ -98,7 +98,7 @@ fn items_for_os(os: TargetOs) -> (&'static str, &'static str, String, Vec<Prereq
                 PrereqItem {
                     bin: "fzf",
                     name: "fzf (>= 0.52)",
-                    used_by: "sq -i, sq choose, sq ssh, sq ssh-tunnel, sq gitb, sq tmux ls",
+                    used_by: "sq -i, sq choose, sq git, sq ssh, sq ssh-tunnel, sq tmux ls",
                     install_cmd: "brew install fzf".into(),
                 },
                 PrereqItem {
@@ -161,7 +161,7 @@ fn items_for_os(os: TargetOs) -> (&'static str, &'static str, String, Vec<Prereq
                     PrereqItem {
                         bin: "fzf",
                         name: "fzf (>= 0.52)",
-                        used_by: "sq -i, sq choose, sq ssh, sq ssh-tunnel, sq gitb, sq tmux ls",
+                        used_by: "sq -i, sq choose, sq git, sq ssh, sq ssh-tunnel, sq tmux ls",
                         install_cmd: "install latest from GitHub (see fzf section below; avoid old Debian apt fzf)".into(),
                     },
                     PrereqItem {

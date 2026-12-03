@@ -32,17 +32,7 @@ sq --version
 | :--- | :--- |
 | `sq choose` | Interactive fuzzy item selector with `fzf` |
 | `sq docker` | Formatted `docker ps` (`-c`), `docker images` (`-c`, `-gze` encrypted export/import), and `docker compose` (`ps`/`-c` with `-a`) |
-| `sq gitz` | Fetch remote and display rich git status, unpushed/incoming commits, and grouped file changes |
-| `sq gits` | Secret-checked commit all changes (default `"updated"`) and push with up to 3 retries (1s delay) |
-| `sq gitp` | Pull remote commits with `git pull --rebase --autostash` and up to 3 retries |
-| `sq gitr` | Hard reset local git repo to upstream with impact summary & `[y/N]` confirmation (`-y`/`-f` to skip) |
-| `sq gitb` | Interactive `fzf` branch switcher (local & remote) |
-| `sq gitd` | Full, pager-free, colorized git diff with line numbers (`-s`/`--staged`, `[path...]`) |
-| `sq gitl` | Compact colored git commit graph log (`[count]`, default `20`) |
-| `sq git-account` | Manage AES-256-GCM encrypted git personal access tokens (`ls`, `add`, `edit`, `rm`, `lock`) |
-| `sq git-clone` | Clone HTTP(S) git repo using a stored encrypted account (`fzf`) with zero PAT in `.git/config` & 1h RAM cache |
-| `sq git-edit` | Edit username, display name, email, or personal access token for a stored git account |
-| `sq git-resolve` | Configure/refresh encrypted git auth & 1h RAM cache on the current repo and verify remote access |
+| `sq git` | Interactive `fzf` git menu: `-z` status, `-d` diff, `-s` save/push, `-p` pull, `-r` reset, `-b` branch, `-l` log, `account` (interactive `ls`/`add`/`edit`/`rm`/`lock`), `clone`, `edit`, `resolve` |
 | `sq kube` | Kubernetes pod viewer, YAML template renderer, `apply`/`diff`/`delete`/`conf`/`secret`, and pod ops |
 | `sq ls` | Colorized tree-formatted directory & file listing (`--d<N>` depth, `--size` recursive sizes) |
 | `sq prereq` | Shows third-party CLI prerequisite status and install commands for the current OS (macOS / Debian Linux) |

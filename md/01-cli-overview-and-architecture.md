@@ -8,17 +8,7 @@
 | :--- | :--- | :--- |
 | `sq choose` | Interactive fuzzy item selector for shell scripts & `.taskfile` menus | `fzf` |
 | `sq docker` | Clean, aligned `docker ps`, `docker images` (including `-gze` encrypted gzip export/import), and `docker compose` (`ps`/`-c` with `-a`) | `docker`, `gzip` |
-| `sq gitz` | Runs `git fetch --prune` and prints rich status: ahead/behind, unpushed/incoming commits, grouped changes, stashes | `git` |
-| `sq gits` | Scans for unencrypted secrets, stages & commits all (default `"updated"`), and pushes with up to 3 retries (1s delay) | `git` |
-| `sq gitp` | Pulls remote commits with `git pull --rebase --autostash` (up to 3 retries on transient errors; stops immediately on conflicts) | `git` |
-| `sq gitr` | Hard resets local repo to upstream (dropping unpushed commits) and cleans modified/untracked files with `[y/N]` confirmation (`-y`/`-f` to skip) | `git` |
-| `sq gitb` | Interactive `fzf` branch switcher grouped into local & remote branches (or direct checkout with `[branch]`) | `git`, `fzf` |
-| `sq gitd` | Prints full, pager-free, colorized git diff with old/new line numbers and clean per-file headers (`--staged`, `[path...]`) | `git` |
-| `sq gitl` | Compact colored commit graph log (`[count]` or `-n <count>`, default `20`) | `git` |
-| `sq git-account` | Manage AES-256-GCM encrypted Git personal access tokens in `~/.squirrel/git-account/` (`ls`, `add`, `edit`, `rm`, `lock`) | Built-in (`aes-gcm`) |
-| `sq git-clone` | Clone an HTTP(S) git repository using a stored encrypted account (`fzf`) with zero plaintext PAT in `.git/config` and a 1-hour RAM-only cache | `git`, `fzf` |
-| `sq git-edit` | Update username, display name, email, or personal access token for an existing account in `~/.squirrel/git-account/` (and evict its RAM cache) | `fzf` |
-| `sq git-resolve` | Configure/refresh encrypted `sq` credential helper + 1h RAM cache on the current repo (scrubbing any plaintext PAT from remote URL) and verify via `git ls-remote` | `git`, `fzf` |
+| `sq git` | Interactive `fzf` git workflow menu (`-z` status, `-d` diff, `-s` save/push, `-p` pull, `-r` reset, `-b` branch, `-l` log) & encrypted PAT manager (`account`, `clone`, `edit`, `resolve`) | `git`, `fzf`, built-in (`aes-gcm`) |
 | `sq kube` | Kubernetes pod dashboards, YAML templating, secret encryption/diffing, and pod operations | `kubectl`, `stern`, `watch`, `unbuffer` (`expect`), optional `docker` (`--cloud-sdk-container`) |
 | `sq ls` | Colorized tree-formatted directory and file listing with configurable depth (`--d<N>`) and recursive size calculation (`--size`) | Built-in |
 | `sq prereq` | Shows third-party CLI prerequisite status and install instructions for the current OS (macOS or Debian Linux) | Built-in |

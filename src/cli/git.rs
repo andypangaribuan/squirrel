@@ -20,6 +20,219 @@ const RETRY_MAX_ATTEMPTS: usize = 3;
 const RETRY_DELAY_SECS: u64 = 1;
 const DEFAULT_LOG_COUNT: usize = 20;
 
+const GIT_MENU_GROUPS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "workflow",
+        &[
+            ("-z", "fetch remote and show rich git status & commit sync info"),
+            ("-d", "print full, clean colorized git diff with line numbers"),
+            ("-s", "secret-checked commit all changes and push with retries"),
+            ("-p", "pull remote commits with rebase, autostash & retries"),
+            ("-r", "hard reset local git repo to upstream (with confirmation)"),
+            ("-b", "interactively switch git branch with fzf"),
+            ("-l", "show compact visual git commit graph log"),
+        ],
+    ),
+    (
+        "account & auth",
+        &[
+            ("account", "manage encrypted git personal access tokens (ls/add/edit/rm/lock)"),
+            ("clone", "clone HTTP(S) repo using a stored encrypted git account"),
+            ("edit", "edit username, display name, email, or PAT of a git account"),
+            ("resolve", "refresh expired PAT / bind encrypted auth on the current repo"),
+        ],
+    ),
+];
+
+pub fn run(args: &[String]) {
+    if args.is_empty() {
+        run_interactive();
+        return;
+    }
+
+    if args[0] == "_filter" {
+        let query = args.get(1..).map(|s| s.join(" ")).unwrap_or_default();
+        print!("{}", render_interactive_git(&query));
+        return;
+    }
+
+    dispatch_git(args[0].as_str(), &args[1..]);
+}
+
+fn dispatch_git(cmd: &str, args: &[String]) {
+    match cmd {
+        "-z" => run_gitz(args),
+        "-d" => run_gitd(args),
+        "-s" => run_gits(args),
+        "-p" => run_gitp(args),
+        "-r" => run_gitr(args),
+        "-b" => run_gitb(args),
+        "-l" => run_gitl(args),
+        "account" => git_account::run_git_account(args),
+        "clone" => git_account::run_git_clone(args),
+        "edit" => git_account::run_git_edit(args),
+        "resolve" => git_account::run_git_resolve(args),
+        "-h" | "--help" | "help" => print_git_help(),
+        unknown => {
+            eprintln!("{}", color::bold_red(&format!("Unknown git command: {}", unknown)));
+            print_git_help();
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_interactive() {
+    let initial_output = render_interactive_git("");
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("sq"));
+
+    let mut cmd = Command::new("fzf");
+    cmd.env("SHELL", "/bin/sh")
+        .env("SQ_BIN", &exe_path)
+        .arg("--ansi")
+        .arg("--disabled")
+        .arg("--no-sort")
+        .arg("--layout=reverse")
+        .arg("--height=~80%")
+        .arg("--highlight-line")
+        .arg("--prompt=git: ")
+        .arg("--delimiter=\t")
+        .arg("--with-nth=2")
+        .arg("--bind")
+        .arg("change:reload:\"$SQ_BIN\" git _filter {q}")
+        .arg("--bind")
+        .arg("load:pos(2)")
+        .arg("--bind")
+        .arg("down:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
+        .arg("--bind")
+        .arg("ctrl-n:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
+        .arg("--bind")
+        .arg("ctrl-j:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
+        .arg("--bind")
+        .arg("up:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("--bind")
+        .arg("ctrl-p:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("--bind")
+        .arg("ctrl-k:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
+        .arg("--bind")
+        .arg("enter:transform:[ {1} = I ] && echo accept")
+        .arg("--bind")
+        .arg("double-click:transform:[ {1} = I ] && echo accept")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            print_git_help();
+            return;
+        }
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&format!("Error spawning fzf: {}", e)));
+            std::process::exit(1);
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(initial_output.as_bytes());
+    }
+
+    let output = match child.wait_with_output() {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&format!("Error running fzf: {}", e)));
+            std::process::exit(1);
+        }
+    };
+
+    if !output.status.success() {
+        return;
+    }
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let selected_line = stdout_str.trim_end_matches(['\r', '\n']);
+    let mut parts = selected_line.split('\t');
+    let kind = parts.next().unwrap_or("");
+    let _display = parts.next();
+    let selected_cmd = parts.next().unwrap_or("").trim();
+
+    if kind == "I" && !selected_cmd.is_empty() {
+        dispatch_git(selected_cmd, &[]);
+    }
+}
+
+fn fuzzy_match(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() || hay.contains(needle) {
+        return true;
+    }
+    let mut hay_chars = hay.chars();
+    for nc in needle.chars() {
+        if !hay_chars.any(|hc| hc == nc) {
+            return false;
+        }
+    }
+    true
+}
+
+fn render_interactive_git(query: &str) -> String {
+    let q_lower = query.to_lowercase();
+    let terms: Vec<&str> = q_lower.split_whitespace().collect();
+    let max_len = GIT_MENU_GROUPS.iter().flat_map(|(_, cmds)| cmds.iter()).map(|(name, _)| name.len()).max().unwrap_or(8);
+
+    let mut out = String::new();
+    let mut has_prev_group = false;
+
+    for (title, cmds) in GIT_MENU_GROUPS {
+        let matched: Vec<(&str, &str)> = cmds
+            .iter()
+            .copied()
+            .filter(|(name, desc)| {
+                let title_name = format!("{} {}", title, name).to_lowercase();
+                let desc_lower = desc.to_lowercase();
+                terms.iter().all(|t| fuzzy_match(&title_name, t) || desc_lower.contains(t))
+            })
+            .collect();
+
+        if matched.is_empty() {
+            continue;
+        }
+
+        if has_prev_group {
+            out.push_str("S\t \t\n");
+        }
+        has_prev_group = true;
+
+        out.push_str(&format!("H\t\x1b[1;96m{}\x1b[0m \x1b[90m({})\x1b[0m\t\n", title, matched.len()));
+        for (name, desc) in matched {
+            let pad = " ".repeat(max_len - name.len() + 3);
+            out.push_str(&format!("I\t  \x1b[97m{}\x1b[0m{}\x1b[37m{}\x1b[0m\t{}\n", name, pad, desc, name));
+        }
+    }
+
+    out
+}
+
+fn print_git_help() {
+    let max_len = GIT_MENU_GROUPS.iter().flat_map(|(_, cmds)| cmds.iter()).map(|(name, _)| name.len()).max().unwrap_or(8);
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!("{} {}", color::bold_green("sq git"), color::gray("— interactive git workflow & encrypted PAT manager")));
+    lines.push(format!("{} {}", color::yellow("usage:"), "sq git [command] [options]"));
+    lines.push(format!("{} {}", color::gray("interactive:"), color::yellow("sq git")));
+
+    for (title, cmds) in GIT_MENU_GROUPS {
+        lines.push(String::new());
+        lines.push(format!("{} {}", color::bold_green(title), color::gray(&format!("({})", cmds.len()))));
+        for (name, desc) in *cmds {
+            let pad = " ".repeat(max_len - name.len() + 3);
+            lines.push(format!("  {}{}{}", color::cyan(name), pad, desc));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(format!("{} {}", color::gray("subcommand help:"), color::yellow("sq git <command> --help")));
+    util::print(lines.join("\n"));
+}
+
 pub fn run_gitz(args: &[String]) {
     let mut no_fetch = false;
     for arg in args {
@@ -169,7 +382,7 @@ pub fn run_gits(args: &[String]) {
     ensure_git_repo();
 
     let Some(branch) = get_symbolic_branch() else {
-        eprintln!("{}", color::bold_red("✗ aborted: HEAD is detached — checkout a branch before running 'sq gits'"));
+        eprintln!("{}", color::bold_red("✗ aborted: HEAD is detached — checkout a branch before running 'sq git -s'"));
         std::process::exit(1);
     };
 
@@ -180,7 +393,7 @@ pub fn run_gits(args: &[String]) {
         for path in &parsed_status.conflicts {
             eprintln!("  {}", color::red(path));
         }
-        eprintln!("{}", color::yellow("Resolve conflicts before running 'sq gits'."));
+        eprintln!("{}", color::yellow("Resolve conflicts before running 'sq git -s'."));
         std::process::exit(1);
     }
 
@@ -1317,7 +1530,7 @@ fn print_gitz_help() {
     util::print(format!(
         r#"
 info : fetch remote and show rich local git status, unpushed commits, and remote diff
-usage: sq gitz [options]
+usage: sq git -z [options]
 
 {options}
   --no-fetch    skip running 'git fetch --prune' before checking status
@@ -1331,7 +1544,7 @@ fn print_gits_help() {
     util::print(format!(
         r#"
 info : check for unencrypted secrets, stage & commit all (default: "updated"), and push with 3 retries
-usage: sq gits [message] [options]
+usage: sq git -s [message] [options]
 
 {arguments}
   message          optional commit message (default: "updated")
@@ -1347,7 +1560,7 @@ fn print_gitp_help() {
     util::print(format!(
         r#"
 info : pull remote commits with rebase & autostash (up to 3 retries on transient errors)
-usage: sq gitp
+usage: sq git -p
 
 {options}
   -h, --help    show this help message"#
@@ -1359,7 +1572,7 @@ fn print_gitr_help() {
     util::print(format!(
         r#"
 info : hard reset local repo to upstream (drops unpushed commits and undoes all local/untracked changes)
-usage: sq gitr [options]
+usage: sq git -r [options]
 
 {options}
   -y, -f, --yes, --force   skip confirmation prompt
@@ -1373,7 +1586,7 @@ fn print_gitb_help() {
     util::print(format!(
         r#"
 info : interactively select and switch git branch using fzf (local & remote)
-usage: sq gitb [branch]
+usage: sq git -b [branch]
 
 {arguments}
   branch        optional branch name to checkout directly without fzf
@@ -1389,7 +1602,7 @@ fn print_gitl_help() {
     util::print(format!(
         r#"
 info : show compact visual git commit graph log
-usage: sq gitl [count]
+usage: sq git -l [count]
 
 {arguments}
   count         number of commits to display (default: 20)
@@ -1406,7 +1619,7 @@ fn print_gitd_help() {
     util::print(format!(
         r#"
 info : print full, clean colorized git diff with line numbers (no pager)
-usage: sq gitd [options] [path...]
+usage: sq git -d [options] [path...]
 
 {arguments}
   path...                optional file or directory path filter(s)
@@ -1546,5 +1759,22 @@ index 1111111,2222222..0000000
         assert!(!is_transient_git_error("remote: Invalid username or token. Authentication failed (401)"));
         assert!(!is_transient_git_error("! [rejected] main -> main (non-fast-forward)"));
         assert!(!is_transient_git_error("remote: error: GH013: Repository rule violations found"));
+    }
+
+    #[test]
+    fn test_render_interactive_git_menu_and_filter() {
+        let full = render_interactive_git("");
+        let lines: Vec<&str> = full.lines().collect();
+        // 2 headers + 1 separator + 11 commands = 14 lines
+        assert_eq!(lines.len(), 14);
+        assert!(lines[0].starts_with("H\t") && lines[0].contains("workflow"));
+        assert!(lines[1].starts_with("I\t") && lines[1].ends_with("\t-z"));
+        assert_eq!(lines[8], "S\t \t");
+        assert!(lines[9].starts_with("H\t") && lines[9].contains("account & auth"));
+        assert!(lines[10].starts_with("I\t") && lines[10].ends_with("\taccount"));
+
+        let filtered = render_interactive_git("clone");
+        assert!(filtered.lines().any(|l| l.ends_with("\tclone")));
+        assert!(!filtered.lines().any(|l| l.ends_with("\t-z")));
     }
 }

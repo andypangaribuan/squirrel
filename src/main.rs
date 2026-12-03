@@ -17,22 +17,7 @@ use std::process::{Command, Stdio};
 const VERSION: &str = "2.1.21";
 
 const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
-    (
-        "git",
-        &[
-            ("gitz", "fetch remote and show rich git status & commit sync info"),
-            ("gitd", "print full, clean colorized git diff with line numbers"),
-            ("gits", "secret-checked commit all changes and push with retries"),
-            ("gitp", "pull remote commits with rebase, autostash & retries"),
-            ("gitr", "hard reset local git repo to upstream (with confirmation)"),
-            ("gitb", "interactively switch git branch with fzf"),
-            ("gitl", "show compact visual git commit graph log"),
-            ("git-account", "manage encrypted git personal access tokens (ls/add/edit/rm/lock)"),
-            ("git-clone", "clone HTTP(S) repo using a stored encrypted git account"),
-            ("git-edit", "edit username, display name, email, or PAT of a git account"),
-            ("git-resolve", "refresh expired PAT / bind encrypted auth on the current repo"),
-        ],
-    ),
+    ("git", &[("git", "interactive git workflow (-z/-d/-s/-p/-r/-b/-l) & encrypted PAT manager")]),
     (
         "ssh & tunnels",
         &[
@@ -83,17 +68,9 @@ fn dispatch_command(cmd: &str, args: &[String]) {
     match cmd {
         "choose" => cli::choose::run(args),
         "docker" => cli::docker::run(args),
-        "git-account" => cli::git_account::run_git_account(args),
-        "git-clone" => cli::git_account::run_git_clone(args),
-        "git-edit" => cli::git_account::run_git_edit(args),
-        "git-resolve" => cli::git_account::run_git_resolve(args),
-        "gitb" => cli::git::run_gitb(args),
-        "gitd" => cli::git::run_gitd(args),
-        "gitl" => cli::git::run_gitl(args),
-        "gitp" => cli::git::run_gitp(args),
-        "gitr" => cli::git::run_gitr(args),
-        "gits" => cli::git::run_gits(args),
-        "gitz" => cli::git::run_gitz(args),
+        "git" => cli::git::run(args),
+        // Hidden compatibility bridge for repos cloned earlier with `sq git-account _credential` in .git/config
+        "git-account" if args.first().is_some_and(|a| a == "_credential") => cli::git_account::run_git_account(args),
         "kube" => cli::kube::run(args),
         "ls" => cli::ls::run(args),
         "prereq" => cli::prereq::run(args),
@@ -285,12 +262,12 @@ mod tests {
     fn test_render_interactive_commands_groups_and_separators() {
         let full = render_interactive_commands("");
         let lines: Vec<&str> = full.lines().collect();
-        // 4 headers + 3 separators + 22 commands = 29 lines
-        assert_eq!(lines.len(), 29);
+        // 4 headers + 3 separators + 12 commands = 19 lines
+        assert_eq!(lines.len(), 19);
         assert!(lines[0].starts_with("H\t") && lines[0].contains("git"));
-        assert!(lines[1].starts_with("I\t") && lines[1].ends_with("\tgitz"));
-        assert_eq!(lines[12], "S\t \t");
-        assert!(lines[13].starts_with("H\t") && lines[13].contains("ssh & tunnels"));
+        assert!(lines[1].starts_with("I\t") && lines[1].ends_with("\tgit"));
+        assert_eq!(lines[2], "S\t \t");
+        assert!(lines[3].starts_with("H\t") && lines[3].contains("ssh & tunnels"));
     }
 
     #[test]
@@ -300,7 +277,7 @@ mod tests {
         assert!(lines[0].starts_with("H\t") && lines[0].contains("ssh & tunnels"));
         assert!(lines.iter().any(|l| l.ends_with("\tssh-tunnel")));
         assert!(lines.iter().any(|l| l.ends_with("\ttunnel")));
-        assert!(!lines.iter().any(|l| l.ends_with("\tgitz")));
+        assert!(!lines.iter().any(|l| l.ends_with("\tgit")));
         assert!(!lines.iter().any(|l| l.ends_with("\tkube")));
     }
 }
