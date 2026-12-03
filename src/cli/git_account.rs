@@ -21,6 +21,8 @@ struct GitAccountRecord {
     name: String,
     username: String,
     #[serde(default)]
+    display_name: String,
+    #[serde(default)]
     email: String,
     token_encrypted: String,
     #[serde(default)]
@@ -85,7 +87,13 @@ pub fn run_git_edit(args: &[String]) {
         None => return,
     };
 
-    let email = match prompt_optional_text_with_default("email (optional, for repo git config)", &existing.email) {
+    let display_name = match prompt_optional_text_with_default("display name (optional, for git config user.name)", &existing.display_name)
+    {
+        Some(v) => v,
+        None => return,
+    };
+
+    let email = match prompt_optional_text_with_default("email (optional, for git config user.email)", &existing.email) {
         Some(v) => v,
         None => return,
     };
@@ -118,7 +126,8 @@ pub fn run_git_edit(args: &[String]) {
         }
     };
 
-    let updated = GitAccountRecord { name: existing.name.clone(), username, email, token_encrypted, updated_at: current_timestamp() };
+    let updated =
+        GitAccountRecord { name: existing.name.clone(), username, display_name, email, token_encrypted, updated_at: current_timestamp() };
 
     if let Err(e) = save_account(&updated) {
         eprintln!("{}", color::bold_red(&e));
@@ -235,8 +244,10 @@ pub fn run_git_clone(args: &[String]) {
         && Path::new(&dir).is_dir()
     {
         let _ = Command::new("git").args(["-C", &dir, "config", "--local", "squirrel.account", &account.name]).output();
+        if !account.display_name.is_empty() {
+            let _ = Command::new("git").args(["-C", &dir, "config", "--local", "user.name", &account.display_name]).output();
+        }
         if !account.email.is_empty() {
-            let _ = Command::new("git").args(["-C", &dir, "config", "--local", "user.name", &account.username]).output();
             let _ = Command::new("git").args(["-C", &dir, "config", "--local", "user.email", &account.email]).output();
         }
     }
@@ -364,8 +375,10 @@ pub fn run_git_resolve(args: &[String]) {
     }
 
     let _ = Command::new("git").args(["config", "--local", "squirrel.account", &account.name]).output();
+    if !account.display_name.is_empty() {
+        let _ = Command::new("git").args(["config", "--local", "user.name", &account.display_name]).output();
+    }
     if !account.email.is_empty() {
-        let _ = Command::new("git").args(["config", "--local", "user.name", &account.username]).output();
         let _ = Command::new("git").args(["config", "--local", "user.email", &account.email]).output();
     }
 
@@ -396,15 +409,16 @@ fn exec_ls() {
         return;
     }
 
-    let headers = vec!["NAME", "USERNAME", "EMAIL", "PATH"];
+    let headers = vec!["NAME", "USERNAME", "DISPLAY NAME", "EMAIL", "PATH"];
     let dir = accounts_dir();
     let items: Vec<Vec<String>> = accounts
         .iter()
         .map(|a| {
+            let display_name = if a.display_name.is_empty() { "-".to_string() } else { a.display_name.clone() };
             let email = if a.email.is_empty() { "-".to_string() } else { a.email.clone() };
             let path_display = format!("~/.squirrel/git-account/{}", a.name);
             let _ = &dir;
-            vec![a.name.clone(), a.username.clone(), email, path_display]
+            vec![a.name.clone(), a.username.clone(), display_name, email, path_display]
         })
         .collect();
 
@@ -435,7 +449,7 @@ fn exec_add(args: &[String]) {
     }
 
     let name = loop {
-        let Some(raw) = prompt_required_text("token name (e.g. github-andy): ") else {
+        let Some(raw) = prompt_required_text("token name (e.g. github-x): ") else {
             return;
         };
         if !is_valid_account_name(&raw) {
@@ -450,7 +464,12 @@ fn exec_add(args: &[String]) {
         break raw;
     };
 
-    let email = match prompt_optional_text_with_default("email (optional, press Enter to skip)", "") {
+    let display_name = match prompt_optional_text_with_default("display name (optional, for git config user.name)", "") {
+        Some(v) => v,
+        None => return,
+    };
+
+    let email = match prompt_optional_text_with_default("email (optional, for git config user.email)", "") {
         Some(v) => v,
         None => return,
     };
@@ -468,7 +487,7 @@ fn exec_add(args: &[String]) {
         }
     };
 
-    let record = GitAccountRecord { name: name.clone(), username, email, token_encrypted, updated_at: current_timestamp() };
+    let record = GitAccountRecord { name: name.clone(), username, display_name, email, token_encrypted, updated_at: current_timestamp() };
 
     if let Err(e) = save_account(&record) {
         eprintln!("{}", color::bold_red(&e));
@@ -904,7 +923,7 @@ mod tests {
 
     #[test]
     fn test_is_valid_account_name() {
-        assert!(is_valid_account_name("github-andy"));
+        assert!(is_valid_account_name("github-x"));
         assert!(is_valid_account_name("gitlab_work.01"));
         assert!(!is_valid_account_name(""));
         assert!(!is_valid_account_name(".hidden"));
