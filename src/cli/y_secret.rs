@@ -55,18 +55,13 @@ pub fn run(args: &[String]) {
         std::process::exit(1);
     }
 
-    let password = match secret_crypto::read_password("password to encrypt: ") {
+    let password = match secret_crypto::read_password_confirmed("password to encrypt: ", "confirm password: ") {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{}", color::bold_red(&format!("Error: {}", e)));
             std::process::exit(1);
         }
     };
-
-    if password.is_empty() {
-        eprintln!("{}", color::bold_red("Error: password cannot be empty"));
-        std::process::exit(1);
-    }
 
     for file_path in &unencrypted_files {
         let content = match fs::read_to_string(file_path) {

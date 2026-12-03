@@ -682,31 +682,13 @@ fn decrypt_account_token(account: &GitAccountRecord) -> String {
 }
 
 fn prompt_new_encryption_key() -> Option<String> {
-    let key = match secret_crypto::read_password("encryption key: ") {
-        Ok(k) => k,
+    match secret_crypto::read_password_confirmed("encryption key: ", "confirm encryption key: ") {
+        Ok(k) => Some(k),
         Err(e) => {
             eprintln!("{}", color::bold_red(&format!("Error: {}", e)));
             std::process::exit(1);
         }
-    };
-    if key.is_empty() {
-        eprintln!("{}", color::bold_red("Error: encryption key cannot be empty"));
-        std::process::exit(1);
     }
-
-    let confirm = match secret_crypto::read_password("confirm encryption key: ") {
-        Ok(k) => k,
-        Err(e) => {
-            eprintln!("{}", color::bold_red(&format!("Error: {}", e)));
-            std::process::exit(1);
-        }
-    };
-    if key != confirm {
-        eprintln!("{}", color::bold_red("Error: encryption keys do not match"));
-        std::process::exit(1);
-    }
-
-    Some(key)
 }
 
 fn prompt_required_text(prompt: &str) -> Option<String> {

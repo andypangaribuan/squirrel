@@ -34,6 +34,18 @@ pub fn read_password(prompt_msg: &str) -> Result<String, String> {
     Ok(pwd)
 }
 
+pub fn read_password_confirmed(prompt_msg: &str, confirm_msg: &str) -> Result<String, String> {
+    let pwd = read_password(prompt_msg)?;
+    if pwd.is_empty() {
+        return Err("password cannot be empty".to_string());
+    }
+    let confirm = read_password(confirm_msg)?;
+    if pwd != confirm {
+        return Err("passwords do not match".to_string());
+    }
+    Ok(pwd)
+}
+
 fn derive_key(password: &str, salt: &[u8]) -> [u8; 32] {
     let mut key = [0u8; 32];
     pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, 100_000, &mut key);
@@ -127,14 +139,7 @@ pub fn toggle_encrypt_decrypt_file(file_path: &str) -> Result<String, String> {
         fs::write(file_path, &decrypted).map_err(|e| format!("failed to write file: {}", e))?;
         Ok(format!("successfully decrypted: {}", file_path))
     } else {
-        let password = read_password("password to encrypt: ")?;
-        if password.is_empty() {
-            return Err("password cannot be empty".to_string());
-        }
-        // let confirm = read_password("Confirm password: ")?;
-        // if password != confirm {
-        //     return Err("passwords do not match".to_string());
-        // }
+        let password = read_password_confirmed("password to encrypt: ", "confirm password: ")?;
         let encrypted = encrypt_text(&content, &password)?;
         fs::write(file_path, &encrypted).map_err(|e| format!("failed to write file: {}", e))?;
         Ok(format!("successfully encrypted: {}", file_path))

@@ -46,11 +46,16 @@ pub fn run_gitz(args: &[String]) {
     let branch = get_current_branch();
     let upstream = get_upstream_ref();
     let remote_url = get_remote_url(upstream.as_deref());
+    let git_user = get_git_identity();
 
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("{}  {}", color::bold_green(&repo_name), color::cyan(&format!("[{}]", branch))));
     if let Some(ref url) = remote_url {
         lines.push(format!("  {}", color::gray(url)));
+    }
+    match git_user {
+        Some(identity) => lines.push(format!("  {}", color::gray(&identity))),
+        None => lines.push(format!("  {}", color::yellow("⚠ git user.name / user.email not configured"))),
     }
 
     if let Some(ref warn) = fetch_warning {
@@ -924,6 +929,21 @@ fn get_current_branch() -> String {
     if ok_sha && !sha.trim().is_empty() { format!("detached@{}", sha.trim()) } else { "HEAD".to_string() }
 }
 
+fn get_git_identity() -> Option<String> {
+    let name = git_cmd(&["config", "user.name"]).1.trim().to_string();
+    let email = git_cmd(&["config", "user.email"]).1.trim().to_string();
+    format_git_identity(&name, &email)
+}
+
+fn format_git_identity(name: &str, email: &str) -> Option<String> {
+    match (name.is_empty(), email.is_empty()) {
+        (false, false) => Some(format!("{} <{}>", name, email)),
+        (false, true) => Some(name.to_string()),
+        (true, false) => Some(format!("<{}>", email)),
+        (true, true) => None,
+    }
+}
+
 fn get_upstream_ref() -> Option<String> {
     let (ok, out, _) = git_cmd(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
     let trimmed = out.trim();
@@ -1195,6 +1215,14 @@ mod tests {
         assert_eq!(sanitize_remote_url("git@github.com:user/repo.git"), "git@github.com:user/repo.git");
         assert_eq!(sanitize_remote_url("https://github.com/user/repo.git"), "https://github.com/user/repo.git");
         assert_eq!(sanitize_remote_url("https://user:ghp_secret@github.com/user/repo.git"), "https://github.com/user/repo.git");
+    }
+
+    #[test]
+    fn test_format_git_identity() {
+        assert_eq!(format_git_identity("Andy Pangaribuan", "andy@example.com"), Some("Andy Pangaribuan <andy@example.com>".to_string()));
+        assert_eq!(format_git_identity("Andy Pangaribuan", ""), Some("Andy Pangaribuan".to_string()));
+        assert_eq!(format_git_identity("", "andy@example.com"), Some("<andy@example.com>".to_string()));
+        assert_eq!(format_git_identity("", ""), None);
     }
 
     #[test]

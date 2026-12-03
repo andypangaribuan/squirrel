@@ -177,7 +177,7 @@ Implemented in `src/cli/git.rs`:
 
 ### `sq gitz [--no-fetch]`
 - Runs `git fetch --prune --quiet` (unless `--no-fetch` is passed; gracefully warns if offline).
-- Prints repository name, active branch, remote repository URL (sanitized of embedded HTTP credentials), and sync status against upstream (`up to date`, `ahead` / unpushed, `behind` / incoming, or `diverged`).
+- Prints repository name, active branch, remote repository URL (sanitized of embedded HTTP credentials), active git identity (`user.name` & `user.email`), and sync status against upstream (`up to date`, `ahead` / unpushed, `behind` / incoming, or `diverged`).
 - Lists up to 15 unpushed commits (`@{u}..HEAD`) and incoming remote commits (`HEAD..@{u}`) with short SHA, relative time, and subject.
 - Groups working tree changes into `conflicts`, `staged`, `modified`, and `untracked`, plus stash count if any.
 
