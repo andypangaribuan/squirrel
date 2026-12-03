@@ -24,6 +24,7 @@ sudo chmod +x /usr/local/bin/sq
 
 ```sh
 sq --help
+sq -i        # interactive grouped command launcher (fzf)
 sq --version
 ```
 

@@ -23,8 +23,9 @@
 | `sq taskfile` | Parses `#: ` annotated functions in `.taskfile` and executes tasks via Bash | `bash` |
 | `sq tunnel` | Interactive TUI and background auto-reconnecting daemon for SSH, GCloud IAP, and Cloud SQL Proxy tunnels | `ssh`, `docker` (for GCloud IAP / Cloud SQL Proxy) |
 | `sq y-secret` | Recursively scans directories for unencrypted `.secret.yml`/`.secret.yaml` files and optionally encrypts them | Built-in (`aes-gcm`, `pbkdf2`, `sha2`) |
-| `sq version` | Prints the current CLI version (`2.1.15`) — aliases: `--version`, `-v` | Built-in |
-| `sq help` | Prints top-level command usage — aliases: `--help`, `-h` | Built-in |
+| `sq version` | Prints the current CLI version (`2.1.17`) — aliases: `--version`, `-v` | Built-in |
+| `sq -i` | Opens an interactive `fzf` grouped command launcher (`--interactive`) with section headers, blank separators, and live search | `fzf` |
+| `sq help` | Prints categorized top-level command usage — aliases: `--help`, `-h` | Built-in |
 
 ---
 
