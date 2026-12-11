@@ -367,19 +367,31 @@ pub fn run_gitz(args: &[String]) {
 
 pub fn run_gits(args: &[String]) {
     let mut allow_secret = false;
-    let mut msg_parts: Vec<String> = Vec::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut explicit_paths: Option<Vec<String>> = None;
     for arg in args {
-        if arg == "-h" || arg == "--help" {
+        if let Some(paths) = explicit_paths.as_mut() {
+            paths.push(arg.clone());
+        } else if arg == "-h" || arg == "--help" {
             print_gits_help();
             return;
         } else if arg == "--allow-secret" {
             allow_secret = true;
+        } else if arg == "--" {
+            explicit_paths = Some(Vec::new());
         } else {
-            msg_parts.push(arg.clone());
+            positional.push(arg.clone());
         }
     }
 
     ensure_git_repo();
+
+    // Paths come after `--`, or are the trailing arguments that name a file or directory
+    // (existing on disk or known to git, so deleted files count too).
+    let (msg_parts, paths) = match explicit_paths {
+        Some(paths) => (positional, paths),
+        None => split_message_and_paths(&positional, is_commit_path),
+    };
 
     let Some(branch) = get_symbolic_branch() else {
         eprintln!("{}", color::bold_red("✗ aborted: HEAD is detached — checkout a branch before running 'sq git -s'"));
@@ -412,16 +424,42 @@ pub fn run_gits(args: &[String]) {
 
     let message = resolve_commit_message(&msg_parts);
     let upstream = get_upstream_ref();
+
+    if !paths.is_empty() {
+        let mut status_args = vec!["-c", "core.quotePath=false", "status", "--porcelain=v1", "--"];
+        status_args.extend(paths.iter().map(|p| p.as_str()));
+        let (status_ok, path_status, status_err) = git_cmd_readonly(&status_args);
+        if !status_ok {
+            eprintln!("{}", color::bold_red(&format!("Error running git status: {}", status_err.trim())));
+            std::process::exit(1);
+        }
+        if path_status.trim().is_empty() {
+            eprintln!("{}", color::bold_red(&format!("✗ aborted: no changes to commit in: {}", paths.join(" "))));
+            std::process::exit(1);
+        }
+    }
+
     let has_changes = !parsed_status.is_clean();
 
     if has_changes {
-        let (add_ok, _, add_err) = git_cmd(&["add", "-A"]);
+        let mut add_args = vec!["add", "-A"];
+        if !paths.is_empty() {
+            add_args.push("--");
+            add_args.extend(paths.iter().map(|p| p.as_str()));
+        }
+        let (add_ok, _, add_err) = git_cmd(&add_args);
         if !add_ok {
             eprintln!("{}", color::bold_red(&format!("Error running git add -A: {}", add_err.trim())));
             std::process::exit(1);
         }
 
-        let (commit_ok, commit_out, commit_err) = git_cmd(&["commit", "-m", &message]);
+        // With paths, `git commit -- <paths>` commits only those paths, even if other files are staged.
+        let mut commit_args = vec!["commit", "-m", message.as_str()];
+        if !paths.is_empty() {
+            commit_args.push("--");
+            commit_args.extend(paths.iter().map(|p| p.as_str()));
+        }
+        let (commit_ok, commit_out, commit_err) = git_cmd(&commit_args);
         if !commit_ok {
             let detail = if !commit_err.trim().is_empty() { commit_err.trim() } else { commit_out.trim() };
             eprintln!("{}", color::bold_red(&format!("Error running git commit: {}", detail)));
@@ -1483,6 +1521,27 @@ fn get_commit_list(range: &str, max_count: usize) -> Vec<(String, String, String
         .collect()
 }
 
+/// Splits `sq git -s` arguments into commit message words and paths. Trailing arguments that are paths
+/// are taken as the files to commit; everything before them is the message.
+fn split_message_and_paths(args: &[String], is_path: impl Fn(&str) -> bool) -> (Vec<String>, Vec<String>) {
+    let mut split = args.len();
+    while split > 0 && is_path(&args[split - 1]) {
+        split -= 1;
+    }
+    (args[..split].to_vec(), args[split..].to_vec())
+}
+
+fn is_commit_path(arg: &str) -> bool {
+    if arg.is_empty() || arg.contains(char::is_whitespace) {
+        return false;
+    }
+    if Path::new(arg).exists() {
+        return true;
+    }
+    let (tracked, _, _) = git_cmd_readonly(&["ls-files", "--error-unmatch", "--", arg]);
+    tracked
+}
+
 fn resolve_commit_message(parts: &[String]) -> String {
     let joined = parts.join(" ").trim().to_string();
     if joined.is_empty() { "updated".to_string() } else { joined }
@@ -1555,11 +1614,15 @@ fn print_gits_help() {
     let options = color::bold_green("options:");
     util::print(format!(
         r#"
-info : check for unencrypted secrets, stage & commit all (default: "updated"), and push with 3 retries
-usage: sq git -s [message] [options]
+info : check for unencrypted secrets, stage & commit all or only the given files (default message: "updated"), and push with 3 retries
+usage: sq git -s [message] [file...] [options]
+       sq git -s [message] -- <file...>
 
 {arguments}
   message          optional commit message (default: "updated")
+  file...          commit only these files or directories; trailing arguments that exist
+                   (or are tracked by git) are treated as files, the rest is the message.
+                   Use `--` to mark where the files start explicitly.
 
 {options}
   --allow-secret   skip the unencrypted .secret.yml safety check
@@ -1645,6 +1708,23 @@ usage: sq git -d [options] [path...]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_split_message_and_paths() {
+        let files = ["src/a.rs", "README.md", "docs"];
+        let is_path = |a: &str| files.contains(&a);
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(split_message_and_paths(&v(&["fix login"]), is_path), (v(&["fix login"]), v(&[])));
+        assert_eq!(split_message_and_paths(&v(&["fix", "login"]), is_path), (v(&["fix", "login"]), v(&[])));
+        assert_eq!(
+            split_message_and_paths(&v(&["fix login", "src/a.rs", "README.md"]), is_path),
+            (v(&["fix login"]), v(&["src/a.rs", "README.md"]))
+        );
+        assert_eq!(split_message_and_paths(&v(&["src/a.rs", "docs"]), is_path), (v(&[]), v(&["src/a.rs", "docs"])));
+        assert_eq!(split_message_and_paths(&v(&["update", "docs", "now"]), is_path), (v(&["update", "docs", "now"]), v(&[])));
+        assert_eq!(split_message_and_paths(&v(&[]), is_path), (v(&[]), v(&[])));
+    }
 
     #[test]
     fn test_resolve_commit_message() {
