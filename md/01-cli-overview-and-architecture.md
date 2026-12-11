@@ -7,7 +7,7 @@
 | Command | Description | Primary Dependencies / External Tools |
 | :--- | :--- | :--- |
 | `sq choose` | Interactive fuzzy item selector for shell scripts & `.taskfile` menus | `fzf` |
-| `sq docker` | Clean, aligned `docker ps`, `docker images` (including `-gze` encrypted gzip export/import), and `docker compose` (`ps`/`-c` with `-a`) | `docker`, `gzip` |
+| `sq docker` | Clean, aligned `docker ps`, `docker images` (`-gze` encrypted export/import), `docker compose` (`ps`/`-c`), and single-use authenticated `docker push` (e.g. `ghcr.io` via `sq git account`) | `docker`, `gzip` |
 | `sq git` | Interactive `fzf` git workflow menu (`-z` status, `-d` diff, `-s` save/push, `-p` pull, `-r` reset, `-b` branch, `-l` log) & encrypted PAT manager (`account`, `clone`, `edit`, `resolve`) | `git`, `fzf`, built-in (`aes-gcm`) |
 | `sq kube` | Kubernetes pod dashboards, YAML templating, secret encryption/diffing, and pod operations | `kubectl`, `stern`, `watch`, `unbuffer` (`expect`), optional `docker` (`--cloud-sdk-container`) |
 | `sq ls` | Colorized tree-formatted directory and file listing with configurable depth (`--d<N>`) and recursive size calculation (`--size`) | Built-in |

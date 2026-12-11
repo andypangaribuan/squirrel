@@ -87,6 +87,9 @@ Runs `gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.26.0` inside `docker run --r
 ### Status Lifecycle & Auto-Reconnect
 - **States:** `inactive` (gray `●`), `connecting` (yellow `●`), `connected` (green `●`), `disconnected` (red `●`).
 - **Readiness probe:** Polls TCP connection to `local-bind:local-port` (`300ms` timeout). Marks `connected` and records `connected_at` timestamp (for live duration tracking).
+- **Port already in use:** Before each spawn the worker checks that nothing else listens on `local-bind:local-port`. If something does, it does not spawn the child; it reports `disconnected` with `last_error` "Local port … is already in use by another process" and retries with the same backoff.
+- **One worker per tunnel:** `start` checks for a live worker, spawns the new one and records it under a single exclusive lock on `active.json`, so two quick starts cannot launch two workers. A worker that finds another live worker already owning its record exits without touching that worker's record or Docker container.
+- **Worker identity:** A PID from `active.json` only counts as a live worker when `ps` shows a non-zombie process whose command line contains `tunnel _watch` (one batched `ps` call for all records). A stale PID that the OS reused for an unrelated process is treated as dead and is never signalled by `stop`, `stop all` or `restart all`.
 - **Auto-retry:** If the child exits unexpectedly, status transitions to `disconnected`, `retry_count` increments, and the worker waits `3s` before reconnecting.
 - **Clean shutdown:** Handles `SIGTERM`, `SIGINT`, `SIGHUP`; kills the child process, runs `docker rm -f sq-tunnel-<safe_name>` for Docker backends, and removes its entry from `active.json`.
 

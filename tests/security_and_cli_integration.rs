@@ -812,6 +812,18 @@ fn test_docker_flags_tunnel_unset_home_and_prereq() {
     let docker_bad_flag = sq_cmd(&home, tmp.path()).args(["docker", "images", "--not-a-real-flag"]).output().unwrap();
     assert!(!docker_bad_flag.status.success(), "docker images unknown flag must fail");
 
+    // Docker push help & flag validation
+    let docker_push_help = sq_cmd(&home, tmp.path()).args(["docker", "push", "--help"]).output().unwrap();
+    assert!(docker_push_help.status.success());
+    let dp_help_out = String::from_utf8_lossy(&docker_push_help.stdout);
+    assert!(dp_help_out.contains("sq docker push") && dp_help_out.contains("single-use"), "{}", dp_help_out);
+
+    let docker_push_missing_acc = sq_cmd(&home, tmp.path()).args(["docker", "push", "ghcr.io/u/app:1", "-a"]).output().unwrap();
+    assert!(!docker_push_missing_acc.status.success(), "docker push -a without value must fail");
+
+    let docker_push_bad_reg = sq_cmd(&home, tmp.path()).args(["docker", "push", "ghcr.io/u/app:1", "-r", "bad/registry"]).output().unwrap();
+    assert!(!docker_push_bad_reg.status.success(), "docker push with invalid registry host must fail");
+
     // Tunnel status with HOME unset fails closed instead of using /tmp/.squirrel
     let tunnel_no_home = Command::new(sq_bin()).current_dir(tmp.path()).env_remove("HOME").args(["tunnel", "status"]).output().unwrap();
     assert!(!tunnel_no_home.status.success(), "sq tunnel status must fail when HOME is unset");

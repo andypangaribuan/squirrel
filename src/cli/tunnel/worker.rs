@@ -8,7 +8,7 @@
  */
 
 use super::config::{
-    ActiveRecord, MAX_LOG_LINES, TRIM_LOG_LINES, TunnelStatus, current_timestamp, expand_tilde, is_pid_alive, load_items, logs_dir,
+    ActiveRecord, MAX_LOG_LINES, TRIM_LOG_LINES, TunnelStatus, current_timestamp, expand_tilde, is_worker_alive, load_items, logs_dir,
     modify_active, ssh_config_path, trim_log_file,
 };
 use crate::cli::kube::secret_crypto;
@@ -29,6 +29,23 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+/// Set when another live worker owns this tunnel's record: this worker is a duplicate and must stop
+/// (without touching the other worker's docker container or record).
+static SUPERSEDED: AtomicBool = AtomicBool::new(false);
+
+/// True while the worker should keep going: no stop signal received and not superseded by another worker.
+fn keep_running(running: &AtomicBool) -> bool {
+    running.load(Ordering::SeqCst) && !SUPERSEDED.load(Ordering::SeqCst)
+}
+
+/// `--mount` value for a bind mount. Docker parses `--mount` as CSV, so a source path that contains a comma
+/// or a double quote is wrapped in quotes (inner quotes doubled) instead of breaking the field list.
+fn bind_mount_arg(source: &std::path::Path, target: &str, readonly: bool) -> String {
+    let src = format!("source={}", source.display());
+    let src_field = if src.contains(',') || src.contains('"') { format!("\"{}\"", src.replace('"', "\"\"")) } else { src };
+    format!("type=bind,{},target={}{}", src_field, target, if readonly { ",readonly" } else { "" })
+}
 
 pub fn test_port_connected(bind: &str, port: u16) -> bool {
     let probe_host = match bind.trim() {
@@ -61,7 +78,9 @@ fn update_status(
     let _ = modify_active(|records| {
         let mut connected_at = None;
         if let Some(existing) = records.get(id) {
-            if existing.worker_pid != worker_pid && is_pid_alive(existing.worker_pid) {
+            if existing.worker_pid != worker_pid && is_worker_alive(existing.worker_pid) {
+                // Another live worker owns this tunnel: this one is a duplicate and has to stop.
+                SUPERSEDED.store(true, Ordering::SeqCst);
                 return;
             }
             if existing.status == status
@@ -167,10 +186,17 @@ pub fn run_worker(tunnel_target: &str) {
     let docker_container_name = format!("sq-tunnel-{}", safe_name);
 
     update_status(&item_id, &item.name, is_docker, TunnelStatus::Connecting, worker_pid, None, None, 0);
+    if SUPERSEDED.load(Ordering::SeqCst) {
+        // Leave the other worker's record and docker container alone.
+        if let Some(ref mut f) = log_file {
+            let _ = writeln!(f, "[{}] Another worker already runs tunnel '{}'; exiting.", current_timestamp(), item.name);
+        }
+        return;
+    }
 
     let mut retry_count: u32 = 0;
 
-    while running.load(Ordering::SeqCst) {
+    while keep_running(&running) {
         update_status(&item_id, &item.name, is_docker, TunnelStatus::Connecting, worker_pid, None, None, retry_count);
 
         if let Some(ref mut f) = log_file {
@@ -198,7 +224,7 @@ pub fn run_worker(tunnel_target: &str) {
             if let Some(ref sa_key) = item.service_account_key {
                 let expanded = expand_tilde(sa_key);
                 if expanded.exists() {
-                    c.arg("--mount").arg(format!("type=bind,source={},target=/secrets/key.json,readonly", expanded.display()));
+                    c.arg("--mount").arg(bind_mount_arg(&expanded, "/secrets/key.json", true));
                     internal_sa_path = "/secrets/key.json".to_string();
                 }
             }
@@ -271,10 +297,10 @@ pub fn run_worker(tunnel_target: &str) {
                 }
 
                 if p.exists() {
-                    c.arg("--mount").arg(format!("type=bind,source={},target=/root/.ssh/id_custom_src,readonly", p.display()));
+                    c.arg("--mount").arg(bind_mount_arg(&p, "/root/.ssh/id_custom_src", true));
                     let pub_p = PathBuf::from(format!("{}.pub", p.display()));
                     if pub_p.exists() {
-                        c.arg("--mount").arg(format!("type=bind,source={},target=/root/.ssh/id_custom.pub,readonly", pub_p.display()));
+                        c.arg("--mount").arg(bind_mount_arg(&pub_p, "/root/.ssh/id_custom.pub", true));
                     }
                     copy_prep_cmd = "(umask 077 && cp -f /root/.ssh/id_custom_src /tmp/id_custom && chmod 600 /tmp/id_custom)".to_string();
                     internal_ssh_key = Some("/tmp/id_custom".to_string());
@@ -314,13 +340,12 @@ pub fn run_worker(tunnel_target: &str) {
                     let host_ed25519 = expand_tilde("~/.ssh/id_ed25519");
                     let host_rsa = expand_tilde("~/.ssh/id_rsa");
                     if host_ed25519.exists() {
-                        c.arg("--mount")
-                            .arg(format!("type=bind,source={},target=/root/.ssh/id_ed25519_src,readonly", host_ed25519.display()));
+                        c.arg("--mount").arg(bind_mount_arg(&host_ed25519, "/root/.ssh/id_ed25519_src", true));
                         copy_prep_cmd =
                             "(umask 077 && cp -f /root/.ssh/id_ed25519_src /tmp/id_custom && chmod 600 /tmp/id_custom)".to_string();
                         internal_ssh_key = Some("/tmp/id_custom".to_string());
                     } else if host_rsa.exists() {
-                        c.arg("--mount").arg(format!("type=bind,source={},target=/root/.ssh/id_rsa_src,readonly", host_rsa.display()));
+                        c.arg("--mount").arg(bind_mount_arg(&host_rsa, "/root/.ssh/id_rsa_src", true));
                         copy_prep_cmd = "(umask 077 && cp -f /root/.ssh/id_rsa_src /tmp/id_custom && chmod 600 /tmp/id_custom)".to_string();
                         internal_ssh_key = Some("/tmp/id_custom".to_string());
                     }
@@ -329,7 +354,7 @@ pub fn run_worker(tunnel_target: &str) {
                 if internal_ssh_key.is_none() || target_priv.exists() {
                     // Squirrel's isolated ~/.squirrel/tunnel/.ssh dir (0700) must remain writable so gcloud compute ssh
                     // can create/update its google_compute_engine key and known_hosts on first run.
-                    c.arg("--mount").arg(format!("type=bind,source={},target=/root/.ssh", ssh_dir.display()));
+                    c.arg("--mount").arg(bind_mount_arg(&ssh_dir, "/root/.ssh", false));
                 }
             }
 
@@ -338,7 +363,7 @@ pub fn run_worker(tunnel_target: &str) {
             if let Some(ref sa_key) = item.service_account_key {
                 let expanded = expand_tilde(sa_key);
                 if expanded.exists() {
-                    c.arg("--mount").arg(format!("type=bind,source={},target=/sa.json,readonly", expanded.display()));
+                    c.arg("--mount").arg(bind_mount_arg(&expanded, "/sa.json", true));
                     internal_sa_path = "/sa.json".to_string();
                 }
             }
@@ -509,6 +534,26 @@ pub fn run_worker(tunnel_target: &str) {
             cmd.stderr(Stdio::null());
         }
 
+        // If something else already listens on the local port, the readiness probe below would report
+        // "Connected" for that other process while our own child fails to bind and exits, over and over.
+        if test_port_connected(&item.local_bind, item.local_port) {
+            let err_msg = format!("Local port {}:{} is already in use by another process", item.local_bind, item.local_port);
+            if let Some(ref mut f) = log_file {
+                let _ = writeln!(f, "[{}] ERROR: {}", current_timestamp(), err_msg);
+            }
+            update_status(&item_id, &item.name, is_docker, TunnelStatus::Disconnected, worker_pid, None, Some(err_msg), retry_count);
+            retry_count = retry_count.saturating_add(1);
+
+            let backoff_secs = (3u64 << retry_count.saturating_sub(1).min(4)).min(30);
+            for _ in 0..(backoff_secs * 2) {
+                if !keep_running(&running) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+            continue;
+        }
+
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -521,7 +566,7 @@ pub fn run_worker(tunnel_target: &str) {
 
                 let backoff_secs = (3u64 << retry_count.saturating_sub(1).min(4)).min(30);
                 for _ in 0..(backoff_secs * 2) {
-                    if !running.load(Ordering::SeqCst) {
+                    if !keep_running(&running) {
                         break;
                     }
                     thread::sleep(Duration::from_millis(500));
@@ -539,11 +584,10 @@ pub fn run_worker(tunnel_target: &str) {
 
         // Monitoring phase for this attempt
         let mut is_connected = false;
-        let mut last_heartbeat = Instant::now();
         let mut last_trim_check = Instant::now();
 
         loop {
-            if !running.load(Ordering::SeqCst) {
+            if !keep_running(&running) {
                 // Graceful SIGTERM + wait before SIGKILL
                 if let Ok(raw_pid) = i32::try_from(child_pid)
                     && raw_pid > 1
@@ -560,7 +604,7 @@ pub fn run_worker(tunnel_target: &str) {
                 }
                 let _ = child.kill();
                 let _ = child.wait();
-                if is_docker {
+                if is_docker && !SUPERSEDED.load(Ordering::SeqCst) {
                     let _ = Command::new("docker")
                         .args(["rm", "-f", &docker_container_name])
                         .stdout(Stdio::null())
@@ -596,25 +640,14 @@ pub fn run_worker(tunnel_target: &str) {
             }
 
             // Only probe port readiness while NOT yet connected — avoids spamming production DBs with 2 aborted connections/sec forever!
-            if !is_connected {
-                if test_port_connected(&item.local_bind, item.local_port) {
-                    is_connected = true;
-                    retry_count = 0;
-                    update_status(&item_id, &item.name, is_docker, TunnelStatus::Connected, worker_pid, Some(child_pid), None, retry_count);
-                    last_heartbeat = Instant::now();
-                    if let Some(ref mut f) = log_file {
-                        let _ = writeln!(
-                            f,
-                            "[{}] Tunnel successfully connected on {}:{}",
-                            current_timestamp(),
-                            item.local_bind,
-                            item.local_port
-                        );
-                    }
-                }
-            } else if last_heartbeat.elapsed() >= Duration::from_secs(5) {
+            if !is_connected && test_port_connected(&item.local_bind, item.local_port) {
+                is_connected = true;
+                retry_count = 0;
                 update_status(&item_id, &item.name, is_docker, TunnelStatus::Connected, worker_pid, Some(child_pid), None, retry_count);
-                last_heartbeat = Instant::now();
+                if let Some(ref mut f) = log_file {
+                    let _ =
+                        writeln!(f, "[{}] Tunnel successfully connected on {}:{}", current_timestamp(), item.local_bind, item.local_port);
+                }
             }
 
             if last_trim_check.elapsed() >= Duration::from_secs(60) {
@@ -624,14 +657,14 @@ pub fn run_worker(tunnel_target: &str) {
 
             // Sleep in short 50ms increments to react swiftly to termination signals
             for _ in 0..10 {
-                if !running.load(Ordering::SeqCst) {
+                if !keep_running(&running) {
                     break;
                 }
                 thread::sleep(Duration::from_millis(50));
             }
         }
 
-        if !running.load(Ordering::SeqCst) {
+        if !keep_running(&running) {
             break;
         }
 
@@ -644,15 +677,15 @@ pub fn run_worker(tunnel_target: &str) {
         }
 
         for _ in 0..(backoff_secs * 10) {
-            if !running.load(Ordering::SeqCst) {
+            if !keep_running(&running) {
                 break;
             }
             thread::sleep(Duration::from_millis(100));
         }
     }
 
-    // Cleanup when stopping
-    if is_docker {
+    // Cleanup when stopping (a superseded worker leaves the other worker's container alone)
+    if is_docker && !SUPERSEDED.load(Ordering::SeqCst) {
         let _ = Command::new("docker").args(["rm", "-f", &docker_container_name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
 
@@ -662,4 +695,24 @@ pub fn run_worker(tunnel_target: &str) {
         let _ = writeln!(f, "[{}] Tunnel '{}' stopped cleanly.\n", current_timestamp(), item.name);
     }
     let _ = trim_log_file(&log_path, MAX_LOG_LINES, TRIM_LOG_LINES);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn test_bind_mount_arg_quotes_commas_and_quotes() {
+        assert_eq!(
+            bind_mount_arg(Path::new("/home/u/key.json"), "/sa.json", true),
+            "type=bind,source=/home/u/key.json,target=/sa.json,readonly"
+        );
+        assert_eq!(bind_mount_arg(Path::new("/home/u/.ssh"), "/root/.ssh", false), "type=bind,source=/home/u/.ssh,target=/root/.ssh");
+        assert_eq!(
+            bind_mount_arg(Path::new("/home/u/a,b/key.json"), "/sa.json", true),
+            "type=bind,\"source=/home/u/a,b/key.json\",target=/sa.json,readonly"
+        );
+        assert_eq!(bind_mount_arg(Path::new("/x/\"q\",y"), "/t", false), "type=bind,\"source=/x/\"\"q\"\",y\",target=/t");
+    }
 }

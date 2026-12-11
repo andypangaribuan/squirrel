@@ -31,7 +31,7 @@ sq --version
 | Command | Description |
 | :--- | :--- |
 | `sq choose` | Interactive fuzzy item selector with `fzf` |
-| `sq docker` | Formatted `docker ps` (`-c`), `docker images` (`-c`, `-gze` encrypted export/import), and `docker compose` (`ps`/`-c` with `-a`) |
+| `sq docker` | Formatted `docker ps` (`-c`), `docker images` (`-c`, `-gze`), `docker compose` (`ps`/`-c`), and single-use `docker push` via `sq git account` |
 | `sq git` | Interactive `fzf` git menu: `-z` status, `-d` diff, `-s` save/push, `-p` pull, `-r` reset, `-b` branch, `-l` log, `account` (interactive `ls`/`add`/`edit`/`rm`/`lock`), `clone`, `edit`, `resolve` |
 | `sq kube` | Kubernetes pod viewer, YAML template renderer, `apply`/`diff`/`delete`/`conf`/`secret`, and pod ops |
 | `sq ls` | Colorized tree-formatted directory & file listing (`--d<N>` depth, `--size` recursive sizes) |

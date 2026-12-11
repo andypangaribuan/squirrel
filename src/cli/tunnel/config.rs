@@ -11,9 +11,10 @@ use crate::cli::kube::secret_crypto;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -412,33 +413,127 @@ pub fn validate_signal_pid(pid: u32) -> Option<i32> {
     if raw <= 1 { None } else { Some(raw) }
 }
 
-pub fn is_pid_alive(pid: u32) -> bool {
+/// Text that appears in the command line of every tunnel worker process (`sq tunnel _watch <id>`).
+const WORKER_CMD_MARKER: &str = "tunnel _watch";
+
+/// `kill(pid, 0) == 0`: the PID exists and we may signal it.
+/// EPERM (another user's process, or init) is never treated as alive.
+fn signal_zero_ok(pid: u32) -> bool {
     let Some(raw) = validate_signal_pid(pid) else {
         return false;
     };
-    // Only treat kill(pid, 0) == 0 as alive (never treat EPERM from another user's PID or init as our worker!)
-    let res = unsafe { libc::kill(raw, 0) };
-    if res != 0 {
-        return false;
-    }
-
-    // Exclude zombie ('Z') processes so unreaped exited workers are not treated as live
-    #[cfg(unix)]
-    if pid != std::process::id()
-        && let Ok(out) = std::process::Command::new("ps").args(["-p", &pid.to_string(), "-o", "stat="]).output()
-        && out.status.success()
-    {
-        let stat = String::from_utf8_lossy(&out.stdout);
-        let trimmed = stat.trim();
-        if trimmed.is_empty() || trimmed.starts_with('Z') {
-            return false;
-        }
-    }
-
-    true
+    unsafe { libc::kill(raw, 0) == 0 }
 }
 
+/// One `ps` call for several PIDs: `(pid, stat, command)` per process that still exists.
+/// Returns `None` when `ps` cannot be run, so callers can fall back to `kill(pid, 0)`.
+#[cfg(unix)]
+fn ps_snapshot(pids: &[u32]) -> Option<Vec<(u32, String, String)>> {
+    let list = pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+    let out = std::process::Command::new("ps")
+        .args(["-ww", "-o", "pid=,stat=,command=", "-p", &list])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut rows = Vec::new();
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid_s), Some(stat)) = (parts.next(), parts.next()) else { continue };
+        let Ok(pid) = pid_s.parse::<u32>() else { continue };
+        rows.push((pid, stat.to_string(), parts.collect::<Vec<_>>().join(" ")));
+    }
+
+    // `ps -p` exits 1 when none of the PIDs exist: that is an empty snapshot, not a failure.
+    if !out.status.success() && rows.is_empty() && out.status.code() != Some(1) {
+        return None;
+    }
+    Some(rows)
+}
+
+/// Returns the subset of `pids` that are live (non-zombie) `sq tunnel _watch` worker processes.
+///
+/// PIDs in `active.json` can outlive their worker (reboot, crash, `kill -9`) and the OS may hand the
+/// same PID to an unrelated process, so a PID only counts as a worker when its command line says so.
+/// Uses a single `ps` call for all PIDs.
+pub fn live_worker_pids<I: IntoIterator<Item = u32>>(pids: I) -> HashSet<u32> {
+    let mut candidates: Vec<u32> = pids.into_iter().filter(|&p| signal_zero_ok(p)).collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates.is_empty() {
+        return HashSet::new();
+    }
+
+    #[cfg(unix)]
+    {
+        match ps_snapshot(&candidates) {
+            Some(rows) => rows
+                .into_iter()
+                .filter(|(pid, stat, cmd)| candidates.contains(pid) && !stat.starts_with('Z') && cmd.contains(WORKER_CMD_MARKER))
+                .map(|(pid, _, _)| pid)
+                .collect(),
+            // `ps` unavailable: best effort with kill(pid, 0) only
+            None => candidates.into_iter().collect(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        candidates.into_iter().collect()
+    }
+}
+
+/// True when `pid` is a live tunnel worker process (see [`live_worker_pids`]).
+pub fn is_worker_alive(pid: u32) -> bool {
+    live_worker_pids([pid]).contains(&pid)
+}
+
+/// Live worker PIDs among the given active records (one `ps` call).
+pub fn live_workers_in(active: &BTreeMap<String, ActiveRecord>) -> HashSet<u32> {
+    live_worker_pids(active.values().map(|r| r.worker_pid))
+}
+
+/// True when `pid` is still a live tunnel child process (`ssh ...` or `docker run ...`) rather than an
+/// unrelated process that reused the PID.
+pub fn is_tunnel_child_alive(pid: u32) -> bool {
+    if !signal_zero_ok(pid) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        match ps_snapshot(&[pid]) {
+            Some(rows) => rows.iter().any(|(p, stat, cmd)| {
+                let program = cmd.split_whitespace().next().unwrap_or("");
+                let base = program.rsplit('/').next().unwrap_or(program);
+                *p == pid && !stat.starts_with('Z') && matches!(base, "ssh" | "docker")
+            }),
+            None => true,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// HOME value for which [`ensure_dirs_and_templates`] already succeeded in this process.
+static DIRS_READY_FOR_HOME: Mutex<Option<String>> = Mutex::new(None);
+
+/// Creates and validates `~/.squirrel/tunnel` (+ templates) once per process instead of on every
+/// config read/write (the TUI and workers read config several times per second).
 pub fn ensure_dirs_and_templates() -> Result<(), String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut ready = DIRS_READY_FOR_HOME.lock().unwrap_or_else(|e| e.into_inner());
+    if ready.as_deref() == Some(home.as_str()) {
+        return Ok(());
+    }
+    ensure_dirs_and_templates_uncached()?;
+    *ready = Some(home);
+    Ok(())
+}
+
+fn ensure_dirs_and_templates_uncached() -> Result<(), String> {
     let home = std::env::var("HOME").map_err(|_| "HOME environment variable is not set".to_string())?;
     let home_path = PathBuf::from(home.trim());
     if home.trim().is_empty() || !home_path.is_absolute() {
@@ -712,13 +807,19 @@ pub fn save_active(records: &BTreeMap<String, ActiveRecord>) -> Result<(), Strin
     })
 }
 
-pub fn get_item_status(id_or_name: &str, active: &BTreeMap<String, ActiveRecord>) -> (TunnelStatus, Option<ActiveRecord>) {
+/// Status of one tunnel item. `live` is the set of live worker PIDs (from [`live_workers_in`]), computed
+/// once by the caller so rendering a list never spawns a process per row.
+pub fn get_item_status(
+    id_or_name: &str,
+    active: &BTreeMap<String, ActiveRecord>,
+    live: &HashSet<u32>,
+) -> (TunnelStatus, Option<ActiveRecord>) {
     let rec = active
         .get(id_or_name)
         .or_else(|| active.values().find(|r| r.id == id_or_name))
         .or_else(|| active.values().find(|r| r.name == id_or_name));
     if let Some(record) = rec {
-        if is_pid_alive(record.worker_pid) { (record.status, Some(record.clone())) } else { (TunnelStatus::Inactive, None) }
+        if live.contains(&record.worker_pid) { (record.status, Some(record.clone())) } else { (TunnelStatus::Inactive, None) }
     } else {
         (TunnelStatus::Inactive, None)
     }
@@ -986,14 +1087,50 @@ mod tests {
             },
         );
 
+        let live: HashSet<u32> = [std::process::id()].into_iter().collect();
+
         // Querying the inactive item that has the same name
-        let (status_direct, _) = get_item_status("db_v2_id_prod_01", &active);
+        let (status_direct, _) = get_item_status("db_v2_id_prod_01", &active, &live);
         assert_eq!(status_direct, TunnelStatus::Inactive, "Item db_v2_id_prod_01 must be inactive");
 
         // Querying the active bastion item
-        let (status_bastion, rec) = get_item_status("db_v2_id_prod_01_bastion", &active);
+        let (status_bastion, rec) = get_item_status("db_v2_id_prod_01_bastion", &active, &live);
         assert_eq!(status_bastion, TunnelStatus::Connected, "Bastion item must be connected");
         assert_eq!(rec.unwrap().id, "db_v2_id_prod_01_bastion");
+
+        // A record whose worker PID is not live is reported as inactive
+        let (status_dead, rec_dead) = get_item_status("db_v2_id_prod_01_bastion", &active, &HashSet::new());
+        assert_eq!(status_dead, TunnelStatus::Inactive);
+        assert!(rec_dead.is_none());
+    }
+
+    #[test]
+    fn test_live_worker_pids_requires_worker_command_line() {
+        // The test binary is alive but is not an `sq tunnel _watch` worker, so it must not count as one
+        // (this is what protects against killing an unrelated process that reused a stale PID).
+        let me = std::process::id();
+        assert!(!live_worker_pids([me]).contains(&me));
+        assert!(!is_worker_alive(me));
+        assert!(!is_worker_alive(0));
+        assert!(!is_worker_alive(1));
+        assert!(!is_worker_alive(u32::MAX));
+        assert!(!is_tunnel_child_alive(me));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_live_worker_pids_accepts_worker_process() {
+        // A process whose command line carries the worker marker is recognised as a live worker.
+        // `; true` keeps sh from exec-ing sleep, so its argv (`sh -c ... sq tunnel _watch fake-id`) stays visible.
+        let mut child =
+            std::process::Command::new("sh").args(["-c", "sleep 5; true", "sq", "tunnel", "_watch", "fake-id"]).spawn().expect("spawn sh");
+        let pid = child.id();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let live = live_worker_pids([pid, std::process::id()]);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(live.contains(&pid), "process with worker command line must be live");
+        assert!(!live.contains(&std::process::id()));
     }
 
     #[test]

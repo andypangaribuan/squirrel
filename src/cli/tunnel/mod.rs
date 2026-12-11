@@ -13,7 +13,7 @@ pub mod tui;
 pub mod worker;
 
 use crate::{color, util};
-use config::{TunnelStatus, get_item_status, load_active, load_items};
+use config::{TunnelStatus, get_item_status, load_items};
 
 pub fn run(args: &[String]) {
     let _ = config::ensure_dirs_and_templates();
@@ -88,7 +88,7 @@ usage: sq tunnel [command] [options]
 }
 
 fn exec_list() {
-    manager::sync_active_records();
+    let (active, live) = manager::sync_active_records();
     let items = match load_items() {
         Ok(it) => it,
         Err(e) => {
@@ -101,8 +101,6 @@ fn exec_list() {
         println!("No tunnels configured. Edit ~/.squirrel/tunnel/items.json to add one.");
         return;
     }
-
-    let active = load_active().unwrap_or_default();
 
     let id_w = items.iter().map(|i| i.item_id().len()).max().unwrap_or(2).max(4);
     let name_w = items.iter().map(|i| i.name.len()).max().unwrap_or(4).max(16);
@@ -129,7 +127,7 @@ fn exec_list() {
     println!("{}", "-".repeat(total_width));
 
     for item in items {
-        let (status, record) = get_item_status(item.item_id(), &active);
+        let (status, record) = get_item_status(item.item_id(), &active, &live);
 
         let (bullet, status_str) = match status {
             TunnelStatus::Inactive => (color::gray("●"), color::gray("inactive")),

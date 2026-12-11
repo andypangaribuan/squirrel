@@ -1300,6 +1300,16 @@ fn is_rebase_in_progress() -> bool {
     false
 }
 
+/// True when `code` appears in `text` as a standalone number, so "HTTP 502" or "error: 502" match but a
+/// SHA, port or host name that merely contains the digits (e.g. `api-5003.local`, `a5003f`) does not.
+fn contains_status_code(text: &str, code: &str) -> bool {
+    text.match_indices(code).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + code.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric()) && !after.is_some_and(|c| c.is_ascii_alphanumeric())
+    })
+}
+
 fn is_transient_git_error(output: &str) -> bool {
     let lower = output.to_lowercase();
     // Permanent errors should never be retried
@@ -1307,8 +1317,9 @@ fn is_transient_git_error(output: &str) -> bool {
         || lower.contains("could not read username")
         || lower.contains("could not read password")
         || lower.contains("permission denied")
-        || lower.contains("401")
-        || lower.contains("403")
+        || contains_status_code(&lower, "401")
+        || contains_status_code(&lower, "403")
+        || lower.contains("certificate")
         || lower.contains("repository not found")
         || lower.contains("non-fast-forward")
         || lower.contains("rejected")
@@ -1327,12 +1338,13 @@ fn is_transient_git_error(output: &str) -> bool {
         || lower.contains("connection refused")
         || lower.contains("early eof")
         || lower.contains("unexpected eof")
-        || lower.contains("tls")
-        || lower.contains("ssl")
-        || lower.contains("500")
-        || lower.contains("502")
-        || lower.contains("503")
-        || lower.contains("504")
+        || lower.contains("tls handshake")
+        || lower.contains("gnutls_handshake")
+        || lower.contains("ssl_read")
+        || lower.contains("ssl_connect")
+        || lower.contains("ssl connect error")
+        || lower.contains("ssl_error_syscall")
+        || ["500", "502", "503", "504"].iter().any(|c| contains_status_code(&lower, c))
         || lower.contains("unable to access")
 }
 
@@ -1759,6 +1771,16 @@ index 1111111,2222222..0000000
         assert!(!is_transient_git_error("remote: Invalid username or token. Authentication failed (401)"));
         assert!(!is_transient_git_error("! [rejected] main -> main (non-fast-forward)"));
         assert!(!is_transient_git_error("remote: error: GH013: Repository rule violations found"));
+        // Status-code digits inside host names, SHAs or paths must not decide the retry
+        assert!(!is_transient_git_error("error: pathspec 'fix-5003' did not match any file(s) known to git"));
+        assert!(!is_transient_git_error("fatal: bad object a5003fe"));
+        assert!(!is_transient_git_error("fatal: 'ssl-config' does not appear to be a git repository"));
+        assert!(is_transient_git_error("error: RPC failed; HTTP 503 curl 22"));
+        // Certificate problems are permanent, even though they come with "unable to access"
+        assert!(!is_transient_git_error("fatal: unable to access 'https://x/y.git/': SSL certificate problem: self-signed certificate"));
+        assert!(is_transient_git_error(
+            "fatal: unable to access 'https://x/y.git/': gnutls_handshake() failed: Error in the pull function."
+        ));
     }
 
     #[test]

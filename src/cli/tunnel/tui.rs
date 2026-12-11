@@ -7,7 +7,7 @@
  * All Rights Reserved.
  */
 
-use super::config::{ActiveRecord, TunnelItem, TunnelStatus, current_timestamp, format_duration, get_item_status, load_active, load_items};
+use super::config::{ActiveRecord, TunnelItem, TunnelStatus, current_timestamp, format_duration, get_item_status, load_items};
 use super::manager;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
@@ -23,7 +23,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph, Row, Table, TableState},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     io::{self, Stdout},
     time::Duration,
 };
@@ -43,6 +43,8 @@ struct ModalState {
 pub struct App {
     items: Vec<TunnelItem>,
     active_records: BTreeMap<String, ActiveRecord>,
+    /// Live worker PIDs, refreshed once per tick so drawing a frame never spawns processes.
+    live_workers: HashSet<u32>,
     table_state: TableState,
     modal: Option<ModalState>,
     status_message: Option<(String, Color)>,
@@ -57,6 +59,7 @@ impl App {
         let mut app = Self {
             items: Vec::new(),
             active_records: BTreeMap::new(),
+            live_workers: HashSet::new(),
             table_state: TableState::default(),
             modal: None,
             status_message: None,
@@ -108,10 +111,9 @@ impl App {
     }
 
     pub fn refresh_active(&mut self) {
-        manager::sync_active_records();
-        if let Ok(records) = load_active() {
-            self.active_records = records;
-        }
+        let (records, live) = manager::sync_active_records();
+        self.active_records = records;
+        self.live_workers = live;
     }
 
     pub fn next_item(&mut self) {
@@ -158,7 +160,7 @@ impl App {
             && let Some(&item_idx) = indices.get(selected)
             && let Some(item) = self.items.get(item_idx)
         {
-            let (status, _) = get_item_status(item.item_id(), &self.active_records);
+            let (status, _) = get_item_status(item.item_id(), &self.active_records, &self.live_workers);
             self.modal = Some(ModalState { item_id: item.item_id().to_string(), status, selected: ModalAction::Execute });
         }
     }
@@ -545,7 +547,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             .iter()
             .map(|&i| {
                 let item = &app.items[i];
-                let (status, maybe_record) = get_item_status(item.item_id(), &app.active_records);
+                let (status, maybe_record) = get_item_status(item.item_id(), &app.active_records, &app.live_workers);
                 if status == TunnelStatus::Connected {
                     format_duration(maybe_record.as_ref().and_then(|r| r.connected_at), now).len()
                 } else {
@@ -560,7 +562,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             .iter()
             .map(|&i| {
                 let item = &app.items[i];
-                let (status, maybe_record) = get_item_status(item.item_id(), &app.active_records);
+                let (status, maybe_record) = get_item_status(item.item_id(), &app.active_records, &app.live_workers);
 
                 // Bullet color based on status:
                 // inactive = gray, connecting = yellow, disconnected = red, connected = green
@@ -672,7 +674,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let selected_item = selected_index.and_then(|sel| filtered_indices.get(sel)).and_then(|&idx| app.items.get(idx));
 
     let detail_lines = if let Some(item) = selected_item {
-        let (status, record) = get_item_status(item.item_id(), &app.active_records);
+        let (status, record) = get_item_status(item.item_id(), &app.active_records, &app.live_workers);
 
         let (status_text, status_color) = match status {
             TunnelStatus::Inactive => ("Inactive", Color::Rgb(128, 128, 128)),
@@ -1143,6 +1145,7 @@ mod tests {
                 is_docker: false,
             },
         );
+        app.live_workers.insert(std::process::id());
         app.items = vec![item];
 
         terminal.draw(|f| ui(f, &mut app)).unwrap();

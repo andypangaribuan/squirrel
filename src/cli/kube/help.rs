@@ -674,6 +674,29 @@ pub(super) fn exec_kube_secret_diff(local_yaml: &str, cli_app_name: &str, cli_na
     }
 }
 
+/// Joins the (indent-stripped) lines of a YAML folded block scalar (`>` / `>-`): line breaks between
+/// ordinary lines become spaces, a blank line becomes a newline, and more-indented lines keep their breaks.
+fn fold_yaml_block(lines: &[&str]) -> String {
+    let mut out = String::new();
+    let mut prev_text = false;
+    for line in lines {
+        if line.is_empty() {
+            out.push('\n');
+            prev_text = false;
+            continue;
+        }
+        let more_indented = line.starts_with(' ') || line.starts_with('\t');
+        if prev_text && !more_indented {
+            out.push(' ');
+        } else if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(line);
+        prev_text = !more_indented;
+    }
+    out
+}
+
 pub(super) fn parse_yaml_secret_map(yaml_content: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let lines: Vec<&str> = yaml_content.lines().collect();
@@ -708,6 +731,7 @@ pub(super) fn parse_yaml_secret_map(yaml_content: &str) -> HashMap<String, Strin
                     if val_str == "|" || val_str == "|-" || val_str == ">" || val_str == ">-" {
                         let key_indent = curr_indent;
                         let strip_trailing_nl = val_str.ends_with('-');
+                        let is_folded = val_str.starts_with('>');
                         i += 1;
                         let mut block_lines = Vec::new();
                         let mut block_indent = None;
@@ -736,7 +760,7 @@ pub(super) fn parse_yaml_secret_map(yaml_content: &str) -> HashMap<String, Strin
                         while block_lines.last().is_some_and(|l| l.is_empty()) {
                             block_lines.pop();
                         }
-                        let mut text = block_lines.join("\n");
+                        let mut text = if is_folded { fold_yaml_block(&block_lines) } else { block_lines.join("\n") };
                         if !strip_trailing_nl && !text.is_empty() {
                             text.push('\n');
                         }
@@ -881,6 +905,15 @@ mod tests {
         assert_eq!(map.get("UTF8_KEY").map(String::as_str), Some("café-🔑"));
         assert_eq!(map.get("BLOCK_KEEP").map(String::as_str), Some("line1-é\nline2\n"));
         assert_eq!(map.get("BLOCK_STRIP").map(String::as_str), Some("exact-no-nl"));
+    }
+
+    #[test]
+    fn test_parse_yaml_secret_map_folded_blocks() {
+        let yaml = "stringData:\n  FOLD: >\n    one\n    two\n\n    three\n  FOLD_STRIP: >-\n    a\n    b\n  FOLD_INDENT: >\n    text\n      kept as is\n    more\n";
+        let map = parse_yaml_secret_map(yaml);
+        assert_eq!(map.get("FOLD").map(String::as_str), Some("one two\nthree\n"));
+        assert_eq!(map.get("FOLD_STRIP").map(String::as_str), Some("a b"));
+        assert_eq!(map.get("FOLD_INDENT").map(String::as_str), Some("text\n  kept as is\nmore\n"));
     }
 
     #[test]

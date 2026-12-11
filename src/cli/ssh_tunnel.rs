@@ -857,8 +857,10 @@ fn terminate_pid_on_port(pid: u32, port: u16) -> Result<(), String> {
         return Ok(());
     }
 
+    // Wait for the process to exit with cheap kill(pid, 0) checks; the slow lsof/ss port lookup only runs
+    // once, below, before escalating (running it every 50ms made this "1.5s" loop take several seconds).
     for _ in 0..30 {
-        if !is_pid_alive(pid) || !find_port_processes(port).iter().any(|p| p.pid == pid) {
+        if !is_pid_alive(pid) {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(50));

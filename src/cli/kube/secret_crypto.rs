@@ -261,7 +261,16 @@ pub fn toggle_encrypt_decrypt_file(file_path: &str) -> Result<String, String> {
         return Err(format!("Refusing to operate on symlink '{}'", file_path));
     }
 
-    let content = fs::read_to_string(path).map_err(|e| format!("failed to read file: {}", e))?;
+    let mut content = fs::read_to_string(path).map_err(|e| format!("failed to read file: {}", e))?;
+
+    // A file that carries the SQUIRREL header but fails validation is a corrupted/tampered encrypted file,
+    // not plaintext: report it instead of wrapping the broken ciphertext in a second encryption layer.
+    if content.trim_start().starts_with(ENCRYPTED_HEADER_PREFIX)
+        && let Err(e) = validate_encrypted_envelope(&content)
+    {
+        return Err(format!("'{}' has an encrypted header but is corrupted ({}); refusing to re-encrypt it", file_path, e));
+    }
+
     if is_encrypted(&content) {
         let file_name = path.file_name().map_or(".secret.yml", |n| n.to_str().unwrap_or(".secret.yml"));
         let mut decrypted = prompt_and_decrypt(&content, file_name);
@@ -270,9 +279,16 @@ pub fn toggle_encrypt_decrypt_file(file_path: &str) -> Result<String, String> {
         write_res.map_err(|e| format!("failed to write file: {}", e))?;
         Ok(format!("successfully decrypted: {}", file_path))
     } else {
-        let mut password = read_password_confirmed("password to encrypt: ", "confirm password: ")?;
+        let mut password = match read_password_confirmed("password to encrypt: ", "confirm password: ") {
+            Ok(p) => p,
+            Err(e) => {
+                zeroize_string(&mut content);
+                return Err(e);
+            }
+        };
         let enc_res = encrypt_text(&content, &password);
         zeroize_string(&mut password);
+        zeroize_string(&mut content);
         let encrypted = enc_res?;
         atomic_write_file(path, encrypted.as_bytes(), Some(0o644)).map_err(|e| format!("failed to write file: {}", e))?;
         Ok(format!("successfully encrypted: {}", file_path))
@@ -322,6 +338,25 @@ mod tests {
         let forged = format!("{}{}:{}:{}\n", ENCRYPTED_HEADER_PREFIX, short_salt, nonce, ct);
         assert!(!is_encrypted(&forged));
         assert!(decrypt_text(&forged, "pw").is_err());
+    }
+
+    #[test]
+    fn test_toggle_refuses_to_reencrypt_corrupted_file() {
+        let dir = std::env::temp_dir().join(format!("sq_toggle_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(".secret.yml");
+
+        // Valid envelope followed by an extra plaintext line: header present, validation fails
+        let valid = encrypt_text("DB_PASS: x\n", "pw").unwrap();
+        let corrupted = format!("{}EXTRA: line\n", valid);
+        fs::write(&file, &corrupted).unwrap();
+
+        let res = toggle_encrypt_decrypt_file(file.to_str().unwrap());
+        assert!(res.is_err(), "corrupted encrypted file must be reported, not re-encrypted");
+        assert!(res.unwrap_err().contains("corrupted"));
+        assert_eq!(fs::read_to_string(&file).unwrap(), corrupted, "file must be left untouched");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

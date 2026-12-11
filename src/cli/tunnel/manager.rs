@@ -8,10 +8,11 @@
  */
 
 use super::config::{
-    ActiveRecord, TunnelItem, TunnelStatus, current_timestamp, is_pid_alive, load_active, load_items, modify_active, safe_name_for_id,
-    validate_signal_pid,
+    ActiveRecord, TunnelItem, TunnelStatus, current_timestamp, is_tunnel_child_alive, is_worker_alive, live_workers_in, load_active,
+    load_items, modify_active, safe_name_for_id, validate_signal_pid,
 };
 use std::{
+    collections::{BTreeMap, HashSet},
     process::{Command, Stdio},
     thread,
     time::Duration,
@@ -33,56 +34,51 @@ pub fn start_tunnel(item: &TunnelItem) -> Result<(), String> {
     let item_id = item.item_id();
     reap_zombies();
 
-    // Check if already running
-    let active = load_active().unwrap_or_default();
-    let running_record = active
-        .get(item_id)
-        .or_else(|| active.values().find(|r| r.id == item_id))
-        .or_else(|| if item.id.is_none() { active.values().find(|r| r.name == item.name) } else { None });
-    if let Some(record) = running_record
-        && is_pid_alive(record.worker_pid)
-    {
-        return Ok(());
-    }
-
     let exe = std::env::current_exe().map_err(|e| format!("Failed to find current executable: {}", e))?;
 
-    let mut cmd = Command::new(exe);
-    cmd.arg("tunnel").arg("_watch").arg(item_id).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
-    let child = cmd.spawn().map_err(|e| format!("Failed to spawn tunnel worker: {}", e))?;
-    let worker_pid = child.id();
-
-    let entry = ActiveRecord {
-        id: item_id.to_string(),
-        name: item.name.clone(),
-        worker_pid,
-        tunnel_pid: None,
-        is_docker: item.is_docker(),
-        status: TunnelStatus::Connecting,
-        updated_at: current_timestamp(),
-        connected_at: None,
-        last_error: None,
-        retry_count: 0,
-    };
-
-    let _ = modify_active(|records| {
-        // Do not overwrite if the worker already updated its own record (e.g. Connected + tunnel_pid)
-        if let Some(existing) = records.get(item_id)
-            && existing.worker_pid == worker_pid
+    // Check, spawn and record under ONE exclusive lock on active.json, so two quick starts (double Enter in
+    // the TUI, or `sq tunnel start` from two terminals) cannot both launch a worker for the same tunnel.
+    // The new worker's own first status write simply waits for this lock to be released.
+    modify_active(|records| -> Result<(), String> {
+        let running_record = records
+            .get(item_id)
+            .or_else(|| records.values().find(|r| r.id == item_id))
+            .or_else(|| if item.id.is_none() { records.values().find(|r| r.name == item.name) } else { None });
+        if let Some(record) = running_record
+            && is_worker_alive(record.worker_pid)
         {
-            return;
+            return Ok(());
         }
-        records.insert(item_id.to_string(), entry);
-    });
 
-    Ok(())
+        let mut cmd = Command::new(&exe);
+        cmd.arg("tunnel").arg("_watch").arg(item_id).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let child = cmd.spawn().map_err(|e| format!("Failed to spawn tunnel worker: {}", e))?;
+        let worker_pid = child.id();
+
+        records.insert(
+            item_id.to_string(),
+            ActiveRecord {
+                id: item_id.to_string(),
+                name: item.name.clone(),
+                worker_pid,
+                tunnel_pid: None,
+                is_docker: item.is_docker(),
+                status: TunnelStatus::Connecting,
+                updated_at: current_timestamp(),
+                connected_at: None,
+                last_error: None,
+                retry_count: 0,
+            },
+        );
+        Ok(())
+    })?
 }
 
 pub fn stop_tunnel(tunnel_id_or_name: &str) -> Result<bool, String> {
@@ -108,10 +104,12 @@ pub fn stop_tunnel(tunnel_id_or_name: &str) -> Result<bool, String> {
 
     let my_pid = std::process::id();
 
-    // Stop worker process and its process group safely (never pass <= 1 or negative-wrapped PID to kill!)
+    // Stop worker process and its process group safely (never pass <= 1 or negative-wrapped PID to kill!).
+    // is_worker_alive() also confirms the PID still belongs to an `sq tunnel _watch` worker: a stale record
+    // whose PID was reused by an unrelated process must never get that process (or its group) killed.
     if record.worker_pid != my_pid
         && let Some(raw_pid) = validate_signal_pid(record.worker_pid)
-        && is_pid_alive(record.worker_pid)
+        && is_worker_alive(record.worker_pid)
     {
         unsafe {
             libc::kill(-raw_pid, libc::SIGTERM);
@@ -120,13 +118,13 @@ pub fn stop_tunnel(tunnel_id_or_name: &str) -> Result<bool, String> {
 
         for _ in 0..10 {
             reap_zombies();
-            if !is_pid_alive(record.worker_pid) {
+            if !is_worker_alive(record.worker_pid) {
                 break;
             }
             thread::sleep(Duration::from_millis(50));
         }
 
-        if is_pid_alive(record.worker_pid) {
+        if is_worker_alive(record.worker_pid) {
             unsafe {
                 libc::kill(-raw_pid, libc::SIGKILL);
                 libc::kill(raw_pid, libc::SIGKILL);
@@ -140,13 +138,13 @@ pub fn stop_tunnel(tunnel_id_or_name: &str) -> Result<bool, String> {
     if let Some(tunnel_pid) = record.tunnel_pid
         && tunnel_pid != my_pid
         && let Some(raw_tpid) = validate_signal_pid(tunnel_pid)
-        && is_pid_alive(tunnel_pid)
+        && is_tunnel_child_alive(tunnel_pid)
     {
         unsafe {
             libc::kill(raw_tpid, libc::SIGTERM);
         }
         thread::sleep(Duration::from_millis(50));
-        if is_pid_alive(tunnel_pid) {
+        if is_tunnel_child_alive(tunnel_pid) {
             unsafe {
                 libc::kill(raw_tpid, libc::SIGKILL);
             }
@@ -171,18 +169,31 @@ pub fn stop_tunnel(tunnel_id_or_name: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-pub fn sync_active_records() {
+/// Drops records whose worker is gone and returns the remaining records plus the set of live worker PIDs
+/// (pass it to `get_item_status`). Liveness is checked with one `ps` call for all records, the records are
+/// read under a shared lock, and the exclusive lock is only taken when something actually has to be removed.
+pub fn sync_active_records() -> (BTreeMap<String, ActiveRecord>, HashSet<u32>) {
     reap_zombies();
-    let _ = modify_active(|active| {
-        let keys: Vec<String> = active.keys().cloned().collect();
-        for key in keys {
-            if let Some(rec) = active.get(&key)
-                && !is_pid_alive(rec.worker_pid)
-            {
-                active.remove(&key);
+    let mut active = load_active().unwrap_or_default();
+    let live = live_workers_in(&active);
+
+    let dead: Vec<(String, u32)> =
+        active.iter().filter(|(_, r)| !live.contains(&r.worker_pid)).map(|(k, r)| (k.clone(), r.worker_pid)).collect();
+    if !dead.is_empty() {
+        let _ = modify_active(|records| {
+            for (key, pid) in &dead {
+                // Only remove it if the record still belongs to the dead worker (a new one may have replaced it)
+                if records.get(key).is_some_and(|r| r.worker_pid == *pid) {
+                    records.remove(key);
+                }
             }
+        });
+        for (key, _) in &dead {
+            active.remove(key);
         }
-    });
+    }
+
+    (active, live)
 }
 
 pub fn stop_all_tunnels() -> Result<usize, String> {
@@ -314,8 +325,8 @@ mod tests {
         assert_eq!(validate_signal_pid(u32::MAX), None);
         assert_eq!(validate_signal_pid(0x8000_0000), None);
         assert_eq!(validate_signal_pid(4242), Some(4242));
-        assert!(!is_pid_alive(0));
-        assert!(!is_pid_alive(1));
-        assert!(!is_pid_alive(u32::MAX));
+        assert!(!is_worker_alive(0));
+        assert!(!is_worker_alive(1));
+        assert!(!is_worker_alive(u32::MAX));
     }
 }

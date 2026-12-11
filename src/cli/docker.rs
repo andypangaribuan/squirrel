@@ -7,6 +7,7 @@
  * All Rights Reserved.
  */
 
+use crate::cli::git_account;
 use crate::cli::kube::secret_crypto;
 use crate::color;
 use crate::util;
@@ -61,6 +62,7 @@ pub fn run(args: &[String]) {
         "compose" => exec_docker_compose(&args[1..]),
         "images" => exec_docker_images(&args[1..]),
         "ps" => exec_docker_ps(&args[1..]),
+        "push" => exec_docker_push(&args[1..]),
         "--help" | "-h" | "help" => print_help(),
         unknown => {
             eprintln!("Unknown docker command: {}", unknown);
@@ -80,7 +82,8 @@ usage: sq docker
 {commands}
   ps        list container               opt: -c/--compact
   images    list/export/import image     opt: -c/--contains, -gze
-  compose   execute docker compose cli   opt: ps, -c/--compact (uses -a)"#
+  compose   execute docker compose cli   opt: ps, -c/--compact (uses -a)
+  push      push image with single-use sq git account auth (e.g. ghcr.io)"#
     ));
 }
 
@@ -642,13 +645,17 @@ fn export_encrypted_image(image: &str, out_path: &Path) {
         let mut writer = BufWriter::with_capacity(128 * 1024, out_file);
         let res = encrypt_stream(&mut gzip_stdout, &mut writer, &password, Some(&cancel));
         secret_crypto::zeroize_string(&mut password);
-        // Drop gzip_stdout and writer here BEFORE waiting on child processes to prevent deadlocks
-        if res.is_ok()
-            && let Ok(inner_file) = writer.into_inner()
-        {
-            let _ = inner_file.sync_all();
+        // Drop gzip_stdout and writer here BEFORE waiting on child processes to prevent deadlocks.
+        // A failed final flush or fsync means the archive on disk may be incomplete: fail the export.
+        match res {
+            Ok(n) => match writer.into_inner() {
+                Ok(inner_file) => {
+                    inner_file.sync_all().map(|_| n).map_err(|e| GzeError::Io(format!("Failed to sync archive to disk: {}", e)))
+                }
+                Err(e) => Err(GzeError::Io(format!("Failed to flush archive: {}", e.error()))),
+            },
+            Err(e) => Err(e),
         }
-        res
     };
 
     if enc_result.is_err() {
@@ -1087,6 +1094,495 @@ fn parse_port_range(s: &str) -> Option<(u32, u32)> {
     None
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedDockerPushArgs {
+    image: String,
+    account_flag: Option<String>,
+    force_choose: bool,
+    registry_override: Option<String>,
+    all_tags: bool,
+    docker_args: Vec<String>,
+}
+
+fn docker_push_flag_takes_value(flag: &str) -> bool {
+    matches!(flag, "--platform")
+}
+
+fn parse_docker_push_args(args: &[String]) -> Result<ParsedDockerPushArgs, String> {
+    let mut account_flag: Option<String> = None;
+    let mut force_choose = false;
+    let mut registry_override: Option<String> = None;
+    let mut all_tags = false;
+    let mut docker_args: Vec<String> = Vec::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut after_double_dash = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if after_double_dash {
+            positional.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-a" || arg == "--account" {
+            if i + 1 >= args.len() {
+                return Err(format!("{} requires an account name", arg));
+            }
+            account_flag = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--account=") {
+            if val.is_empty() {
+                return Err("--account requires an account name".to_string());
+            }
+            account_flag = Some(val.to_string());
+            i += 1;
+        } else if arg == "-c" || arg == "--choose" {
+            force_choose = true;
+            i += 1;
+        } else if arg == "-r" || arg == "--registry" {
+            if i + 1 >= args.len() {
+                return Err(format!("{} requires a registry host", arg));
+            }
+            registry_override = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--registry=") {
+            if val.is_empty() {
+                return Err("--registry requires a registry host".to_string());
+            }
+            registry_override = Some(val.to_string());
+            i += 1;
+        } else if arg == "--all-tags" {
+            all_tags = true;
+            docker_args.push(arg.clone());
+            i += 1;
+        } else if arg.starts_with('-') {
+            docker_args.push(arg.clone());
+            if docker_push_flag_takes_value(arg) {
+                if i + 1 >= args.len() {
+                    return Err(format!("{} requires a value", arg));
+                }
+                docker_args.push(args[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else {
+            positional.push(arg.clone());
+            i += 1;
+        }
+    }
+
+    let image = positional.first().cloned().ok_or_else(|| "image name is required (e.g. ghcr.io/user/app:1.0.0)".to_string())?;
+    if positional.len() > 1 {
+        return Err(format!("unexpected extra argument: {}", positional[1]));
+    }
+    if image.is_empty() || image.starts_with('-') || image.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("invalid docker image reference '{}'", image));
+    }
+
+    Ok(ParsedDockerPushArgs { image, account_flag, force_choose, registry_override, all_tags, docker_args })
+}
+
+fn extract_docker_registry(image: &str) -> String {
+    let without_digest = image.split('@').next().unwrap_or(image);
+    if let Some((first, _rest)) = without_digest.split_once('/')
+        && (first.contains('.') || first.contains(':') || first.eq_ignore_ascii_case("localhost"))
+    {
+        return first.to_string();
+    }
+    "docker.io".to_string()
+}
+
+fn is_valid_registry_host(registry: &str) -> bool {
+    !registry.is_empty()
+        && !registry.starts_with('-')
+        && !registry.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '\\'))
+}
+
+fn resolve_docker_host() -> Option<String> {
+    if let Ok(host) = std::env::var("DOCKER_HOST")
+        && !host.trim().is_empty()
+    {
+        return Some(host.trim().to_string());
+    }
+
+    let out = Command::new("docker")
+        .args(["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+
+    if out.status.success() {
+        let host = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !host.is_empty() {
+            return Some(host);
+        }
+    }
+    None
+}
+
+fn secure_wipe_file(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+    {
+        let len = meta.len() as usize;
+        if len > 0
+            && let Ok(mut f) = OpenOptions::new().write(true).open(path)
+        {
+            let zeros = vec![0u8; len.min(64 * 1024)];
+            let mut remaining = len;
+            while remaining > 0 {
+                let chunk = remaining.min(zeros.len());
+                if f.write_all(&zeros[..chunk]).is_err() {
+                    break;
+                }
+                remaining -= chunk;
+            }
+            let _ = f.sync_all();
+        }
+        let _ = fs::remove_file(path);
+    }
+}
+
+struct EphemeralDockerConfigGuard {
+    dir: PathBuf,
+    registry: String,
+    docker_host: Option<String>,
+    cleaned: bool,
+}
+
+impl EphemeralDockerConfigGuard {
+    fn create(registry: String, docker_host: Option<String>) -> Result<Self, String> {
+        let base = std::env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .filter(|s| !s.is_empty() && Path::new(s).is_absolute())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var("TMPDIR").ok().filter(|s| !s.is_empty() && Path::new(s).is_absolute()).map(PathBuf::from))
+            .unwrap_or_else(std::env::temp_dir);
+
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let mut rand_bytes = [0u8; 8];
+            OsRng.fill_bytes(&mut rand_bytes);
+            let hex: String = rand_bytes.iter().map(|b| format!("{:02x}", b)).collect();
+            let candidate = base.join(format!("sq-docker-auth-{}-{}", pid, hex));
+
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
+                    }
+                    return Ok(Self { dir: candidate, registry, docker_host, cleaned: false });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Failed to create temporary Docker auth directory in '{}': {}", base.display(), e)),
+            }
+        }
+
+        Err("Failed to allocate unique temporary Docker auth directory".to_string())
+    }
+
+    fn apply_env(&self, cmd: &mut Command) {
+        cmd.env("DOCKER_CONFIG", &self.dir);
+        if let Some(ref host) = self.docker_host {
+            cmd.env("DOCKER_HOST", host);
+        }
+    }
+
+    fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+
+        // Belt-and-suspenders logout inside the ephemeral config dir (never touches ~/.docker/config.json)
+        let mut logout = Command::new("docker");
+        self.apply_env(&mut logout);
+        let _ = logout.args(["logout", &self.registry]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+
+        // Zero-overwrite ephemeral config.json before unlinking and deleting the temporary directory
+        secure_wipe_file(&self.dir.join("config.json"));
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Drop for EphemeralDockerConfigGuard {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+#[cfg(unix)]
+fn setup_interrupt_handler(interrupted: Arc<AtomicBool>) -> Option<signal_hook::iterator::Handle> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    use signal_hook::iterator::Signals;
+    let Ok(mut signals) = Signals::new([SIGINT, SIGTERM, SIGHUP]) else {
+        return None;
+    };
+    let handle = signals.handle();
+    thread::spawn(move || {
+        if signals.forever().next().is_some() {
+            interrupted.store(true, Ordering::SeqCst);
+        }
+    });
+    Some(handle)
+}
+
+#[cfg(not(unix))]
+fn setup_interrupt_handler(_interrupted: Arc<AtomicBool>) -> Option<()> {
+    None
+}
+
+fn print_push_help() {
+    let arguments = color::bold_green("arguments:");
+    let options = color::bold_green("options:");
+    util::print(format!(
+        r#"
+info : push a docker image using single-use authentication from 'sq git account' (removed immediately after push)
+usage: sq docker push <image> [options] [extra docker push args...]
+
+{arguments}
+  image             full image reference (e.g. ghcr.io/andypangaribuan/clog:3.0.9)
+
+{options}
+  -a, --account     [+name] use specific sq git account directly without fzf
+  -c, --choose      force interactive fzf account picker even if repo has a saved account
+  -r, --registry    [+host] override registry host (default: inferred from image, e.g. ghcr.io)
+  --all-tags        push all tags of the image repository
+  -h, --help        show this help message"#
+    ));
+}
+
+pub fn exec_docker_push(args: &[String]) {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        print_push_help();
+        return;
+    }
+
+    let parsed = match parse_docker_push_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&format!("Error: {}", e)));
+            print_push_help();
+            std::process::exit(1);
+        }
+    };
+
+    let registry = parsed.registry_override.clone().unwrap_or_else(|| extract_docker_registry(&parsed.image));
+    if !is_valid_registry_host(&registry) {
+        eprintln!("{}", color::bold_red(&format!("Error: invalid registry host '{}'", registry)));
+        std::process::exit(1);
+    }
+
+    // Verify local image exists before prompting for encryption key (skip when pushing --all-tags)
+    if !parsed.all_tags {
+        let inspect = Command::new("docker")
+            .args(["image", "inspect", &parsed.image])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output();
+        match inspect {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let err = String::from_utf8_lossy(&o.stderr);
+                let msg = err.trim();
+                if msg.is_empty() {
+                    eprintln!("{}", color::bold_red(&format!("Error: local docker image '{}' not found", parsed.image)));
+                } else {
+                    eprintln!("{}", color::bold_red(msg));
+                }
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("{}", color::bold_red(&format!("Error running docker: {}", e)));
+                std::process::exit(1);
+            }
+        }
+    }
+
+    let docker_host = resolve_docker_host();
+
+    let unlocked = match git_account::select_and_unlock_account(
+        parsed.account_flag.as_deref(),
+        parsed.force_choose,
+        "docker push account: ",
+        &registry,
+    ) {
+        Some(acc) => acc,
+        None => return,
+    };
+
+    // Catch Ctrl+C / SIGTERM / SIGHUP BEFORE the ephemeral auth dir exists: a signal with the default action
+    // would kill sq without running the guard's cleanup and leave config.json (with the PAT) on disk.
+    // Installed after the account unlock so Ctrl+C at the key prompt still cancels normally.
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let signal_handle = setup_interrupt_handler(Arc::clone(&interrupted));
+
+    let mut auth_guard = match EphemeralDockerConfigGuard::create(registry.clone(), docker_host) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("{}", color::bold_red(&e));
+            std::process::exit(1);
+        }
+    };
+
+    // Authenticate into the isolated ephemeral DOCKER_CONFIG directory (never touches ~/.docker/config.json or OS keychain)
+    let mut login_cmd = Command::new("docker");
+    auth_guard.apply_env(&mut login_cmd);
+    login_cmd
+        .args(["login", "--username", &unlocked.username, "--password-stdin", &registry])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut login_child = match login_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            auth_guard.cleanup();
+            eprintln!("{}", color::bold_red(&format!("Error spawning docker login: {}", e)));
+            std::process::exit(1);
+        }
+    };
+
+    if let Some(mut stdin) = login_child.stdin.take() {
+        let mut payload = format!("{}\n", unlocked.token);
+        let _ = stdin.write_all(payload.as_bytes());
+        secret_crypto::zeroize_string(&mut payload);
+    }
+
+    let login_out = match login_child.wait_with_output() {
+        Ok(o) => o,
+        Err(e) => {
+            auth_guard.cleanup();
+            eprintln!("{}", color::bold_red(&format!("Error waiting for docker login: {}", e)));
+            std::process::exit(1);
+        }
+    };
+
+    let login_username = unlocked.username.clone();
+    let login_account_name = unlocked.name.clone();
+    if !login_out.status.success() {
+        let raw_err = String::from_utf8_lossy(&login_out.stderr);
+        let raw_out = String::from_utf8_lossy(&login_out.stdout);
+        let msg = if !raw_err.trim().is_empty() { raw_err.trim() } else { raw_out.trim() };
+        let safe_msg = git_account::redact_secret(msg, &unlocked.token);
+        drop(unlocked);
+        auth_guard.cleanup();
+        eprintln!("{}", color::bold_red(&format!("✗ docker login to '{}' failed: {}", registry, safe_msg)));
+        if registry.eq_ignore_ascii_case("ghcr.io") {
+            eprintln!("{}", color::yellow("Tip: ensure your PAT has the 'write:packages' scope (update it via 'sq git edit')."));
+        }
+        std::process::exit(login_out.status.code().unwrap_or(1));
+    }
+
+    // Zeroize decrypted PAT from memory immediately after ephemeral login succeeds
+    drop(unlocked);
+
+    println!(
+        "{} {} {}",
+        color::bold_green("✓ authenticated:"),
+        color::cyan(&format!("{} ({})", registry, login_username)),
+        color::gray(&format!("[account: {}, single-use ephemeral session]", login_account_name))
+    );
+
+    if interrupted.load(Ordering::SeqCst) {
+        if let Some(h) = signal_handle {
+            h.close();
+        }
+        auth_guard.cleanup();
+        eprintln!("{}", color::yellow("cancelled"));
+        std::process::exit(130);
+    }
+
+    let mut push_cmd = Command::new("docker");
+    auth_guard.apply_env(&mut push_cmd);
+    push_cmd
+        .arg("push")
+        .args(&parsed.docker_args)
+        .arg(&parsed.image)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    let mut push_child = match push_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(h) = signal_handle {
+                h.close();
+            }
+            auth_guard.cleanup();
+            eprintln!("{}", color::bold_red(&format!("Error spawning docker push: {}", e)));
+            std::process::exit(1);
+        }
+    };
+
+    let exit_code = loop {
+        if interrupted.load(Ordering::SeqCst) {
+            #[cfg(unix)]
+            if let Ok(raw_pid) = i32::try_from(push_child.id())
+                && raw_pid > 1
+            {
+                unsafe {
+                    libc::kill(raw_pid, libc::SIGTERM);
+                }
+            }
+            for _ in 0..10 {
+                if let Ok(Some(_)) = push_child.try_wait() {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(50));
+            }
+            kill_and_reap(&mut push_child);
+            break 130;
+        }
+
+        match push_child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(1),
+            Ok(None) => thread::sleep(std::time::Duration::from_millis(50)),
+            Err(e) => {
+                eprintln!("{}", color::bold_red(&format!("Error monitoring docker push: {}", e)));
+                kill_and_reap(&mut push_child);
+                break 1;
+            }
+        }
+    };
+
+    if let Some(h) = signal_handle {
+        h.close();
+    }
+
+    auth_guard.cleanup();
+    println!("{} {}", color::green("✓ removed single-use docker authentication for:"), color::cyan(&registry));
+
+    if exit_code != 0 {
+        if exit_code != 130 && registry.eq_ignore_ascii_case("ghcr.io") {
+            eprintln!(
+                "{}",
+                color::yellow("Tip: if ghcr.io returned unauthorized/denied, verify your PAT includes 'write:packages' ('sq git edit').")
+            );
+        }
+        std::process::exit(exit_code);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1160,5 +1656,61 @@ mod tests {
         let mut trunc_rdr = truncated;
         let init_t = open_and_verify_gze(&mut trunc_rdr, "secret-pass").expect("chunk 0 valid");
         assert!(verify_remaining_chunks(&mut trunc_rdr, &init_t).is_err());
+    }
+
+    #[test]
+    fn test_parse_docker_push_args_and_registry_extraction() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let parsed =
+            parse_docker_push_args(&to_vec(&["ghcr.io/andypangaribuan/clog:3.0.9", "-a", "github-x", "--platform", "linux/amd64"]))
+                .unwrap();
+        assert_eq!(parsed.image, "ghcr.io/andypangaribuan/clog:3.0.9");
+        assert_eq!(parsed.account_flag.as_deref(), Some("github-x"));
+        assert!(!parsed.force_choose);
+        assert!(!parsed.all_tags);
+        assert_eq!(parsed.docker_args, vec!["--platform", "linux/amd64"]);
+
+        let all_tags = parse_docker_push_args(&to_vec(&["--all-tags", "-c", "ghcr.io/andypangaribuan/clog"])).unwrap();
+        assert!(all_tags.all_tags);
+        assert!(all_tags.force_choose);
+        assert_eq!(all_tags.image, "ghcr.io/andypangaribuan/clog");
+
+        assert!(parse_docker_push_args(&to_vec(&["-a"])).is_err());
+        assert!(parse_docker_push_args(&to_vec(&["-r"])).is_err());
+        assert!(parse_docker_push_args(&to_vec(&["--platform"])).is_err());
+        assert!(parse_docker_push_args(&to_vec(&["ghcr.io/a/b:1", "extra"])).is_err());
+
+        assert_eq!(extract_docker_registry("ghcr.io/andypangaribuan/clog:3.0.9"), "ghcr.io");
+        assert_eq!(extract_docker_registry("registry.gitlab.com/org/app@sha256:deadbeef"), "registry.gitlab.com");
+        assert_eq!(extract_docker_registry("localhost:5000/my-app:1.0"), "localhost:5000");
+        assert_eq!(extract_docker_registry("andypangaribuan/clog:3.0.9"), "docker.io");
+        assert_eq!(extract_docker_registry("nginx:alpine"), "docker.io");
+
+        assert!(is_valid_registry_host("ghcr.io"));
+        assert!(is_valid_registry_host("localhost:5000"));
+        assert!(!is_valid_registry_host("-evil"));
+        assert!(!is_valid_registry_host("ghcr.io/path"));
+        assert!(!is_valid_registry_host("ghcr.io\n"));
+    }
+
+    #[test]
+    fn test_ephemeral_docker_config_guard_creates_0700_and_wipes_on_cleanup() {
+        let mut guard = EphemeralDockerConfigGuard::create("ghcr.io".to_string(), None).expect("failed to create guard");
+        let dir = guard.dir.clone();
+        let cfg = dir.join("config.json");
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        fs::write(&cfg, r#"{"auths":{"ghcr.io":{"auth":"c2VjcmV0"}}}"#).unwrap();
+        assert!(cfg.is_file());
+
+        guard.cleanup();
+        assert!(!cfg.exists(), "ephemeral config.json must be wiped on cleanup");
+        assert!(!dir.exists(), "ephemeral DOCKER_CONFIG dir must be removed on cleanup");
     }
 }

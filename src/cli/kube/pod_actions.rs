@@ -41,7 +41,7 @@ pub(super) fn cli_kube_action_pods(
         }
 
         "watch" => {
-            let mut inner_parts = vec!["sq".to_string(), "kube".to_string(), "pods".to_string()];
+            let mut inner_parts = vec![util::current_sq_bin(), "kube".to_string(), "pods".to_string()];
             if !namespace.is_empty() {
                 inner_parts.push("-n".to_string());
                 inner_parts.push(util::shell_single_quote(namespace));
@@ -88,25 +88,16 @@ pub(super) fn cli_kube_action_pods(
             let pod_name = get_target_pod_name(namespace, app_name, pod_arg, cloud_sdk_container);
             if !pod_name.is_empty() {
                 super::help::validate_kube_ident("pod name", &pod_name);
-                let mut shell = "sh";
                 let ns_flag = if namespace.is_empty() { String::new() } else { format!(" -n {}", util::shell_single_quote(namespace)) };
-                let check_bash = format!(
-                    "kubectl exec {} -c {}{} -- bash -c exit",
-                    util::shell_single_quote(&pod_name),
-                    util::shell_single_quote(app_name),
-                    ns_flag
-                );
-                let (err, _) = util::exec_kube(&check_bash, cloud_sdk_container, false, false);
-                if !err {
-                    shell = "bash";
-                }
-
+                // One round trip: the pod picks bash when it has it, sh otherwise
+                // (previously a separate `kubectl exec ... -- bash -c exit` probe ran first).
+                let shell_pick = "command -v bash >/dev/null 2>&1 && exec bash || exec sh";
                 let exec_cmd = format!(
-                    "kubectl exec -it {} -c {}{} -- {}",
+                    "kubectl exec -it {} -c {}{} -- sh -c {}",
                     util::shell_single_quote(&pod_name),
                     util::shell_single_quote(app_name),
                     ns_flag,
-                    shell
+                    util::shell_single_quote(shell_pick)
                 );
                 util::exec_kube_tty(&exec_cmd, cloud_sdk_container, false);
             }
@@ -190,7 +181,8 @@ pub(super) fn cli_kube_action_pods(
         "events" => {
             let is_watch = args.iter().any(|a| a == "--watch");
             if is_watch {
-                let mut sq_cmd = format!("unbuffer sq kube action --app {} --yml dep", util::shell_single_quote(app_name));
+                let mut sq_cmd =
+                    format!("unbuffer {} kube action --app {} --yml dep", util::current_sq_bin(), util::shell_single_quote(app_name));
                 if !namespace.is_empty() {
                     sq_cmd.push_str(&format!(" --namespace {}", util::shell_single_quote(namespace)));
                 }

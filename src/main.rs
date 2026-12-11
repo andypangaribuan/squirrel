@@ -14,7 +14,7 @@ mod util;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-const VERSION: &str = "2.1.22";
+const VERSION: &str = "2.1.23";
 
 const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ("git", &[("git", "interactive git workflow (-z/-d/-s/-p/-r/-b/-l) & encrypted PAT manager")]),
@@ -29,7 +29,7 @@ const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "containers & kubernetes",
         &[
-            ("docker", "formatted docker ps, images & compose cli"),
+            ("docker", "formatted docker ps, images, compose & single-use ghcr push"),
             ("kube", "kubernetes pods viewer, templating, secret diff & ops"),
             ("y-secret", "scan & encrypt unencrypted .secret.yml files"),
         ],

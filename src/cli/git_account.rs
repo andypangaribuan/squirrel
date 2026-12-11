@@ -19,6 +19,87 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const CREDENTIAL_CACHE_TIMEOUT_SECS: u64 = 3600; // 1 hour RAM-only cache
 const MAX_KEY_ATTEMPTS: usize = 3;
+/// `git config` value pattern (extended regex) matching the unscoped `credential.helper` values that older
+/// sq versions wrote: the empty reset entry, the sq-owned credential-cache socket, and the sq helper itself.
+const LEGACY_SQ_HELPER_VALUE_PATTERN: &str = r"^$|git account _credential|git-account/\.cache/|/sq-gc";
+
+pub struct UnlockedGitAccount {
+    pub name: String,
+    pub username: String,
+    pub token: String,
+}
+
+impl Drop for UnlockedGitAccount {
+    fn drop(&mut self) {
+        secret_crypto::zeroize_string(&mut self.token);
+    }
+}
+
+pub fn select_and_unlock_account(
+    account_flag: Option<&str>,
+    force_choose: bool,
+    prompt_label: &str,
+    target_desc: &str,
+) -> Option<UnlockedGitAccount> {
+    if let Err(e) = accounts_dir() {
+        eprintln!("{}", color::bold_red(&e));
+        std::process::exit(1);
+    }
+
+    let accounts = load_all_accounts();
+    if accounts.is_empty() {
+        eprintln!("{}", color::yellow("No git accounts found. Run 'sq git account add' first."));
+        std::process::exit(1);
+    }
+
+    let saved_account_name = if account_flag.is_none() && !force_choose {
+        Command::new("git")
+            .args(["config", "--local", "--get", "squirrel.account"])
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let account = if let Some(name) = account_flag {
+        match accounts.iter().find(|a| a.name == name) {
+            Some(a) => a.clone(),
+            None => {
+                eprintln!("{}", color::bold_red(&format!("Git account '{}' not found in ~/.squirrel/git-account", name)));
+                std::process::exit(1);
+            }
+        }
+    } else if let Some(ref saved) = saved_account_name
+        && let Some(a) = accounts.iter().find(|acc| acc.name == *saved)
+    {
+        println!("{} {} {}", color::bold_green("detected account:"), color::cyan(&a.name), color::gray("(use -c to choose another)"));
+        a.clone()
+    } else {
+        select_account(&accounts, prompt_label)?
+    };
+
+    if let Err(e) = validate_credential_value("username", &account.username) {
+        eprintln!("{}", color::bold_red(&e));
+        std::process::exit(1);
+    }
+
+    let mut token = match decrypt_account_token_on_tty(&account, target_desc) {
+        Some(t) => t,
+        None => std::process::exit(1),
+    };
+
+    if let Err(e) = validate_credential_value("personal access token", &token) {
+        secret_crypto::zeroize_string(&mut token);
+        eprintln!("{}", color::bold_red(&e));
+        std::process::exit(1);
+    }
+
+    Some(UnlockedGitAccount { name: account.name, username: account.username, token })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct GitAccountRecord {
@@ -1444,8 +1525,15 @@ fn configure_repo_auth(repo_dir: Option<&str>, account: &GitAccountRecord, sock:
 
     run_cfg(&["--", "squirrel.account", &account.name])?;
 
-    // Clean up any legacy unscoped credential.helper entries written by earlier sq versions
-    unset_cfg("credential.helper");
+    // Clean up legacy unscoped credential.helper entries written by earlier sq versions, and only those:
+    // a helper the user configured for this repo themselves (e.g. osxkeychain, manager) is kept.
+    {
+        let mut cmd = Command::new("git");
+        if let Some(dir) = repo_dir {
+            cmd.args(["-C", dir]);
+        }
+        let _ = cmd.args(["config", "--local", "--unset-all", "--", "credential.helper", LEGACY_SQ_HELPER_VALUE_PATTERN]).output();
+    }
     unset_cfg("credential.useHttpPath");
 
     let scope = credential_scope(protocol, host);
@@ -1820,7 +1908,7 @@ pub fn redact_url_creds_in_text(text: &str) -> String {
     out
 }
 
-fn redact_secret(text: &str, token: &str) -> String {
+pub fn redact_secret(text: &str, token: &str) -> String {
     let mut cleaned = redact_url_creds_in_text(text);
     if !token.is_empty() {
         cleaned = cleaned.replace(token, "***");

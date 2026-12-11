@@ -416,11 +416,13 @@ fn read_local_kubeconfig_context(explicit_path: &str) -> Option<String> {
     extract_yaml_current_context(&content)
 }
 
+/// True only for kubectl's "this resource / resource type does not exist" answers. A bare "not found" is
+/// NOT enough: `context "x" not found`, a missing kubeconfig and similar errors must surface as errors
+/// instead of rendering every resource as <NIL>.
 fn is_kube_not_found(out: &str) -> bool {
     let lower = out.to_lowercase();
     lower.contains("no resources found")
         || lower.contains("(notfound)")
-        || lower.contains("not found")
         || lower.contains("doesn't have a resource type")
         || lower.contains("could not find the requested resource")
 }

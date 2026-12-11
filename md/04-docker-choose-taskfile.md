@@ -41,6 +41,16 @@ sq docker compose <subcommand> [args...]
 - Supports compose global flags such as `-f <file>` and `-p <project>` before `ps` or `-c`.
 - Any other compose subcommand (e.g. `up -d`, `down`, `logs -f`) is passed directly through to `docker compose`.
 
+### `sq docker push`
+
+```bash
+sq docker push <image> [-a|--account <name>] [-c|--choose] [-r|--registry <host>] [extra docker push args...]
+```
+
+- Authenticates to a container registry (auto-inferred from `<image>`, e.g. `ghcr.io` for `ghcr.io/andypangaribuan/clog:3.0.9`, or `docker.io` when omitted) using an encrypted PAT stored in `sq git account` (`~/.squirrel/git-account/<name>`).
+- Auto-detects the current repository's `squirrel.account` if present (override with `-a <name>` or force the `fzf` picker with `-c`/`--choose`), verifies the local image exists before prompting for your encryption key (unless `--all-tags` is passed), and preserves your active Docker daemon context (`DOCKER_HOST` / `docker context inspect`).
+- **Single-use ephemeral authentication:** Runs `docker login --password-stdin` and `docker push` inside an isolated temporary `0700` `DOCKER_CONFIG` directory (never modifying `~/.docker/config.json` or OS keychains), zeroizes the decrypted PAT from memory immediately after login, and on completion, error, or `Ctrl+C`/`SIGTERM` runs `docker logout`, zero-overwrites the temporary `config.json`, and deletes the ephemeral directory.
+
 ---
 
 ## 2. `sq choose`
@@ -208,7 +218,7 @@ Implemented in `src/cli/git_account.rs`. Encrypted personal access token storage
 
 **Zero Plaintext PAT on Disk & 1-Hour RAM-Only Cache:**
 - No plaintext PAT is ever written into `<repo>/.git/config` or passed in `git clone` URLs. Remote URLs stay clean (`https://github.com/owner/repo.git`).
-- Repositories cloned via `sq git clone` or updated via `sq git resolve` configure a host-scoped repo-local Git `credential.<protocol>://<host>.helper` chain (clearing any legacy unscoped `credential.helper`):
+- Repositories cloned via `sq git clone` or updated via `sq git resolve` configure a host-scoped repo-local Git `credential.<protocol>://<host>.helper` chain (clearing legacy unscoped `credential.helper` entries written by earlier sq versions; a helper you configured for the repo yourself is kept):
   1. Empty `credential.<protocol>://<host>.helper = ""` to clear global/system helpers so credentials never leak to OS keychains or other accounts.
   2. Per-account 1-hour RAM-only cache: `cache --timeout=3600 --socket='<sock>'` (`git-credential-cache` daemon stores the decrypted token in memory only and automatically expires after 1 hour).
   3. On-demand decryption fallback: `!'<sq>' git account _credential --account '<name>' --protocol '<proto>' --host '<host>'` which verifies Git's stdin `protocol` and `host` match the configured target (preventing cross-host exfiltration or HTTP downgrade), prompts on `/dev/tty` for the encryption key, and decrypts `~/.squirrel/git-account/<name>` in memory.

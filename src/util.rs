@@ -33,6 +33,12 @@ pub fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Shell-quoted path of the running `sq` binary, for commands that re-invoke sq (e.g. under `watch`),
+/// so they never pick up a different `sq` version from PATH. Falls back to plain `sq`.
+pub fn current_sq_bin() -> String {
+    std::env::current_exe().ok().map(|p| shell_single_quote(&p.to_string_lossy())).unwrap_or_else(|| "sq".to_string())
+}
+
 pub fn is_valid_container_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('-') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
@@ -433,6 +439,8 @@ fn run_captured_once(
     let mut timed_out = false;
     let is_err;
     let exit_code;
+    // Poll quickly at first (most kubectl calls finish fast), then back off to 50ms
+    let mut poll_ms = 5;
 
     loop {
         match child.try_wait() {
@@ -450,7 +458,8 @@ fn run_captured_once(
                     kill_child_group(&mut child, true);
                     break;
                 }
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(50);
             }
             Err(e) => {
                 drop(stdin_guard.take());
