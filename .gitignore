@@ -21,6 +21,7 @@ res/envs/*.env
 !res/envs/template.env
 
 *.lock
+!Cargo.lock
 
 .DS_Store
 .releases/*
