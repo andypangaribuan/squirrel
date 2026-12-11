@@ -186,10 +186,11 @@ Implemented in `src/cli/git.rs` and `src/cli/git_account.rs`. Running `sq git` w
 - Lists up to 15 unpushed commits (`@{u}..HEAD`) and incoming remote commits (`HEAD..@{u}`) with short SHA, relative time, and subject.
 - Groups working tree changes into `conflicts`, `staged`, `modified`, and `untracked`, plus stash count if any.
 
-### `sq git -s [message] [--allow-secret]`
+### `sq git -s [message] [file...] [--allow-secret]`
 - **Secret Guard:** Scans the repository root via `y_secret::find_unencrypted_secrets` and aborts if any plaintext `.secret.yml`/`.secret.yaml` files exist (override with `--allow-secret`).
 - Aborts cleanly on detached `HEAD` or unresolved merge conflicts before staging.
 - If local working tree changes exist: runs `git add -A` and `git commit -m <message>` (defaults to `"updated"` when no message is given).
+- **Selected files:** trailing arguments that exist on disk or are tracked by git (so deleted files count) are treated as files to commit; the words before them are the message. Examples: `sq git -s "fix login" src/a.rs src/b.rs`, `sq git -s src/a.rs` (message `"updated"`). Use `--` to mark the files explicitly (`sq git -s "msg" -- <file...>`, or `sq git -s docs --` to use `docs` as the message). With files, it runs `git add -A -- <files>` and `git commit -m <message> -- <files>`, so only those files are committed even if others are staged, and aborts when the given files have no changes.
 - If no working tree changes exist: skips commit and pushes any unpushed commits directly (exits cleanly if already up to date).
 - Pushes with up to **3 attempts** on transient errors, sleeping **1 second** between retries (auto-sets `-u <remote> refs/heads/<branch>` when no upstream tracking branch exists).
 
