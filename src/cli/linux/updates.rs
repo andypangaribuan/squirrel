@@ -130,9 +130,41 @@ pub fn version_cmp(a: &str, b: &str) -> Ordering {
     ca.len().cmp(&cb.len())
 }
 
-/// Newest kernel installed in /boot (`vmlinuz-<version>`).
-pub fn newest_kernel(names: &[String]) -> Option<String> {
-    names.iter().filter_map(|n| n.strip_prefix("vmlinuz-")).max_by(|a, b| version_cmp(a, b)).map(String::from)
+/// Possible flavors of a kernel release, most likely first. `<version>-<abi>-<flavor>` (6.1.0-28-amd64,
+/// 6.1.0-rpi7-rpi-v8, 6.13.0-rc1-amd64) drops the ABI; a `+` version (6.12.38+deb13, 6.12.12+bpo, 6.6.20+rpt) has
+/// none, and the last part is always kept. A name like `6.12.22-686-pae` is ambiguous (ABI `686`, or flavor
+/// `686-pae`): both readings are returned.
+pub fn kernel_flavors(release: &str) -> Vec<String> {
+    let mut parts = release.split('-');
+    let version = parts.next().unwrap_or("");
+    let parts: Vec<&str> = parts.collect();
+    let letters_digits = |p: &str| {
+        let head = p.trim_end_matches(|c: char| c.is_ascii_digit());
+        head.len() < p.len() && !head.is_empty() && head.chars().all(|c| c.is_ascii_lowercase())
+    };
+    let whole = parts.join("-");
+    if !version.contains('+') && parts.len() > 1 && (parts[0].starts_with(|c: char| c.is_ascii_digit()) || letters_digits(parts[0])) {
+        vec![parts[1..].join("-"), whole]
+    } else {
+        vec![whole]
+    }
+}
+
+/// Two kernel releases share a flavor under some reading of their names.
+pub fn same_flavor(a: &str, b: &str) -> bool {
+    let fb = kernel_flavors(b);
+    kernel_flavors(a).iter().any(|f| fb.contains(f))
+}
+
+/// Newest `/boot/vmlinuz-*` of the same flavor as the running kernel: a `-cloud-amd64` kernel installed next to the
+/// running `-amd64` one (or `-aws` next to `-generic`) is another kernel, not an update waiting for a reboot.
+pub fn newest_kernel(names: &[String], running: &str) -> Option<String> {
+    names
+        .iter()
+        .filter_map(|n| n.strip_prefix("vmlinuz-"))
+        .filter(|k| running.is_empty() || same_flavor(k, running))
+        .max_by(|a, b| version_cmp(a, b))
+        .map(String::from)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -183,7 +215,9 @@ impl UpdatesState {
     }
 
     fn kernel_outdated(&self) -> bool {
-        self.newest_kernel.as_ref().is_some_and(|n| !self.running_kernel.is_empty() && *n != self.running_kernel)
+        self.newest_kernel
+            .as_ref()
+            .is_some_and(|n| !self.running_kernel.is_empty() && version_cmp(n, &self.running_kernel) == Ordering::Greater)
     }
 }
 
@@ -221,14 +255,15 @@ fn reboot_required_by() -> Vec<String> {
 }
 
 pub fn load_state() -> UpdatesState {
+    let running = util::exec("uname -r", false, false).1.trim().to_string();
     let boot: Vec<String> =
         std::fs::read_dir("/boot").map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
     UpdatesState {
         os: sys::read_os_release(),
         pending: simulate_upgrade(),
         lists_age_days: lists_age_days(),
-        running_kernel: util::exec("uname -r", false, false).1.trim().to_string(),
-        newest_kernel: newest_kernel(&boot),
+        newest_kernel: newest_kernel(&boot, &running),
+        running_kernel: running,
         reboot_required_by: reboot_required_by(),
         uu_installed: sys::pkg_installed("unattended-upgrades"),
         apt_config: parse_apt_config(&util::exec("apt-config dump 2>/dev/null", false, false).1),
@@ -772,6 +807,11 @@ usage: sq linux updates [show|review|update|upgrade|clean] [options]
 mod tests {
     use super::*;
 
+    /// The most likely flavor (first reading).
+    fn kernel_flavor(release: &str) -> String {
+        kernel_flavors(release).into_iter().next().unwrap_or_default()
+    }
+
     const SIM: &str = "NOTE: This is only a simulation!
 Reading package lists...
 The following packages have been kept back:
@@ -818,8 +858,46 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(newest_kernel(&boot).as_deref(), Some("6.1.0-28-amd64"));
-        assert_eq!(newest_kernel(&[]), None);
+        assert_eq!(newest_kernel(&boot, "6.1.0-9-amd64").as_deref(), Some("6.1.0-28-amd64"));
+        assert_eq!(newest_kernel(&[], "6.1.0-9-amd64"), None);
+
+        assert_eq!(kernel_flavor("6.1.0-28-amd64"), "amd64");
+        assert_eq!(kernel_flavor("6.1.0-28-cloud-amd64"), "cloud-amd64");
+        assert_eq!(kernel_flavor("5.15.0-91-generic"), "generic");
+        assert_eq!(kernel_flavor("6.12.38+deb13-amd64"), "amd64");
+        assert_eq!(kernel_flavor("6.6.31+rpt-rpi-v8"), "rpi-v8");
+        assert_eq!(kernel_flavor("6.1.0-rpi7-rpi-v8"), "rpi-v8");
+        assert_eq!(kernel_flavor("6.1.0-28-686-pae"), "686-pae");
+        assert_eq!(kernel_flavor("6.13.0-rc1-amd64"), "amd64");
+        assert_eq!(kernel_flavor("6.8.0-1012-aws"), "aws");
+        assert_eq!(kernel_flavor("6.12.12+bpo-686-pae"), "686-pae", "no ABI after a + version");
+        assert_eq!(kernel_flavor("6.12.38+deb13-686"), "686");
+        let boot: Vec<String> = ["vmlinuz-6.1.0-28-686-pae", "vmlinuz-6.12.12+bpo-686-pae"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(newest_kernel(&boot, "6.1.0-28-686-pae").as_deref(), Some("6.12.12+bpo-686-pae"));
+        // ambiguous testing/sid names (no ABI, no +) still match their flavor
+        assert!(same_flavor("6.12.22-686-pae", "6.12.38+deb13-686-pae"));
+        assert!(same_flavor("6.12.12-arm64-16k", "6.12.38+deb13-arm64-16k"));
+        assert!(!same_flavor("6.12.12-arm64-16k", "6.12.38+deb13-arm64"));
+        assert!(!same_flavor("6.1.0-28-amd64", "6.1.0-28-cloud-amd64"));
+        // a Raspberry Pi kernel update (new ABI, and the later naming change) is the same flavor
+        let boot: Vec<String> =
+            ["vmlinuz-6.1.0-rpi7-rpi-v8", "vmlinuz-6.1.0-rpi8-rpi-v8", "vmlinuz-6.6.20+rpt-rpi-v8", "vmlinuz-6.6.20+rpt-rpi-2712"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        assert_eq!(newest_kernel(&boot, "6.1.0-rpi7-rpi-v8").as_deref(), Some("6.6.20+rpt-rpi-v8"));
+        // another flavor installed next to the running one is not "a newer kernel waiting for a reboot"
+        let boot: Vec<String> = ["vmlinuz-6.1.0-28-amd64", "vmlinuz-6.1.0-28-cloud-amd64"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(newest_kernel(&boot, "6.1.0-28-amd64").as_deref(), Some("6.1.0-28-amd64"));
+        let s = UpdatesState {
+            running_kernel: "6.1.0-28-amd64".into(),
+            newest_kernel: newest_kernel(&boot, "6.1.0-28-amd64"),
+            ..Default::default()
+        };
+        assert!(!s.reboot_needed());
+        // an older kernel left in /boot doesn't need a reboot either
+        let s = UpdatesState { running_kernel: "6.1.0-28-amd64".into(), newest_kernel: Some("6.1.0-9-amd64".into()), ..Default::default() };
+        assert!(!s.reboot_needed());
     }
 
     #[test]

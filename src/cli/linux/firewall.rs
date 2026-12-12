@@ -23,7 +23,7 @@ const CMD: &str = "sq linux firewall";
 const FIX: &str = "sq linux firewall update";
 const UFW_CONF: &str = "/etc/ufw/ufw.conf";
 const UFW_DEFAULTS: &str = "/etc/default/ufw";
-const UFW_FILES: &[&str] = &["/etc/ufw/user.rules", "/etc/ufw/user6.rules", UFW_DEFAULTS, UFW_CONF];
+pub const UFW_FILES: &[&str] = &["/etc/ufw/user.rules", "/etc/ufw/user6.rules", UFW_DEFAULTS, UFW_CONF];
 const SSH_RULE: &[&str] = &["allow", "limit"];
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -113,8 +113,31 @@ pub struct UfwStatus {
     pub rules: Vec<UfwRule>,
 }
 
-fn split_columns(line: &str) -> Vec<String> {
-    line.split("  ").map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect()
+/// Split a `ufw status` rule line into (To, Action, rest). ufw pads To to 26 characters, so a longer To
+/// (`Anywhere (v6) on tailscale0`) is followed by a single space: find the action word instead of splitting on spaces.
+fn split_rule_line(line: &str) -> Option<(String, String, String)> {
+    const ACTIONS: [&str; 4] = ["ALLOW", "DENY", "REJECT", "LIMIT"];
+    let words: Vec<(usize, &str)> = line
+        .split(' ')
+        .scan(0, |pos, w| {
+            let start = *pos;
+            *pos += w.len() + 1;
+            Some((start, w))
+        })
+        .filter(|(_, w)| !w.is_empty())
+        .collect();
+    let idx = words.iter().skip(1).position(|(_, w)| ACTIONS.contains(w))? + 1;
+    let to = line[..words[idx].0].trim().to_string();
+    let mut action = words[idx].1.to_string();
+    let mut next = idx + 1;
+    if let Some((_, dir)) = words.get(next)
+        && matches!(*dir, "IN" | "OUT" | "FWD")
+    {
+        action = format!("{} {}", action, dir);
+        next += 1;
+    }
+    let rest = words.get(next).map(|(pos, _)| line[*pos..].to_string()).unwrap_or_default();
+    Some((to, action, rest))
 }
 
 /// Parse `ufw status verbose`.
@@ -138,16 +161,18 @@ pub fn parse_ufw_status(out: &str) -> UfwStatus {
         } else if t.starts_with("--") {
             in_rules = true;
         } else if in_rules && !t.is_empty() {
-            let cols = split_columns(t);
-            if cols.len() < 3 {
+            let Some((to_col, action, rest)) = split_rule_line(t) else {
                 continue;
-            }
-            let (from, comment) = match cols[2..].join("  ").split_once('#') {
-                Some((f, c)) => (f.trim().to_string(), c.trim().to_string()),
-                None => (cols[2..].join(" "), String::new()),
             };
-            let v6 = cols[0].ends_with("(v6)");
-            st.rules.push(UfwRule { to: cols[0].trim_end_matches("(v6)").trim().to_string(), action: cols[1].clone(), from, comment, v6 });
+            let (from, comment) = match rest.split_once('#') {
+                Some((f, c)) => (f.trim().to_string(), c.trim().to_string()),
+                None => (rest.trim().to_string(), String::new()),
+            };
+            let from = from.split_whitespace().collect::<Vec<_>>().join(" ");
+            // `22/tcp (v6)`, and with an interface `22/tcp (v6) on wg0`
+            let v6 = to_col.contains("(v6)");
+            let to = to_col.replace(" (v6)", "").replace("(v6)", "").trim().to_string();
+            st.rules.push(UfwRule { to, action, from, comment, v6 });
         }
     }
     st
@@ -177,13 +202,51 @@ pub fn parse_ufw_added(out: &str) -> Vec<UfwRule> {
             continue;
         };
         let (to, from) = if matches!(*first, "from" | "to" | "proto" | "on") {
-            (tokens[idx..].join(" "), tokens[idx..].join(" "))
+            extended_rule(&tokens[idx..])
         } else {
             (first.to_string(), "Anywhere".to_string())
         };
         rules.push(UfwRule { to, action: format!("{} {}", tokens[1].to_uppercase(), dir.to_uppercase()), from, comment, v6: false });
     }
     rules
+}
+
+/// `on wg0 to any port 22 proto tcp`, `from 10.0.0.0/8 to any port 5432` → (To, From) in `ufw status` form
+/// (`22/tcp on wg0`, `5432` + `10.0.0.0/8`). Only these plain shapes are mapped: anything else (a destination address,
+/// a source port, a protocol without a port, …) keeps its raw text, which never counts as open to everyone.
+fn extended_rule(rest: &[&str]) -> (String, String) {
+    let raw = || (rest.join(" "), rest.join(" "));
+    let (mut iface, mut src, mut port, mut proto, mut app, mut to_any) = (None, None, None, None, None, false);
+    for pair in rest.chunks(2) {
+        let [kw, val] = pair else {
+            return raw();
+        };
+        match *kw {
+            "on" if iface.is_none() && src.is_none() && !to_any => iface = Some(*val),
+            "from" if src.is_none() && !to_any => src = Some(*val),
+            "to" if !to_any && *val == "any" => to_any = true,
+            "port" if to_any && port.is_none() => port = Some(*val),
+            "app" if to_any && app.is_none() => app = Some(*val),
+            "proto" if proto.is_none() => proto = Some(*val),
+            _ => return raw(),
+        }
+    }
+    let spec = match (port, app, proto) {
+        (Some(p), None, Some(pr)) => format!("{}/{}", p, pr),
+        (Some(p), None, None) => p.to_string(),
+        (None, Some(a), None) => a.to_string(),
+        (None, None, None) => "Anywhere".to_string(),
+        _ => return raw(),
+    };
+    let to = match iface {
+        Some(i) => format!("{} on {}", spec, i),
+        None => spec,
+    };
+    let from = match src {
+        Some("any") | None => "Anywhere".to_string(),
+        Some(s) => s.to_string(),
+    };
+    (to, from)
 }
 
 fn app_ports(name: &str) -> Option<&'static str> {
@@ -197,8 +260,13 @@ fn app_ports(name: &str) -> Option<&'static str> {
 }
 
 /// Does a ufw `To` field (e.g. `22/tcp`, `80,443/tcp`, `6000:6007/udp`, `22`, `OpenSSH`, `Anywhere`) cover port/proto?
+/// App-profile rules read `22/tcp (OpenSSH)` / `80,443/tcp (Nginx Full)` in `ufw status verbose`: the ports count.
 pub fn to_covers(to: &str, port: u16, proto: &str) -> bool {
     let to = to.split(" on ").next().unwrap_or(to).trim();
+    let to = match to.split_once(" (") {
+        Some((ports, _)) if to.ends_with(')') => ports.trim(),
+        _ => to,
+    };
     if to == "Anywhere" {
         return true;
     }
@@ -223,14 +291,87 @@ fn is_open_rule(r: &UfwRule) -> bool {
         && r.from.starts_with("Anywhere")
 }
 
+/// The interface of a rule restricted to one (`22/tcp on wg0`, `Anywhere on eth1`).
+fn rule_iface(r: &UfwRule) -> Option<&str> {
+    r.to.split_once(" on ").map(|(_, iface)| iface.trim())
+}
+
 impl UfwStatus {
-    /// Open to everyone (ALLOW/LIMIT IN from Anywhere).
+    /// Open to everyone on every interface (ALLOW/LIMIT IN from Anywhere, not `on <iface>`).
     pub fn allows(&self, port: u16, proto: &str) -> bool {
-        self.rules.iter().any(|r| is_open_rule(r) && to_covers(&r.to, port, proto))
+        self.rules.iter().any(|r| is_open_rule(r) && rule_iface(r).is_none() && to_covers(&r.to, port, proto))
+    }
+
+    /// Interfaces on which the port is open to everyone through an `on <iface>` rule (e.g. a VPN like wg0).
+    pub fn allows_on(&self, port: u16, proto: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for r in self.rules.iter().filter(|r| is_open_rule(r) && to_covers(&r.to, port, proto)) {
+            if let Some(iface) = rule_iface(r)
+                && !out.iter().any(|i| i == iface)
+            {
+                out.push(iface.to_string());
+            }
+        }
+        out
+    }
+
+    /// Interfaces with a port rule for `port/proto` restricted to them, from any source (`22/tcp on wg0`, also
+    /// `from 10.8.0.0/24`). A generic `Anywhere on wg0` doesn't count: it trusts a whole interface, it doesn't place SSH.
+    pub fn port_iface_rules(&self, port: u16, proto: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for r in &self.rules {
+            let incoming =
+                (r.action.starts_with("ALLOW") || r.action.starts_with("LIMIT")) && !r.action.contains("OUT") && !r.action.contains("FWD");
+            let Some(iface) = rule_iface(r) else { continue };
+            let spec = r.to.split(" on ").next().unwrap_or("").trim();
+            if incoming && spec != "Anywhere" && to_covers(spec, port, proto) && !out.iter().any(|i| i == iface) {
+                out.push(iface.to_string());
+            }
+        }
+        out
+    }
+
+    /// Where port rules open `port/proto` to only part of the world: `from 203.0.113.5`, `on interface wg0`,
+    /// `from 10.8.0.0/24 on interface wg0`. A generic `Anywhere on wg0` doesn't count (it trusts a whole interface,
+    /// it doesn't place the port), nor does a rule open to everyone (`allows`).
+    pub fn restricted_to(&self, port: u16, proto: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for r in &self.rules {
+            let incoming =
+                (r.action.starts_with("ALLOW") || r.action.starts_with("LIMIT")) && !r.action.contains("OUT") && !r.action.contains("FWD");
+            let spec = r.to.split(" on ").next().unwrap_or("").trim();
+            if !incoming || spec == "Anywhere" || !to_covers(spec, port, proto) {
+                continue;
+            }
+            let mut parts = Vec::new();
+            if !r.from.starts_with("Anywhere") {
+                parts.push(format!("from {}", r.from));
+            }
+            if let Some(iface) = rule_iface(r) {
+                parts.push(format!("on interface {}", iface));
+            }
+            let place = parts.join(" ");
+            if !place.is_empty() && !out.contains(&place) {
+                out.push(place);
+            }
+        }
+        out
+    }
+
+    /// Every interface the port is open on through an `on <iface>` rule (whole interface or port rule, any source).
+    pub fn ifaces_for(&self, port: u16, proto: &str) -> Vec<String> {
+        let mut out = self.allows_on(port, proto);
+        for i in self.port_iface_rules(port, proto) {
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+        out
     }
 
     /// A simple spec (`80/tcp`, `53`) is already open through another rule (e.g. `80,443/tcp` or an app profile).
-    fn covers_spec(&self, spec: &str) -> bool {
+    /// Rules whose spec is in `removed` don't count: the same plan deletes them.
+    fn covers_spec(&self, spec: &str, removed: &[String]) -> bool {
         let (port, proto) = match spec.split_once('/') {
             Some((p, pr)) => (p, Some(pr)),
             None => (spec, None),
@@ -238,7 +379,14 @@ impl UfwStatus {
         let Ok(port) = port.parse::<u16>() else {
             return false;
         };
-        let open = |proto: &str| self.rules.iter().any(|r| is_open_rule(r) && !r.to.contains(" on ") && to_covers(&r.to, port, proto));
+        let open = |proto: &str| {
+            self.rules.iter().any(|r| {
+                is_open_rule(r)
+                    && rule_iface(r).is_none()
+                    && !sys::normalize_port_spec(&r.to).is_ok_and(|s| removed.contains(&s))
+                    && to_covers(&r.to, port, proto)
+            })
+        };
         match proto {
             Some(p) => open(p),
             None => open("tcp") && open("udp"),
@@ -248,7 +396,7 @@ impl UfwStatus {
     /// Simple `port/proto` rules open to everyone: the set `update` manages. (spec, action) without v6 duplicates.
     pub fn managed_rules(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
-        for r in self.rules.iter().filter(|r| is_open_rule(r) && !r.to.contains(" on ")) {
+        for r in self.rules.iter().filter(|r| is_open_rule(r) && rule_iface(r).is_none()) {
             if let Ok(spec) = sys::normalize_port_spec(&r.to) {
                 let action = if r.action.starts_with("LIMIT") { "limit" } else { "allow" }.to_string();
                 if !out.iter().any(|(s, _)| *s == spec) {
@@ -387,7 +535,11 @@ pub fn render_show(s: &FwState) -> String {
             .rules
             .iter()
             .map(|r| {
-                let to = if r.v6 { format!("{} (v6)", r.to) } else { r.to.clone() };
+                let to = match (r.v6, r.to.split_once(" on ")) {
+                    (true, Some((spec, iface))) => format!("{} (v6) on {}", spec, iface),
+                    (true, None) => format!("{} (v6)", r.to),
+                    (false, _) => r.to.clone(),
+                };
                 vec![to, r.action.clone(), r.from.clone(), color::gray(&r.comment)]
             })
             .collect();
@@ -401,6 +553,9 @@ pub fn render_show(s: &FwState) -> String {
         .map(|((port, proto), (addrs, process))| {
             let status = match (s.backend(), ufw) {
                 (Backend::Ufw, Some(u)) if u.allows(port, &proto) => color::green("allowed"),
+                (Backend::Ufw, Some(u)) if !u.ifaces_for(port, &proto).is_empty() => {
+                    color::yellow(&format!("allowed on {} only", u.ifaces_for(port, &proto).join(", ")))
+                }
                 (Backend::Ufw, Some(_)) => color::gray("blocked"),
                 (Backend::None, _) => color::yellow("exposed"),
                 _ => color::gray("see firewall"),
@@ -447,15 +602,50 @@ pub fn review(s: &FwState) -> Vec<Finding> {
                     f.push(sys::fail(format!("ufw default incoming policy is {}: everything is reachable", u.incoming)).with_fix(FIX));
                 }
                 for p in &s.ssh_ports {
-                    if !u.allows(*p, "tcp") {
+                    if u.allows(*p, "tcp") {
+                        continue;
+                    }
+                    let only = u.restricted_to(*p, "tcp");
+                    let trusted = u.allows_on(*p, "tcp");
+                    if !only.is_empty() {
+                        // a rule for the SSH port itself (a VPN like wg0, an admin IP): deliberate, so only reported
+                        f.push(sys::info(format!(
+                            "SSH port {}/tcp is allowed only {}: logins from anywhere else are blocked",
+                            p,
+                            only.join(", ")
+                        )));
+                    } else if !trusted.is_empty() {
+                        // `ufw allow in on X`: a VPN (tailscale0) on purpose, or a bridge (lxdbr0, docker0) by accident
+                        f.push(
+                            sys::warn(format!(
+                                "SSH port {}/tcp has no rule of its own: only interface {} (trusted as a whole) lets logins in, every other interface blocks them",
+                                p,
+                                trusted.join(", ")
+                            ))
+                            .with_fix(FIX),
+                        );
+                    } else {
                         f.push(sys::fail(format!("SSH port {}/tcp is not allowed: new logins are blocked", p)).with_fix(FIX));
                     }
                 }
-                let (open, blocked): (Vec<_>, Vec<_>) = public.iter().partition(|((p, proto), _)| u.allows(*p, proto));
+                let (open, rest): (Vec<_>, Vec<_>) = public.iter().partition(|((p, proto), _)| u.allows(*p, proto));
+                let (on_iface, blocked): (Vec<_>, Vec<_>) =
+                    rest.into_iter().partition(|((p, proto), _)| !u.ifaces_for(*p, proto).is_empty());
                 if !open.is_empty() {
                     f.push(sys::info(format!(
                         "open to everyone: {}",
                         list(open.iter().map(|((p, pr), (_, pc))| port_label(*p, pr, pc)).collect())
+                    )));
+                }
+                if !on_iface.is_empty() {
+                    f.push(sys::info(format!(
+                        "open only on specific interfaces: {}",
+                        list(
+                            on_iface
+                                .iter()
+                                .map(|((p, pr), (_, pc))| format!("{} on {}", port_label(*p, pr, pc), u.ifaces_for(*p, pr).join(", ")))
+                                .collect()
+                        )
                     )));
                 }
                 if !blocked.is_empty() {
@@ -513,28 +703,31 @@ pub fn review(s: &FwState) -> Vec<Finding> {
 pub fn plan_commands(s: &FwState, wanted: &[String], ssh_rule: &str) -> Vec<String> {
     let status = s.ufw.clone().unwrap_or_default();
     let mut cmds = Vec::new();
-    if status.incoming != "deny" || !status.active {
+    // An inactive ufw doesn't print its policies: set both. An active one keeps `reject` incoming (as strict as deny)
+    // and whatever outgoing policy was chosen on purpose.
+    if !status.active || !matches!(status.incoming.as_str(), "deny" | "reject") {
         cmds.push("ufw default deny incoming".to_string());
     }
-    if status.outgoing != "allow" || !status.active {
+    if !status.active {
         cmds.push("ufw default allow outgoing".to_string());
     }
     let managed = status.managed_rules();
     let ssh_specs: Vec<String> = s.ssh_ports.iter().map(|p| format!("{}/tcp", p)).collect();
+    let removed: Vec<&(String, String)> = managed.iter().filter(|(spec, _)| !ssh_specs.contains(spec) && !wanted.contains(spec)).collect();
+    let removed_specs: Vec<String> = removed.iter().map(|(spec, _)| spec.clone()).collect();
+    // SSH always ends up open to everyone: it is how you reach the server, so sq never leaves it to a guess.
     for spec in &ssh_specs {
         if !managed.iter().any(|(m, action)| m == spec && action == ssh_rule) {
             cmds.push(format!("ufw {} {} comment 'sq: ssh'", ssh_rule, spec));
         }
     }
     for spec in wanted.iter().filter(|w| !ssh_specs.contains(w)) {
-        if !managed.iter().any(|(m, _)| m == spec) && !status.covers_spec(spec) {
+        if !managed.iter().any(|(m, _)| m == spec) && !status.covers_spec(spec, &removed_specs) {
             cmds.push(format!("ufw allow {} comment 'sq'", spec));
         }
     }
-    for (spec, action) in &managed {
-        if !ssh_specs.contains(spec) && !wanted.contains(spec) {
-            cmds.push(format!("ufw delete {} {}", action, spec));
-        }
+    for (spec, action) in removed {
+        cmds.push(format!("ufw delete {} {}", action, spec));
     }
     if !status.active {
         cmds.push("ufw --force enable".to_string());
@@ -606,6 +799,8 @@ fn run_update(args: &[String]) {
         return print_help();
     }
     let real = sys::require_linux(opts.dry_run);
+    // before reading any state, held until sq exits: no second ssh/firewall update backs up or reverts over this one
+    let _lock = if real && !opts.dry_run { sys::begin_guarded_update() } else { None };
     let mut state = if real {
         sys::prepare_root_reads(false);
         load_state()
@@ -641,7 +836,8 @@ fn run_update(args: &[String]) {
 
     println!("{}", summary_line(&state));
 
-    let ssh_list = state.ssh_ports.iter().map(|p| format!("{}/tcp", p)).collect::<Vec<_>>().join(", ");
+    let ssh_specs: Vec<String> = state.ssh_ports.iter().map(|p| format!("{}/tcp", p)).collect();
+    let ssh_list = ssh_specs.join(", ");
     let allow_hint = format!("80/tcp, 443/tcp, 51820/udp   (SSH {} is always kept)", ssh_list);
     let Some(allow) = sys::resolve_value(
         &opts,
@@ -660,7 +856,7 @@ fn run_update(args: &[String]) {
     let current_ssh_rule = state
         .ufw
         .as_ref()
-        .and_then(|u| u.managed_rules().into_iter().find(|(spec, _)| ssh_list.contains(spec.as_str())).map(|(_, a)| a))
+        .and_then(|u| u.managed_rules().into_iter().find(|(spec, _)| ssh_specs.contains(spec)).map(|(_, a)| a))
         .unwrap_or_else(|| "allow".to_string());
     let Some(ssh_rule) = sys::resolve_value(
         &opts,
@@ -679,6 +875,25 @@ fn run_update(args: &[String]) {
 
     let wanted: Vec<String> = if allow == "-" { Vec::new() } else { allow.split(',').map(String::from).collect() };
     let cmds = plan_commands(&state, &wanted, &ssh_rule);
+    if let Some(u) = &state.ufw {
+        for p in state.ssh_ports.iter().filter(|p| !u.allows(**p, "tcp")) {
+            let mut only = u.restricted_to(*p, "tcp");
+            for iface in u.allows_on(*p, "tcp") {
+                let place = format!("on interface {}", iface);
+                if !only.contains(&place) {
+                    only.push(place);
+                }
+            }
+            if !only.is_empty() {
+                println!(
+                    "{} SSH {}/tcp is allowed only {} now: this update also opens it to everyone (sq always keeps SSH reachable)",
+                    color::yellow("⚠"),
+                    p,
+                    only.join(", ")
+                );
+            }
+        }
+    }
     if real && state.ufw_installed && cmds.is_empty() {
         println!();
         println!("{} already up to date (ufw active, rules match)", color::green("✓"));
@@ -717,6 +932,9 @@ fn run_update(args: &[String]) {
         );
     }
 
+    if real && !opts.dry_run {
+        sys::require_revert_tools(opts.has("--no-revert"));
+    }
     if !sys::confirm_apply(&opts, "apply?") {
         return;
     }
@@ -766,9 +984,9 @@ usage: sq linux firewall [show|review|update] [options]
 {actions}
   show      (default) active firewall, ufw rules, public listening ports and whether they are allowed
   review    check that a firewall is active, incoming is denied, SSH is allowed, and what is exposed
-  update    ufw: install if missing, default deny incoming / allow outgoing, keep the SSH port open,
-            allow the ports you list (removing other simple port rules), enable; then asks you to
-            confirm a fresh login (auto-revert)
+  update    ufw: install if missing, default deny incoming (allow outgoing when enabling ufw), keep the
+            SSH port open to everyone, allow the ports you list (removing other simple port rules),
+            enable; then asks you to confirm a fresh login (auto-revert)
 
 {update_opts}
   --allow <ports>       ports open to everyone besides SSH, e.g. 80/tcp,443/tcp; '-' = none
@@ -925,10 +1143,135 @@ To                         Action      From
     }
 
     #[test]
+    fn test_plan_never_skips_a_port_covered_by_a_rule_it_deletes() {
+        let ufw = "Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n\nTo                         Action      From\n--                         ------      ----\n22/tcp                     ALLOW IN    Anywhere\n53/tcp                     ALLOW IN    Anywhere\n53/udp                     ALLOW IN    Anywhere\n6000:6007/tcp              ALLOW IN    Anywhere\n";
+        let s = state(Some(ufw));
+        // "53" (tcp + udp) was covered by 53/tcp + 53/udp, which are deleted because they're not in the list
+        let cmds = plan_commands(&s, &["53".into()], "allow");
+        assert_eq!(
+            cmds,
+            vec!["ufw allow 53 comment 'sq'", "ufw delete allow 53/tcp", "ufw delete allow 53/udp", "ufw delete allow 6000:6007/tcp"]
+        );
+        // a port inside a range that is deleted must be added on its own
+        let cmds = plan_commands(&s, &["6001/tcp".into(), "53/tcp".into(), "53/udp".into()], "allow");
+        assert_eq!(cmds, vec!["ufw allow 6001/tcp comment 'sq'", "ufw delete allow 6000:6007/tcp"]);
+        // a range that stays covers a port inside it
+        assert!(plan_commands(&s, &["6000:6007/tcp".into(), "6001/tcp".into(), "53/tcp".into(), "53/udp".into()], "allow").is_empty());
+    }
+
+    #[test]
+    fn test_default_policies_kept_when_deliberate() {
+        let ufw = "Status: active\nDefault: reject (incoming), deny (outgoing), disabled (routed)\n\nTo                         Action      From\n--                         ------      ----\n22/tcp                     ALLOW IN    Anywhere\n";
+        assert!(plan_commands(&state(Some(ufw)), &[], "allow").is_empty(), "reject incoming and deny outgoing are left alone");
+        let ufw = ufw.replace("reject (incoming)", "allow (incoming)");
+        assert_eq!(plan_commands(&state(Some(&ufw)), &[], "allow"), vec!["ufw default deny incoming"]);
+    }
+
+    #[test]
+    fn test_interface_rules_are_not_open_to_everyone() {
+        let head = "Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n\nTo                         Action      From\n--                         ------      ----\n";
+        // a whole interface trusted (`ufw allow in on wg0`)
+        let ufw = format!("{}Anywhere on wg0            ALLOW IN    Anywhere\n80/tcp on eth0             ALLOW IN    Anywhere\n", head);
+        let u = parse_ufw_status(&ufw);
+        assert!(!u.allows(22, "tcp") && !u.allows(80, "tcp"));
+        assert_eq!(u.allows_on(22, "tcp"), vec!["wg0"]);
+        assert_eq!(u.allows_on(80, "tcp"), vec!["wg0", "eth0"]);
+        assert!(u.port_iface_rules(22, "tcp").is_empty());
+        let s = state(Some(&ufw));
+        let f = review(&s);
+        // no rule for SSH itself: a VPN on purpose or a bridge (lxdbr0) by accident, so it needs attention
+        assert!(
+            f.iter().any(|x| x.level == sys::Level::Warn
+                && x.message.starts_with("SSH port 22/tcp has no rule of its own: only interface wg0 (trusted as a whole)")),
+            "{:?}",
+            f
+        );
+        assert!(f.iter().any(|x| x.message.starts_with("open only on specific interfaces: 22/tcp (sshd) on wg0")), "{:?}", f);
+        assert!(!f.iter().any(|x| x.message.starts_with("open to everyone")));
+        assert!(render_show(&s).contains("allowed on wg0 only"));
+
+        // SSH placed on a VPN with a port rule (any source): reported, and update still opens SSH to everyone
+        let ufw =
+            format!("{}22/tcp on wg0              ALLOW IN    10.8.0.0/24\n22/tcp (v6) on wg0         ALLOW IN    Anywhere (v6)\n", head);
+        let s = state(Some(&ufw));
+        assert_eq!(s.ufw.as_ref().unwrap().port_iface_rules(22, "tcp"), vec!["wg0"]);
+        let f = review(&s);
+        assert!(
+            f.iter().any(|x| x.level == sys::Level::Info
+                && x.message.starts_with("SSH port 22/tcp is allowed only from 10.8.0.0/24 on interface wg0, on interface wg0:")),
+            "{:?}",
+            f
+        );
+        assert!(!f.iter().any(|x| x.message.starts_with("blocked by ufw") && x.message.contains("22/tcp")), "{:?}", f);
+        let last = s.ufw.as_ref().unwrap().rules.last().unwrap().clone();
+        assert!(last.v6 && last.to == "22/tcp on wg0", "{:?}", last);
+        let show = render_show(&s);
+        assert!(show.contains("22/tcp (v6) on wg0") && show.contains("allowed on wg0 only"), "{}", show);
+        assert!(plan_commands(&s, &[], "allow").contains(&"ufw allow 22/tcp comment 'sq: ssh'".to_string()));
+    }
+
+    #[test]
+    fn test_app_profile_rules_in_status_verbose() {
+        let ufw = "Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n\nTo                         Action      From\n--                         ------      ----\n22/tcp (OpenSSH)           ALLOW IN    Anywhere\n80,443/tcp (Nginx Full)    ALLOW IN    Anywhere\n22/tcp (OpenSSH (v6))      ALLOW IN    Anywhere (v6)\n";
+        let u = parse_ufw_status(ufw);
+        assert_eq!(u.rules.len(), 3, "{:?}", u.rules);
+        assert!(u.rules[2].v6 && u.rules[2].to == "22/tcp (OpenSSH)", "{:?}", u.rules[2]);
+        assert!(u.allows(22, "tcp") && u.allows(80, "tcp") && u.allows(443, "tcp") && !u.allows(22, "udp"));
+        assert!(u.managed_rules().is_empty(), "app rules are not simple port rules sq manages");
+        let f = review(&state(Some(ufw)));
+        assert!(!f.iter().any(|x| x.message.starts_with("SSH port")), "{:?}", f);
+    }
+
+    #[test]
+    fn test_ssh_allowed_only_from_an_admin_ip() {
+        let ufw = "Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n\nTo                         Action      From\n--                         ------      ----\n22/tcp                     ALLOW IN    203.0.113.5\n22/tcp on wg0              ALLOW IN    10.8.0.0/24\n";
+        let s = state(Some(ufw));
+        let u = s.ufw.as_ref().unwrap();
+        assert!(!u.allows(22, "tcp"));
+        assert_eq!(u.restricted_to(22, "tcp"), vec!["from 203.0.113.5", "from 10.8.0.0/24 on interface wg0"]);
+        let f = review(&s);
+        assert!(
+            f.iter().any(|x| x.level == sys::Level::Info
+                && x.message.starts_with("SSH port 22/tcp is allowed only from 203.0.113.5, from 10.8.0.0/24 on interface wg0")),
+            "{:?}",
+            f
+        );
+        assert!(!f.iter().any(|x| x.level == sys::Level::Fail), "{:?}", f);
+        // sq always keeps SSH open to everyone (update prints a notice first)
+        assert!(plan_commands(&s, &[], "allow").contains(&"ufw allow 22/tcp comment 'sq: ssh'".to_string()));
+    }
+
+    #[test]
+    fn test_long_to_column() {
+        let ufw = "Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n\nTo                         Action      From\n--                         ------      ----\nAnywhere (v6) on tailscale0 ALLOW IN    Anywhere (v6)\n51820:51830/udp on enp0s31f6 LIMIT IN    Anywhere                   # vpn\n";
+        let u = parse_ufw_status(ufw);
+        assert_eq!(u.rules.len(), 2, "{:?}", u.rules);
+        assert_eq!((u.rules[0].to.as_str(), u.rules[0].action.as_str(), u.rules[0].v6), ("Anywhere on tailscale0", "ALLOW IN", true));
+        assert_eq!(
+            (u.rules[1].to.as_str(), u.rules[1].action.as_str(), u.rules[1].comment.as_str()),
+            ("51820:51830/udp on enp0s31f6", "LIMIT IN", "vpn")
+        );
+    }
+
+    #[test]
     fn test_parse_ufw_added_while_inactive() {
         let out = "Added user rules (see 'ufw status' for running firewall):\nufw limit 22/tcp comment 'sq: ssh'\nufw allow in 8080/tcp\nufw allow from 10.0.0.0/8 to any port 5432\n";
         let rules = parse_ufw_added(out);
         assert_eq!(rules.len(), 3);
+        assert_eq!((rules[2].to.as_str(), rules[2].from.as_str()), ("5432", "10.0.0.0/8"));
+        let vpn = parse_ufw_added(
+            "ufw allow in on wg0 to any port 22 proto tcp\nufw allow from 1.2.3.4 port 53 to any port 5353 proto udp\nufw allow in on wg0\nufw allow to 10.0.0.5 port 80\nufw allow to any proto esp\nufw allow in on wg0 from 10.8.0.0/24 to any port 22 proto tcp\n",
+        );
+        assert_eq!((vpn[0].to.as_str(), vpn[0].from.as_str()), ("22/tcp on wg0", "Anywhere"));
+        assert_eq!(vpn[1].to, "from 1.2.3.4 port 53 to any port 5353 proto udp", "a source port is not modeled: raw");
+        assert_eq!(vpn[2].to, "Anywhere on wg0");
+        assert_eq!(vpn[3].to, "to 10.0.0.5 port 80", "a specific destination address is kept as is");
+        assert_eq!(vpn[4].to, "to any proto esp", "a protocol without a port is not 'every port'");
+        assert_eq!((vpn[5].to.as_str(), vpn[5].from.as_str()), ("22/tcp on wg0", "10.8.0.0/24"));
+        let open_raw = vpn.iter().filter(|r| is_open_rule(r) && rule_iface(r).is_none()).count();
+        assert_eq!(open_raw, 0, "raw rules never count as open to everyone: {:?}", vpn);
+        let st = UfwStatus { active: false, rules: vpn, ..Default::default() };
+        assert_eq!(st.port_iface_rules(22, "tcp"), vec!["wg0"]);
         assert_eq!((rules[0].to.as_str(), rules[0].action.as_str(), rules[0].comment.as_str()), ("22/tcp", "LIMIT IN", "sq: ssh"));
         assert_eq!(rules[1].to, "8080/tcp");
         assert!(!is_open_rule(&rules[2]), "address-restricted rule is not open to everyone");

@@ -113,7 +113,7 @@ pub fn parse_sudoers(text: &str) -> Sudoers {
 
 fn read_sudoers() -> Option<Sudoers> {
     // sudo ignores sudoers.d files whose name contains '.' or ends with '~'
-    let script = r#"for f in /etc/sudoers /etc/sudoers.d/*; do case "${f##*/}" in *.*|*~) [ "$f" = /etc/sudoers ] || continue;; esac; [ -f "$f" ] && printf '### FILE %s\n' "$f" && cat "$f"; done"#;
+    let script = r#"for f in /etc/sudoers /etc/sudoers.d/*; do case "${f##*/}" in *.*|*~) [ "$f" = /etc/sudoers ] || continue;; esac; [ -f "$f" ] && printf '### FILE %s\n' "$f" && cat "$f"; done; exit 0"#;
     sys::exec_root_noninteractive(&format!("sh -c {}", util::shell_single_quote(script))).map(|o| parse_sudoers(&o))
 }
 

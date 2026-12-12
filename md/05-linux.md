@@ -96,14 +96,22 @@ sq never edits a distribution's main config file when a drop-in directory exists
 
 A wrong sshd or firewall setting can lock you out of a VPS. `ssh update` and `firewall update` therefore apply changes like this (`sys::guarded_apply`):
 
-1. **Pre-checks** refuse obviously dangerous values (see the topics below).
-2. **Backup:** the files involved are copied to `/var/lib/sq/revert/<topic>/`.
-3. **Timer:** a revert script (`/var/lib/sq/revert/<topic>/revert.sh`, restores the backup and reloads the service) is scheduled with `systemd-run --on-calendar=<now + 135s>`. It's an absolute time on purpose: a relative `--on-active` timer restarts its countdown on every `systemctl daemon-reload` (e.g. a package install). The script is a file rather than an inline `sh -c` because systemd re-escapes inline scripts on `daemon-reload` and breaks them.
-4. **Apply** the change (on error, revert right away).
-5. **Confirm:** sq prints the command to test a fresh login (`ssh -p <port> <user>@<server-ip>`, taken from `SSH_CONNECTION`) and asks `does the new login work? keep the change? [yes/N]` with a 120 s deadline. Existing SSH sessions survive both an sshd reload and ufw (established connections stay allowed), which is why you test in a **new** terminal.
-6. **`yes`** cancels the timer. **Anything else, or no answer within 120 s,** reverts immediately. **If your session drops** (or sq is killed), the systemd timer still reverts after 135 s.
+1. **One update at a time:** before reading any state, sq takes an exclusive lock (`flock` on `/run/lock/sq-linux-update.lock`, or `/tmp/…` without `/run/lock`), held until sq exits. A second `ssh update` / `firewall update` from another terminal is refused, because two runs would back up and revert over each other.
+2. **No pending revert:** if an earlier `ssh` or `firewall` update still has an `sq-revert-*` timer waiting (e.g. its session dropped at the prompt), a new update is refused. That timer would undo the new change, or a rerun would print `already up to date` seconds before the old change is rolled back. sq says how long to wait (at most 135 s), or how to keep that earlier change now (`sudo systemctl stop sq-revert-….timer`).
+3. **Pre-checks** refuse obviously dangerous values (see the topics below). A rerun with the same values stops with `✓ already up to date`. Only then, when the change needs the confirmation, sq checks for a terminal and `systemd-run` (see below), so an idempotent scripted run (`-y`, no terminal) still exits 0.
+4. **Backup:** the files involved are copied to `/var/lib/sq/revert/<topic>/`.
+5. **Timer:** a revert script (`/var/lib/sq/revert/<topic>/revert.sh`, restores the backup and reloads the service) is scheduled with `systemd-run --on-calendar=<now + 135s>`. It's an absolute time on purpose: a relative `--on-active` timer restarts its countdown on every `systemctl daemon-reload` (e.g. a package install). The script is a file rather than an inline `sh -c` because systemd re-escapes inline scripts on `daemon-reload` and breaks them.
+6. **Apply** the change (on error, revert right away).
+7. **Confirm:** sq prints the command to test a fresh login (`ssh -p <port> <user>@<server-ip>`, taken from `SSH_CONNECTION`) and asks `does the new login work? keep the change? [yes/N]`. The deadline is the time left before the timer fires, minus 15 s, so the 120 s window shrinks by however long applying took. With less than 10 s left, sq reverts without asking. Existing SSH sessions survive both an sshd reload and ufw (established connections stay allowed), which is why you test in a **new** terminal.
+8. **`yes`** keeps the change and stops the timer. **Anything else, or no answer in time,** reverts immediately. **If your session drops** (or sq is killed), the systemd timer still reverts after 135 s.
 
-`--no-revert` skips steps 3, 5, and 6 (needed when there is no terminal). If `systemd-run` is missing, sq stops before changing anything and suggests `--no-revert`.
+**Keep or revert, never both.** sq's `yes` and the timer can race at the very end of the window. Whoever first creates the directory `/var/lib/sq/revert/<topic>/decided` decides (`mkdir` is atomic):
+- After a `yes`, the timer's script finds the directory and exits without restoring. If the timer won, sq reports `the auto-revert already ran`.
+- A revert sq starts itself (`revert.sh force`, on "no", a timeout, or a failed apply) always restores.
+- If sq can't record the decision (e.g. sudo failed), it says the timer may still restore and prints the `systemctl stop` command that keeps the change.
+- Run by hand after the change was kept, `revert.sh` does nothing. The backup only applies during the keep window.
+
+`--no-revert` skips steps 5, 7, and 8 (needed when there is no terminal). Without it, sq stops before changing anything when there's no terminal or `systemd-run` is missing, and suggests `--no-revert`.
 
 ---
 
@@ -113,7 +121,7 @@ A wrong sshd or firewall setting can lock you out of a VPS. `ssh update` and `fi
 
 Effective values from `sshd -T` (needs root; otherwise parsed from the config files) for `PasswordAuthentication`, `KbdInteractiveAuthentication`, `PermitRootLogin`, `PubkeyAuthentication`, `PermitEmptyPasswords`, `MaxAuthTries`, `X11Forwarding`. Each value shows the file that sets it, or `(default)`. Also shows the ports, the authorized key count for your login user (`SUDO_USER` or the current user) and root, the service state, and every config file in read order.
 
-The config parser follows sshd's rules: `Include` expands in place (globs sorted, relative paths under `/etc/ssh`), the **first** value of a keyword wins, `Port` lines **accumulate**, values inside `Match` blocks are conditional (ignored, with a `·` note), and `ChallengeResponseAuthentication` is read as `KbdInteractiveAuthentication`.
+The config parser follows sshd's rules: `Include` expands in place like sshd's `glob(3)` (`*`, `?`, `[0-9]` classes, wildcards in directory names too, dotfiles skipped, results sorted, relative paths under `/etc/ssh`), nested includes are followed, the **first** value of a keyword wins, `Port` lines **accumulate**, values inside `Match` blocks are conditional (ignored, with a `·` note), and `ChallengeResponseAuthentication` is read as `KbdInteractiveAuthentication`.
 
 ### `sq linux ssh review`
 
@@ -128,7 +136,7 @@ The config parser follows sshd's rules: `Include` expands in place (globs sorted
 | `X11Forwarding yes` (Debian's default config) | `⚠` |
 | Port | `·` (22 is fine: a custom port only reduces log noise) |
 | A file read earlier than `10-sq.conf` overrides it | `⚠` naming that file |
-| `sshd_config` doesn't include `sshd_config.d/*.conf` | `⚠` (the drop-in would be ignored) |
+| No `Include` (outside `Match`, at any nesting level) matches `sshd_config.d/10-sq.conf` | `⚠` (the drop-in would be ignored). Not reported when a config file couldn't be read: the Include may be in it |
 
 ### `sq linux ssh update [--password-auth yes|no] [--root-login prohibit-password|no|forced-commands-only|yes] [--port N] [--max-auth-tries 1-10] [--x11 yes|no] [--no-revert] [-y] [--dry-run]`
 
@@ -146,13 +154,14 @@ Port 2222                            # only when not 22
 ```
 
 **Refused (lockout guards):**
+- Any update when `sshd_config` doesn't include the drop-in (every file was readable and no `Include` matches `sshd_config.d/10-sq.conf`): sshd would silently ignore it. sq prints the line to add: `Include /etc/ssh/sshd_config.d/*.conf`.
 - `PasswordAuthentication no` when your login user has no key in `authorized_keys`.
 - `PermitRootLogin no` (or `forced-commands-only`) when you are logged in as root.
 - `prohibit-password` when you're root and root has no key.
 - A new `Port` when another file already has a `Port` line: sshd listens on **every** Port line, so a drop-in can't replace it.
 - A port that another process already listens on.
 
-**Then:** writes the file → `sshd -t` (on failure the previous file is restored and nothing is reloaded) → if the port changed and ufw is enabled, `ufw allow <port>/tcp comment 'sq: ssh'` → `systemctl reload ssh` (or `daemon-reload` + `restart ssh.socket` when socket-activated) → the keep-or-revert confirmation. A port change also reminds you to open it in your provider's cloud firewall. Re-running with the same values prints `✓ already up to date`.
+**Then:** writes the file → `sshd -t` (on failure the previous file is restored and nothing is reloaded) → if the port changed and ufw is enabled, `ufw allow <port>/tcp comment 'sq: ssh'` (open to everyone, like the firewall topic's SSH rule) → `systemctl reload ssh` (or `daemon-reload` + `restart ssh.socket` when socket-activated) → the keep-or-revert confirmation. With a port change under ufw, the ufw rule files are backed up as well, and the revert also runs `ufw reload`, so a revert removes the new port's rule too. A port change also reminds you to open it in your provider's cloud firewall. Re-running with the same values prints `✓ already up to date`.
 
 ---
 
@@ -160,14 +169,21 @@ Port 2222                            # only when not 22
 
 **Detection:** ufw active (`ufw status verbose`; `ufw show added` lists rules while ufw is inactive), firewalld active, or an nftables `hook input` chain with `policy drop`. Public listeners come from `ss -tulnH` (`-p` with root for process names). Loopback and link-local addresses don't count as public.
 
-**`show`:** backend and default policies, ufw rules (with comments), and a table of public listening ports with `allowed` / `blocked` / `exposed`, plus the SSH port and Docker presence.
+**Reading ufw's output:**
+- **`ufw status`:** each rule line is split at the action word (`ALLOW`, `LIMIT`, `DENY`, `REJECT`, with optional `IN` / `OUT`). A long `To` column such as `51820,51821/udp on wg0` leaves only one space before the action, so it can't be split at double spaces. The `(v6)` marker may appear before or after `on <iface>`. App-profile rules read `22/tcp (OpenSSH)` or `80,443/tcp (Nginx Full (v6))`: their ports count as open, but sq doesn't manage (or delete) them.
+- **`ufw show added`** (rules while ufw is inactive): only plain shapes are mapped to `ufw status` form: `allow|limit|deny|reject [in] [on <iface>] [from <addr>|any] [to any] [port <port>|app <name>] [proto P]`, plus the short form `ufw allow 22/tcp`. A source address goes to the From column (`from 10.0.0.0/8 to any port 5432` → `5432` from `10.0.0.0/8`). Anything else (a specific destination address, a source port, `out` rules, …) is kept as raw text and is never counted as open.
+- **Restricted rules** (`… on wg0`, or from a specific address) don't make a port open to everyone. They are shown and reviewed separately.
+
+**`show`:** backend and default policies, ufw rules (with comments), and a table of public listening ports with `allowed` / `allowed on <iface> only` / `blocked` / `exposed`, plus the SSH port and Docker presence.
 
 **`review`:**
 - `✗` no host firewall (the note mentions that a cloud firewall may still filter).
-- `✗` ufw default incoming policy `allow`.
+- `✗` ufw default incoming policy `allow` (`deny` and `reject` are both `✓`).
 - `✗` SSH port not allowed (new logins blocked).
+- `·` SSH port allowed only through rules of its own that are restricted, e.g. `from 203.0.113.5` (an admin IP) or `on interface wg0` (a VPN): logins from anywhere else are blocked. That's usually deliberate, so sq only reports it.
+- `⚠` SSH port without any rule of its own, reachable only through a whole-interface rule (`ufw allow in on tailscale0`, `lxdbr0`, `docker0`): every other interface blocks new logins. It may be a VPN-only setup on purpose, or an accidental lockout through a bridge interface.
 - `⚠` ports reachable from the internet when there's no firewall.
-- `·` lines for what's open to everyone, `✓` for listeners blocked by ufw, `·` for allowed ports nothing listens on.
+- `·` lines for what's open to everyone and what's `open only on specific interfaces`, `✓` for listeners blocked by ufw, `·` for allowed ports nothing listens on.
 - `⚠` when Docker publishes ports (they bypass ufw through Docker's own iptables rules; `·` when Docker is installed but publishes nothing).
 
 **`update [--allow <ports>|-] [--ssh allow|limit] [--no-revert] [-y] [--dry-run]`** (ufw only):
@@ -175,7 +191,15 @@ Port 2222                            # only when not 22
 - Prompts for:
   - **allowed ports:** default is the current simple rules plus `80/tcp` / `443/tcp` when a web server listens publicly. The SSH port is always kept, including the port of the current session.
   - **SSH rule:** `allow`, or `limit` (blocks an IP after 6 connections in 30 s).
-- Plans the commands: installs ufw if missing (before the backup, so a revert restores the fresh defaults), `ufw default deny incoming`, `ufw default allow outgoing`, `ufw <allow|limit> <ssh>/tcp comment 'sq: ssh'`, `ufw allow <port> comment 'sq'` for ports not already open (including via multi-port or app-profile rules), `ufw delete <allow|limit> <port>` for simple open rules you removed from the list, and `ufw --force enable` when inactive.
+- Plans the commands:
+  - installs ufw if missing (before the backup, so a revert restores the fresh defaults);
+  - `ufw default deny incoming` unless the incoming policy already is `deny` or `reject`;
+  - `ufw default allow outgoing` only when ufw is being enabled (a stricter outgoing policy you set on an active ufw is kept);
+  - `ufw <allow|limit> <ssh>/tcp comment 'sq: ssh'`, unless that exact rule already exists;
+  - `ufw allow <port> comment 'sq'` for ports not already open to everyone (including via multi-port or app-profile rules). A rule this same plan deletes doesn't count as keeping a port open;
+  - `ufw delete <allow|limit> <port>` for simple open rules you removed from the list;
+  - `ufw --force enable` when inactive.
+- **SSH is always opened to everyone.** When the SSH port is currently allowed only from some addresses or on some interfaces (an admin-IP allowlist, SSH over a VPN), the update prints e.g. `⚠ SSH 22/tcp is allowed only from 203.0.113.5 now: this update also opens it to everyone (sq always keeps SSH reachable)`. If you want SSH reachable only from your IPs or through a VPN, manage ufw yourself and don't run `firewall update`.
 - Rules restricted to an address or interface are listed as `kept as is`.
 - Applied with the keep-or-revert confirmation. The revert restores `/etc/ufw/user*.rules`, `/etc/default/ufw`, and `/etc/ufw/ufw.conf`, then runs `ufw reload` (or `ufw --force disable` if ufw was inactive before).
 
@@ -218,7 +242,7 @@ Recommended set (19 keys):
 
 - **`show`:**
   - Pending updates: `apt-get -s upgrade --with-new-pkgs` on the cached lists, no root needed. A package is "security" when its origin contains `-security`. Packages kept back are listed too.
-  - Package list age, running vs. newest installed kernel (`/boot/vmlinuz-*`, compared chunk by chunk), and `/run/reboot-required(.pkgs)`.
+  - Package list age, running vs. newest installed kernel, and `/run/reboot-required(.pkgs)`. Only kernels of the **same flavor** as the running one count (`6.1.0-28-amd64` → `amd64`, `6.8.0-45-generic` → `generic`), so a `-cloud-amd64` kernel installed next to `-amd64` isn't mistaken for a pending update. When a name is ambiguous (`6.12.22-686-pae`: ABI `686` with flavor `pae`, or flavor `686-pae`), any shared reading counts. Versions are compared chunk by chunk, and a reboot is needed only when a **newer** kernel of that flavor is in `/boot/vmlinuz-*`.
   - unattended-upgrades: installed, plus effective `APT::Periodic::*` from `apt-config dump`, the apt-daily timers, last run, and auto-reboot.
   - Unused packages (`apt-get -s autoremove`) and apt cache size.
 - **`review`:**
@@ -347,12 +371,13 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
     - `✗` invalid `daemon.json`.
   - `⚠` containers created **before** the limit still log without one. Recreate them, e.g. `docker compose up -d --force-recreate`.
   - `⚠` container logs over 1G in total (fix: `sq linux docker clean`), otherwise `·` with the largest log.
+  - `·` log sizes sq couldn't read: either `need root` (no sudo without a password prompt), or `log size unknown (file missing?)` with the container names. An unreadable log never counts as 0 B, so the review doesn't report a false all-clear.
 - **`update [--max-size <size>] [--max-file 1-100] [--restart yes|no]`:**
   1. Merges `log-opts.max-size` (written lowercase, e.g. `10m`) and `max-file` (as strings, as dockerd requires) into `daemon.json`. Other keys are kept and the previous file is saved as `daemon.json.sq-bak`.
   2. Validates with `dockerd --validate` (Docker ≥ 23; skipped on older versions). If validation fails, the previous file is restored.
   3. Restarts docker only if you say so (default `no`). Without live-restore, running containers restart with it.
   - Refused for drivers other than json-file / local.
-- **`clean [--larger-than <size>]`:** `truncate -s 0` on every container log bigger than the threshold (default `100M`), then reports the space freed.
+- **`clean [--larger-than <size>]`:** `truncate -s 0` on every container log bigger than the threshold (default `100M`), then reports the space freed. Logs whose size can't be read are listed as `skipped`; when that's because root reads are unavailable, `clean` stops with an error instead.
 
 ---
 

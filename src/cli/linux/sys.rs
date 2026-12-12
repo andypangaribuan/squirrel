@@ -133,30 +133,74 @@ pub fn find_bin(name: &str) -> Option<String> {
         .map(|p| p.to_string_lossy().to_string())
 }
 
-/// `*` / `?` wildcard match, as used by sshd `Include` patterns and sysctl.d globs.
+/// Shell-style glob for one path component: `*`, `?`, `[0-9]`, `[!a]`.
 pub fn wildcard_match(pattern: &str, name: &str) -> bool {
     let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
     let (mut pi, mut ni, mut star, mut mark) = (0usize, 0usize, None::<usize>, 0usize);
     while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some(pi);
-            mark = ni;
-            pi += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            mark += 1;
-            ni = mark;
-        } else {
-            return false;
+        let step = match p.get(pi) {
+            Some('*') => {
+                star = Some(pi);
+                mark = ni;
+                pi += 1;
+                continue;
+            }
+            Some('?') => Some(pi + 1),
+            Some('[') => match class_match(&p, pi, n[ni]) {
+                Some((true, next)) => Some(next),
+                Some((false, _)) => None,
+                None => (n[ni] == '[').then_some(pi + 1), // unterminated: a literal '['
+            },
+            Some(c) if *c == n[ni] => Some(pi + 1),
+            _ => None,
+        };
+        match (step, star) {
+            (Some(next), _) => {
+                pi = next;
+                ni += 1;
+            }
+            (None, Some(s)) => {
+                pi = s + 1;
+                mark += 1;
+                ni = mark;
+            }
+            (None, None) => return false,
         }
     }
     while pi < p.len() && p[pi] == '*' {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// A glob character class at `p[pi] == '['` (`[0-9]`, `[!a]`, `[^a]`): (matches `c`, index after `]`), or `None`
+/// when the class is not terminated.
+fn class_match(p: &[char], pi: usize, c: char) -> Option<(bool, usize)> {
+    let mut i = pi + 1;
+    let negate = matches!(p.get(i), Some('!' | '^'));
+    if negate {
+        i += 1;
+    }
+    let start = i;
+    let mut matched = false;
+    while i < p.len() && (p[i] != ']' || i == start) {
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            matched |= p[i] <= c && c <= p[i + 2];
+            i += 3;
+        } else {
+            matched |= p[i] == c;
+            i += 1;
+        }
+    }
+    (i < p.len()).then_some((matched != negate, i + 1))
+}
+
+/// A glob over a whole path, component by component (`*` doesn't cross `/`): `/etc/ssh/*.d/[0-9]*.conf`.
+pub fn glob_path_match(pattern: &str, path: &str) -> bool {
+    // `//` and `/./` name the same directory (`Include ./sshd_config.d/*.conf` → `/etc/ssh/./sshd_config.d/…`)
+    let parts = |s: &str| s.split('/').filter(|c| !c.is_empty() && *c != ".").map(String::from).collect::<Vec<_>>();
+    let (pp, cp) = (parts(pattern), parts(path));
+    pattern.starts_with('/') == path.starts_with('/') && pp.len() == cp.len() && pp.iter().zip(&cp).all(|(p, c)| wildcard_match(p, c))
 }
 
 pub fn command_exists(bin: &str) -> bool {
@@ -444,6 +488,147 @@ impl FileBackup {
 pub struct RevertTimer {
     unit: String,
     script_path: String,
+    /// Keep-or-revert lock: `mkdir` is atomic, so whoever creates this directory first decides. The revert script
+    /// exits without touching anything when sq created it ("keep"), and sq knows the revert ran when the script did.
+    decided: String,
+    /// Epoch seconds at which the timer fires.
+    deadline: u64,
+}
+
+/// The revert script: claims the keep-or-revert decision (`mkdir` is atomic), then restores. `revert.sh force`
+/// (sq's own revert) restores even when the timer got there first, e.g. while a slow apply was still running.
+pub fn revert_script_content(name: &str, decided: &str, script: &str) -> String {
+    format!(
+        "#!/bin/sh\n# written by sq: undoes the last `sq linux {}` change unless you confirmed it\n\
+         # sq (keep) and this script (revert) both try to create the directory below: only the first one succeeds\n\
+         # (if mkdir fails for another reason, e.g. a full disk, the revert still runs)\n\
+         if [ \"$1\" = force ]; then mkdir -p {d} 2>/dev/null; \
+         else mkdir {d} 2>/dev/null || {{ [ -d {d} ] && {{ echo 'sq: this change was already kept or reverted: nothing to do' >&2; exit 0; }}; }}; fi\n{s}\n",
+        name,
+        d = util::shell_single_quote(decided),
+        s = script
+    )
+}
+
+fn epoch_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Active `sq-revert-*` units (a timer still waiting, or a revert running) left by an earlier run of any topic:
+/// the ssh revert restores ufw's files too, so an ssh and a firewall revert can undo each other's changes.
+pub fn pending_reverts() -> Vec<(String, String)> {
+    let (_, out) = util::exec("systemctl list-units --all --no-legend --plain 'sq-revert-*' 2>/dev/null", false, false);
+    parse_pending_units(&out)
+}
+
+/// `systemctl list-units --plain` lines (`unit load active sub description…`) → active units with their sub-state:
+/// a timer is still waiting (`waiting`) or has fired (`running`, while its revert service runs).
+fn parse_pending_units(out: &str) -> Vec<(String, String)> {
+    out.lines()
+        .filter_map(|l| {
+            let cols: Vec<&str> = l.split_whitespace().collect();
+            (cols.len() >= 4 && matches!(cols[2], "active" | "activating" | "reloading"))
+                .then(|| (cols[0].to_string(), cols[3].to_string()))
+        })
+        .collect()
+}
+
+/// Start of an ssh / firewall update on a real host (not --dry-run), before reading any state:
+/// the update lock (a second terminal is told another update runs, and this run plans from current state), then
+/// no earlier auto-revert may be waiting (it would undo what this run changes).
+pub fn begin_guarded_update() -> Option<UpdateLock> {
+    let lock = take_update_lock();
+    refuse_if_revert_pending();
+    lock
+}
+
+/// Before the first change (after "already up to date" and the plan): the keep-or-revert prompt needs a terminal and
+/// systemd-run, unless --no-revert.
+pub fn require_revert_tools(no_revert: bool) {
+    if no_revert {
+        return;
+    }
+    if !stdin_is_terminal() {
+        eprintln!("{} the keep-or-revert confirmation needs a terminal: add --no-revert to apply without it", color::bold_red("error:"));
+        std::process::exit(1);
+    }
+    if !command_exists("systemd-run") {
+        eprintln!("{} systemd-run not found: the auto-revert timer needs systemd", color::bold_red("error:"));
+        eprintln!("  add {} to apply without the safety timer", color::yellow("--no-revert"));
+        std::process::exit(1);
+    }
+}
+
+/// Held while an ssh / firewall update runs; the kernel releases it when sq exits (or dies).
+pub struct UpdateLock {
+    _file: std::fs::File,
+}
+
+/// Only one `sq linux ssh|firewall update` at a time: two terminals would back up and revert over each other.
+/// `None` (with a warning) when no lock file can be opened; the pending-revert check still runs.
+pub fn take_update_lock() -> Option<UpdateLock> {
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+    let path = if Path::new("/run/lock").is_dir() { "/run/lock/sq-linux-update.lock" } else { "/tmp/sq-linux-update.lock" };
+    // created by whoever runs first (root or a sudo user) as 0644 whatever the umask; others only need to read it
+    let file = match OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o644).open(path) {
+        Ok(f) => {
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o644));
+            f
+        }
+        Err(_) => match OpenOptions::new().read(true).open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("{}", color::yellow(&format!("⚠ could not open the update lock {} ({}): continuing without it", path, e)));
+                return None;
+            }
+        },
+    };
+    // SAFETY: flock on a file descriptor we own; LOCK_NB never blocks.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        eprintln!("{} another `sq linux ssh/firewall update` is running on this server: finish it first", color::bold_red("refused:"));
+        std::process::exit(1);
+    }
+    Some(UpdateLock { _file: file })
+}
+
+/// Exit when an earlier ssh / firewall update is still waiting to auto-revert (or reverting): it would undo what this
+/// run changes, or a rerun would print "already up to date" seconds before the old change is rolled back.
+pub fn refuse_if_revert_pending() {
+    // `sq-revert-<topic>-<pid>.timer` → topic
+    let topic = |unit: &str| {
+        unit.trim_start_matches("sq-revert-")
+            .rsplit_once('-')
+            .map(|(t, _)| t.split('.').next().unwrap_or(t).to_string())
+            .unwrap_or_default()
+    };
+    let pending = pending_reverts();
+    if !pending.is_empty() {
+        match pending.iter().find(|(u, sub)| u.ends_with(".timer") && sub == "waiting").map(|(u, _)| u) {
+            Some(timer) => {
+                eprintln!(
+                    "{} an earlier `sq linux {} update` is still waiting to auto-revert ({})",
+                    color::bold_red("refused:"),
+                    topic(timer),
+                    timer
+                );
+                eprintln!(
+                    "  wait up to {}s for it to fire (it restores the previous configuration unless that change was confirmed),",
+                    REVERT_SECS + REVERT_GRACE_SECS
+                );
+                eprintln!("  or keep that change now with:");
+                eprintln!("    {}", color::yellow(&sudo(&format!("systemctl stop {}", timer))));
+            }
+            None => eprintln!(
+                "{} an earlier `sq linux {} update` is being reverted right now ({}): wait a few seconds and run again",
+                color::bold_red("refused:"),
+                topic(&pending[0].0),
+                pending[0].0
+            ),
+        }
+        std::process::exit(1);
+    }
 }
 
 impl RevertTimer {
@@ -452,16 +637,16 @@ impl RevertTimer {
             return Err("systemd-run not found".to_string());
         }
         let script_path = format!("{}/{}/revert.sh", REVERT_DIR, name);
-        write_root_file_mode(
-            &script_path,
-            &format!("#!/bin/sh\n# written by sq: undoes the last `sq linux {}` change\n{}\n", name, script),
-            "0700",
-        )?;
+        let decided = format!("{}/{}/decided", REVERT_DIR, name);
+        write_root_file_mode(&script_path, &revert_script_content(name, &decided, script), "0700")?;
+        if util::exec(&sudo(&format!("rm -rf {}", util::shell_single_quote(&decided))), false, false).0 {
+            return Err(format!("could not reset {}", decided));
+        }
         let unit = format!("sq-revert-{}-{}", name, std::process::id());
         // An absolute time (not --on-active): a monotonic timer restarts its countdown on every
         // `systemctl daemon-reload` (e.g. a package install), which could postpone the revert indefinitely.
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let at = format_utc_calendar(now + REVERT_SECS + REVERT_GRACE_SECS);
+        let deadline = epoch_now() + REVERT_SECS + REVERT_GRACE_SECS;
+        let at = format_utc_calendar(deadline);
         let cmd = sudo(&format!(
             "systemd-run --quiet --collect --unit={} --on-calendar={} --timer-property=AccuracySec=1s /bin/sh {}",
             unit,
@@ -469,30 +654,66 @@ impl RevertTimer {
             script_path
         ));
         let (is_err, out) = util::exec(&cmd, false, false);
-        if is_err { Err(out.trim().to_string()) } else { Ok(Self { unit, script_path }) }
+        if is_err { Err(out.trim().to_string()) } else { Ok(Self { unit, script_path, decided, deadline }) }
     }
 
-    fn pending(&self) -> bool {
-        let (_, out) = util::exec(&sudo(&format!("systemctl show -p SubState --value {}.timer", self.unit)), false, false);
-        out.trim() == "waiting"
+    /// `false` when the timer could not be stopped (e.g. sudo failed): it is still armed.
+    fn stop(&self) -> bool {
+        !util::exec(&sudo(&format!("systemctl stop {}.timer", self.unit)), false, false).0
     }
 
-    fn stop(&self) {
-        let _ = util::exec(&sudo(&format!("systemctl stop {}.timer", self.unit)), false, false);
+    /// Seconds left to answer, keeping the grace period so sq reverts itself before the timer does.
+    fn seconds_to_answer(&self) -> u64 {
+        self.deadline.saturating_sub(epoch_now() + REVERT_GRACE_SECS)
     }
 
-    /// Cancel the revert; `false` when it already ran.
-    pub fn cancel(&self) -> bool {
-        let pending = self.pending();
-        self.stop();
-        pending
+    /// Wait (up to 30s) for a revert the timer started to finish: stopping a timer doesn't stop the service it started.
+    fn wait_revert_done(&self) {
+        for _ in 0..60 {
+            let (_, out) = util::exec(&format!("systemctl is-active {}.service", self.unit), false, false);
+            if !matches!(out.trim(), "active" | "activating" | "deactivating" | "reloading") {
+                return;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
     }
 
-    /// Run the revert script now (and drop the timer).
+    /// Keep the change. Race-free: sq and the revert script both try to create the `decided` directory and only one
+    /// can, so a timer firing at the same moment either finds it (and exits) or wins (and sq reports the revert).
+    pub fn cancel(&self) -> CancelResult {
+        let d = util::shell_single_quote(&self.decided);
+        let script = format!("mkdir {d} 2>/dev/null && echo kept || {{ [ -d {d} ] && echo reverted || echo error; }}", d = d);
+        let (_, out) = util::exec(&sudo(&format!("sh -c {}", util::shell_single_quote(&script))), false, false);
+        match out.trim() {
+            "kept" => {
+                if !self.stop() {
+                    // Harmless: when the timer fires, the script finds the decision and exits.
+                    eprintln!("{}", color::gray(&format!("note: {}.timer could not be stopped; it will fire and do nothing", self.unit)));
+                }
+                CancelResult::Cancelled
+            }
+            "reverted" => {
+                self.wait_revert_done();
+                CancelResult::AlreadyRan
+            }
+            _ => CancelResult::Failed(format!("could not cancel {}.timer (sudo failed?)", self.unit)),
+        }
+    }
+
+    /// Run the revert now (and drop the timer). When the timer got there first, let its revert finish before
+    /// restoring again: two restores at once would copy the same files and reload the service concurrently.
     pub fn revert_now(&self) -> bool {
         self.stop();
-        !util::exec(&sudo(&format!("/bin/sh {}", self.script_path)), false, false).0
+        self.wait_revert_done();
+        !util::exec(&sudo(&format!("/bin/sh {} force", self.script_path)), false, false).0
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelResult {
+    Cancelled,
+    AlreadyRan,
+    Failed(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -562,23 +783,34 @@ pub fn guarded_apply(name: &str, revert_script: &str, test_cmd: &str, no_revert:
         std::process::exit(1);
     }
 
-    println!();
-    println!("{} keep this session open. In a NEW terminal, check that you can still log in:", color::yellow("⚠"));
-    println!("    {}", color::cyan(test_cmd));
-    println!(
-        "  {}",
-        color::gray(&format!("no answer within {}s (or this session drops) → sq reverts the change automatically", REVERT_SECS))
-    );
-    match ask_keep("does the new login work? keep the change?", REVERT_SECS) {
-        KeepAnswer::Keep => {
-            if timer.cancel() {
+    // The timer was set before apply: whatever apply took comes off the time to answer.
+    let secs = timer.seconds_to_answer();
+    let answer = if secs < 10 {
+        println!("{} applying took too long to leave time for the login check", color::yellow("⚠"));
+        KeepAnswer::Timeout
+    } else {
+        println!();
+        println!("{} keep this session open. In a NEW terminal, check that you can still log in:", color::yellow("⚠"));
+        println!("    {}", color::cyan(test_cmd));
+        println!("  {}", color::gray(&format!("no answer within {}s (or this session drops) → sq reverts the change automatically", secs)));
+        ask_keep("does the new login work? keep the change?", secs)
+    };
+    match answer {
+        KeepAnswer::Keep => match timer.cancel() {
+            CancelResult::Cancelled => {
                 println!("{} kept: auto-revert cancelled", color::green("✓"));
                 true
-            } else {
+            }
+            CancelResult::AlreadyRan => {
                 println!("{} the auto-revert already ran: the previous configuration is back; run the update again", color::yellow("⚠"));
                 false
             }
-        }
+            CancelResult::Failed(why) => {
+                eprintln!("{} {}: the auto-revert may still restore the previous configuration", color::bold_red("✗"), why);
+                eprintln!("  to keep the change, run now: {}", color::yellow(&sudo(&format!("systemctl stop {}.timer", timer.unit))));
+                false
+            }
+        },
         answer => {
             let why = if answer == KeepAnswer::Timeout { "no confirmation" } else { "not confirmed" };
             let ok = timer.revert_now();
@@ -1052,7 +1284,8 @@ pub fn normalize_time_input(raw: &str) -> Result<String, String> {
         return Err(err());
     }
     match parse_timespan(s) {
-        Some(secs) if secs > 0 => Ok(s.to_string()),
+        // `1w 2d` → `1w2d`: systemd accepts both, and the value ends up unquoted in commands like --vacuum-time=
+        Some(secs) if secs > 0 => Ok(s.split_whitespace().collect()),
         _ => Err(err()),
     }
 }
@@ -1314,6 +1547,8 @@ mod tests {
     fn test_normalize_time_input() {
         assert_eq!(normalize_time_input("7d"), Ok("7d".to_string()));
         assert_eq!(normalize_time_input(" 1month "), Ok("1month".to_string()));
+        assert_eq!(normalize_time_input("1w 2d"), Ok("1w2d".to_string()), "no spaces: the value is used unquoted in commands");
+        assert_eq!(normalize_time_input("7 d"), Ok("7d".to_string()));
         assert!(normalize_time_input("7").is_err(), "bare number would mean seconds");
         assert!(normalize_time_input("0d").is_err());
         assert!(normalize_time_input("7days!").is_err());
@@ -1415,6 +1650,50 @@ mod tests {
             restore.contains("then cp -a '/var/lib/sq/revert/ssh/etc__ssh__sshd_config.d__10-sq.conf' '/etc/ssh/sshd_config.d/10-sq.conf'")
         );
         assert!(restore.contains("else rm -f '/etc/ssh/sshd_config.d/10-sq.conf'"));
+    }
+
+    #[test]
+    fn test_glob_classes_and_paths() {
+        assert!(wildcard_match("[0-9]*.conf", "10-sq.conf"));
+        assert!(!wildcard_match("[!0-9]*.conf", "10-sq.conf"));
+        assert!(wildcard_match("[a-z]?-sq.conf", "x0-sq.conf"));
+        assert!(wildcard_match("*.conf", "10-sq.conf") && !wildcard_match("*.conf", "10-sq.conf~"));
+        assert!(wildcard_match("a[", "a["), "an unterminated class is a literal '['");
+        assert!(glob_path_match("/etc/ssh/sshd_config.d/[0-9]*.conf", "/etc/ssh/sshd_config.d/10-sq.conf"));
+        assert!(glob_path_match("/etc/ssh/*.d/*.conf", "/etc/ssh/sshd_config.d/10-sq.conf"));
+        assert!(!glob_path_match("/etc/ssh/*.conf", "/etc/ssh/sshd_config.d/10-sq.conf"), "* doesn't cross /");
+        assert!(glob_path_match("/etc/ssh/./sshd_config.d/*.conf", "/etc/ssh/sshd_config.d/10-sq.conf"), "Include ./sshd_config.d/*.conf");
+        assert!(glob_path_match("/etc/ssh//sshd_config.d/*.conf", "/etc/ssh/sshd_config.d/10-sq.conf"));
+        assert!(!glob_path_match("etc/ssh/sshd_config.d/*.conf", "/etc/ssh/sshd_config.d/10-sq.conf"));
+    }
+
+    #[test]
+    fn test_revert_script_claims_the_decision_first() {
+        let s = revert_script_content("ssh", "/var/lib/sq/revert/ssh/decided", "cp -a a b; systemctl reload ssh");
+        let lines: Vec<&str> = s.lines().filter(|l| !l.starts_with('#')).collect();
+        // exits only when the decision directory already exists; any other mkdir failure still reverts;
+        // `force` (sq's own revert) always restores
+        assert_eq!(
+            lines[0],
+            "if [ \"$1\" = force ]; then mkdir -p '/var/lib/sq/revert/ssh/decided' 2>/dev/null; else mkdir '/var/lib/sq/revert/ssh/decided' 2>/dev/null || { [ -d '/var/lib/sq/revert/ssh/decided' ] && { echo 'sq: this change was already kept or reverted: nothing to do' >&2; exit 0; }; }; fi"
+        );
+        assert_eq!(lines[1], "cp -a a b; systemctl reload ssh");
+        assert!(s.starts_with("#!/bin/sh\n"));
+    }
+
+    #[test]
+    fn test_parse_pending_units() {
+        let out = "sq-revert-ssh-41.timer   loaded active   waiting Run /bin/sh /var/lib/sq/revert/ssh/revert.sh\n\
+                   sq-revert-ssh-40.service loaded inactive dead    /bin/sh /var/lib/sq/revert/ssh/revert.sh\n\
+                   sq-revert-ssh-39.service loaded activating start /bin/sh /var/lib/sq/revert/ssh/revert.sh\n";
+        assert_eq!(
+            parse_pending_units(out),
+            vec![
+                ("sq-revert-ssh-41.timer".to_string(), "waiting".to_string()),
+                ("sq-revert-ssh-39.service".to_string(), "start".to_string())
+            ]
+        );
+        assert!(parse_pending_units("").is_empty());
     }
 
     #[test]

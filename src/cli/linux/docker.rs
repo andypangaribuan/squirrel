@@ -204,8 +204,10 @@ fn read_containers() -> Option<Vec<ContainerLog>> {
     let format = r#"'{{.Name}}|{{.HostConfig.LogConfig.Type}}|{{index .HostConfig.LogConfig.Config "max-size"}}|{{.LogPath}}'"#;
     let mut list = parse_inspect(&docker_out(&format!("inspect --format {} {}", format, ids.join(" ")))?);
     let paths: Vec<String> = list.iter().filter(|c| !c.path.is_empty()).map(|c| util::shell_single_quote(&c.path)).collect();
+    // `; exit 0`: one missing log file (deleted by hand) must not hide the sizes of all the others.
+    let script = format!("stat -c '%s %n' {} 2>/dev/null; exit 0", paths.join(" "));
     if !paths.is_empty()
-        && let Some(out) = sys::exec_root_noninteractive(&format!("stat -c '%s %n' {}", paths.join(" ")))
+        && let Some(out) = sys::exec_root_noninteractive(&format!("sh -c {}", util::shell_single_quote(&script)))
     {
         let sizes = parse_stat_sizes(&out);
         for c in list.iter_mut() {
@@ -224,6 +226,8 @@ pub struct DockerState {
     pub daemon_json_error: Option<String>,
     /// `None` when the docker CLI is not reachable (needs root or the docker group).
     pub containers: Option<Vec<ContainerLog>>,
+    /// Root reads work (log files are root-only): unknown sizes then mean missing files, not missing rights.
+    pub root_reads: bool,
 }
 
 impl DockerState {
@@ -249,6 +253,7 @@ pub fn load_state() -> DockerState {
         }
     }
     s.containers = if s.running { read_containers() } else { None };
+    s.root_reads = sys::root_reads_available();
     s
 }
 
@@ -295,6 +300,12 @@ pub fn review(s: &DockerState) -> Vec<Finding> {
                     old.len(),
                     old.join(", ")
                 )));
+            }
+            let unknown: Vec<&str> = list.iter().filter(|c| !c.path.is_empty() && c.bytes.is_none()).map(|c| c.name.as_str()).collect();
+            if !unknown.is_empty() && !s.root_reads {
+                f.push(sys::info("container log sizes need root (sudo without a password prompt, or run as root)"));
+            } else if !unknown.is_empty() {
+                f.push(sys::info(format!("log size unknown (file missing?): {}", unknown.join(", "))));
             }
             let total: u64 = list.iter().filter_map(|c| c.bytes).sum();
             if let Some(big) = list.iter().filter(|c| c.bytes.is_some()).max_by_key(|c| c.bytes) {
@@ -568,8 +579,17 @@ fn run_clean(args: &[String]) {
     } else {
         Vec::new()
     };
+    let with_log: Vec<&ContainerLog> = containers.iter().filter(|c| !c.path.is_empty()).collect();
+    if real && with_log.iter().any(|c| c.bytes.is_none()) && !sys::root_reads_available() {
+        eprintln!("{} cannot read the container log sizes (they need root)", color::bold_red("error:"));
+        std::process::exit(1);
+    }
+    let unknown: Vec<&str> = with_log.iter().filter(|c| c.bytes.is_none()).map(|c| c.name.as_str()).collect();
     let total: u64 = containers.iter().filter_map(|c| c.bytes).sum();
     println!("{}  container logs {}", color::bold_green("docker"), color::cyan(&sys::format_size(total)));
+    if !unknown.is_empty() {
+        println!("{} log size unknown, skipped (file missing?): {}", color::yellow("⚠"), unknown.join(", "));
+    }
 
     let Some(threshold) = sys::resolve_value(
         &opts,
@@ -700,7 +720,7 @@ mod tests {
     }
 
     fn state(doc: Option<Value>, containers: Option<Vec<ContainerLog>>) -> DockerState {
-        DockerState { installed: true, running: true, daemon_json: doc, daemon_json_error: None, containers }
+        DockerState { installed: true, running: true, daemon_json: doc, daemon_json_error: None, containers, root_reads: true }
     }
 
     #[test]

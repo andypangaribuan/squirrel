@@ -107,21 +107,34 @@ fn split_keyword(line: &str) -> (&str, &str) {
     (&line[..idx], rest)
 }
 
+/// Expand an `Include` pattern like glob(3) does: any component may hold `*`, `?` or `[...]` (`/etc/ssh/*.d/*.conf`),
+/// `*` doesn't match a leading dot, results are sorted. Relative patterns are resolved by the caller.
 fn expand_glob(pattern: &str) -> Vec<String> {
-    let path = Path::new(pattern);
-    let (Some(dir), Some(file_pat)) = (path.parent(), path.file_name().map(|f| f.to_string_lossy().to_string())) else {
-        return Vec::new();
-    };
-    if !file_pat.contains(['*', '?']) {
-        return if path.exists() { vec![pattern.to_string()] } else { Vec::new() };
+    let mut paths = vec![if pattern.starts_with('/') { "/".to_string() } else { ".".to_string() }];
+    // `//` and `/./` are skipped, so file names come out clean (`/etc/ssh/sshd_config.d/10-sq.conf`)
+    for comp in pattern.split('/').filter(|c| !c.is_empty() && *c != ".") {
+        let join = |base: &str, name: &str| if base.ends_with('/') { format!("{}{}", base, name) } else { format!("{}/{}", base, name) };
+        let mut next = Vec::new();
+        for base in &paths {
+            if !comp.contains(['*', '?', '[']) {
+                next.push(join(base, comp));
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(base) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if (!name.starts_with('.') || comp.starts_with('.')) && wildcard_match(comp, &name) {
+                    next.push(join(base, &name));
+                }
+            }
+        }
+        paths = next;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> =
-        entries.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| wildcard_match(&file_pat, n)).collect();
-    names.sort();
-    names.into_iter().map(|n| dir.join(n).to_string_lossy().to_string()).collect()
+    paths.retain(|p| Path::new(p).exists());
+    paths.sort();
+    paths
 }
 
 type ReadFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -131,11 +144,11 @@ type ExpandFn<'a> = &'a dyn Fn(&str) -> Vec<String>;
 /// keyword wins, `Port` accumulates, and settings inside `Match` blocks are conditional (ignored here).
 pub fn parse_sshd_config(main: &str, read: ReadFn, expand: ExpandFn) -> SshdConfig {
     let mut cfg = SshdConfig::default();
-    parse_file(main, main, read, expand, &mut cfg, 0);
+    parse_file(main, read, expand, &mut cfg, 0);
     cfg
 }
 
-fn parse_file(path: &str, main: &str, read: ReadFn, expand: ExpandFn, cfg: &mut SshdConfig, depth: usize) {
+fn parse_file(path: &str, read: ReadFn, expand: ExpandFn, cfg: &mut SshdConfig, depth: usize) {
     if depth > 8 {
         return;
     }
@@ -161,16 +174,13 @@ fn parse_file(path: &str, main: &str, read: ReadFn, expand: ExpandFn, cfg: &mut 
             "include" => {
                 for pattern in value.split_whitespace() {
                     let full = if pattern.starts_with('/') { pattern.to_string() } else { format!("/etc/ssh/{}", pattern) };
-                    let full_path = Path::new(&full);
-                    if path == main
-                        && full_path.parent() == Path::new(DROPIN_PATH).parent()
-                        && full_path.file_name().is_some_and(|f| wildcard_match(&f.to_string_lossy(), "10-sq.conf"))
-                    {
+                    // Directly in the main file or in a file it includes (but not inside a Match block: conditional).
+                    if !in_match && sys::glob_path_match(&full, DROPIN_PATH) {
                         cfg.includes_dropins = true;
                     }
                     if !in_match {
                         for f in expand(&full) {
-                            parse_file(&f, main, read, expand, cfg, depth + 1);
+                            parse_file(&f, read, expand, cfg, depth + 1);
                         }
                     }
                 }
@@ -419,7 +429,7 @@ pub fn review(s: &SshState) -> Vec<Finding> {
     let mut f = Vec::new();
     let src = |key: &str| s.source(key);
 
-    if !s.config.includes_dropins {
+    if !s.config.includes_dropins && s.config.unreadable.is_empty() {
         f.push(sys::warn(format!("{} does not include sshd_config.d/*.conf: sq's drop-in would be ignored", MAIN_CONFIG)));
     }
 
@@ -628,11 +638,25 @@ fn run_update(args: &[String]) {
         return print_help();
     }
     let real = sys::require_linux(opts.dry_run);
+    // before reading any state, held until sq exits: no second ssh/firewall update backs up or reverts over this one
+    let _lock = if real && !opts.dry_run { sys::begin_guarded_update() } else { None };
     let state = if real {
         sys::prepare_root_reads(false);
         let s = load_state();
         if !s.installed {
             eprintln!("{} openssh-server is not installed: nothing to configure", color::bold_red("error:"));
+            std::process::exit(1);
+        }
+        // An unreadable config file (main or included) may hold the Include: only refuse when every file was read.
+        if !s.config.includes_dropins && s.config.unreadable.is_empty() && !opts.dry_run {
+            eprintln!(
+                "{} {} does not include sshd_config.d/*.conf, so sshd would ignore sq's drop-in {}",
+                color::bold_red("refused:"),
+                MAIN_CONFIG,
+                DROPIN_PATH
+            );
+            eprintln!("  add this line at the top of {} (Debian's default has it), then run again:", MAIN_CONFIG);
+            eprintln!("    {}", color::yellow("Include /etc/ssh/sshd_config.d/*.conf"));
             std::process::exit(1);
         }
         s
@@ -734,7 +758,12 @@ fn run_update(args: &[String]) {
     }
 
     let content = render_dropin(&desired, write_port);
-    let ufw_rule = (real && port_changed && firewall::ufw_enabled()).then(|| format!("ufw allow {}/tcp comment 'sq: ssh'", port));
+    // A new port needs a ufw rule, open to everyone like the firewall topic keeps SSH.
+    let ufw_rules: Vec<String> = if real && port_changed && firewall::ufw_enabled() {
+        vec![format!("ufw allow {}/tcp comment 'sq: ssh'", port)]
+    } else {
+        Vec::new()
+    };
 
     if real && state.dropin.as_deref() == Some(content.as_str()) && !port_changed && review_dropin_applied(&state) {
         println!();
@@ -747,7 +776,7 @@ fn run_update(args: &[String]) {
     println!("will write {}:", color::cyan(DROPIN_PATH));
     println!("{}", color::gray(&sys::indent(content.trim_end())));
     println!("then: {} → {}", color::yellow("sshd -t (validate)"), color::yellow(&reload));
-    if let Some(rule) = &ufw_rule {
+    for rule in &ufw_rules {
         println!("      {}", color::yellow(rule));
     }
     if port_changed {
@@ -767,6 +796,9 @@ fn run_update(args: &[String]) {
         );
     }
 
+    if real && !opts.dry_run {
+        sys::require_revert_tools(opts.has("--no-revert"));
+    }
     if !sys::confirm_apply(&opts, "apply?") {
         return;
     }
@@ -774,12 +806,17 @@ fn run_update(args: &[String]) {
         std::process::exit(1);
     }
 
-    let backup = sys::FileBackup::new("ssh", &[DROPIN_PATH]);
+    // A new port also gets a ufw rule: back up ufw's rule files too, so a revert closes that port again.
+    let mut files = vec![DROPIN_PATH];
+    if !ufw_rules.is_empty() {
+        files.extend_from_slice(firewall::UFW_FILES);
+    }
+    let backup = sys::FileBackup::new("ssh", &files);
     if let Err(e) = backup.take() {
         eprintln!("{} {}", color::bold_red("error:"), e);
         std::process::exit(1);
     }
-    let revert_script = format!("{}; {}", backup.restore_script(), reload);
+    let revert_script = format!("{}; {}{}", backup.restore_script(), reload, if ufw_rules.is_empty() { "" } else { "; ufw reload" });
     let sshd = sys::find_bin("sshd").unwrap_or_else(|| "sshd".to_string());
 
     let kept = sys::guarded_apply("ssh", &revert_script, &sys::ssh_test_command(port), opts.has("--no-revert"), || {
@@ -791,10 +828,10 @@ fn run_update(args: &[String]) {
             return Err(format!("sshd -t rejected the new config, previous file restored:\n{}", sys::indent(out.trim())));
         }
         println!("{} sshd -t: config is valid", color::green("✓"));
-        if let Some(rule) = &ufw_rule
-            && !sys::run_shown(&sys::sudo(rule))
-        {
-            return Err(format!("failed to run: {}", rule));
+        for rule in &ufw_rules {
+            if !sys::run_shown(&sys::sudo(rule)) {
+                return Err(format!("failed to run: {}", rule));
+            }
         }
         let (bad, out) = sys::exec_capture(&sys::sudo(&format!("sh -c {}", util::shell_single_quote(&reload))));
         if bad {
@@ -940,6 +977,45 @@ mod tests {
         assert!(cfg.has_match);
         assert!(!cfg.settings.contains_key("passwordauthentication"), "Match block values are conditional");
         assert_eq!(cfg.settings.get("kbdinteractiveauthentication").unwrap().value, "yes", "alias is canonicalized");
+        assert!(!cfg.includes_dropins);
+    }
+
+    #[test]
+    fn test_expand_glob_like_sshd() {
+        let root = std::env::temp_dir().join(format!("sq-glob-{}", std::process::id()));
+        for d in ["a.d", "b.d", ".hidden.d"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for f in ["a.d/20-x.conf", "a.d/10-y.conf", "b.d/05-z.conf", "b.d/notes.txt", ".hidden.d/1.conf"] {
+            std::fs::write(root.join(f), "").unwrap();
+        }
+        let base = root.to_string_lossy().to_string();
+        let got: Vec<String> = expand_glob(&format!("{}/*.d/*.conf", base)).into_iter().map(|p| p[base.len()..].to_string()).collect();
+        assert_eq!(got, vec!["/a.d/10-y.conf", "/a.d/20-x.conf", "/b.d/05-z.conf"], "sorted, no dot dirs, directory globs expand");
+        assert_eq!(expand_glob(&format!("{}/a.d/[1]*.conf", base)).len(), 1);
+        assert_eq!(expand_glob(&format!("{}/b.d/notes.txt", base)).len(), 1, "a literal path that exists");
+        assert!(expand_glob(&format!("{}/missing.conf", base)).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_dropin_include_through_a_nested_file_counts() {
+        let cfg = parse_with(&fs(&[
+            (MAIN_CONFIG, "Include /etc/ssh/local.conf\n"),
+            ("/etc/ssh/local.conf", "Include /etc/ssh/sshd_config.d/*.conf\n"),
+            (DROPIN_PATH, "PasswordAuthentication no\n"),
+        ]));
+        assert!(cfg.includes_dropins);
+        assert_eq!(cfg.settings.get("passwordauthentication").unwrap().source, DROPIN_PATH);
+        // sshd globs the Include: character classes and globbed directories count too
+        for pattern in ["/etc/ssh/sshd_config.d/[0-9]*.conf", "/etc/ssh/*.d/*.conf", "sshd_config.d/*.conf"] {
+            let cfg = parse_with(&fs(&[(MAIN_CONFIG, &format!("Include {}\n", pattern))]));
+            assert!(cfg.includes_dropins, "{}", pattern);
+        }
+        let cfg = parse_with(&fs(&[(MAIN_CONFIG, "Include /etc/ssh/sshd_config.d/[!0-9]*.conf\n")]));
+        assert!(!cfg.includes_dropins);
+        // an Include inside a Match block is conditional: it doesn't count
+        let cfg = parse_with(&fs(&[(MAIN_CONFIG, "Match User git\n  Include /etc/ssh/sshd_config.d/*.conf\n")]));
         assert!(!cfg.includes_dropins);
     }
 
