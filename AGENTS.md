@@ -4,7 +4,7 @@
 
 Current CLI version:
 
-- **`sq` (`squirrel`):** `2.1.15` (defined by `const VERSION` in `src/main.rs`)
+- **`sq` (`squirrel`):** `2.1.24` (defined by `const VERSION` in `src/main.rs`)
 - **Cargo package:** `squirrel` (`edition = "2024"`, binary name `sq` in `Cargo.toml`)
 - **Rust toolchain:** `1.100.0` via global Devbox (`~/.devbox/global/rust-1.100/devbox.json`)
 

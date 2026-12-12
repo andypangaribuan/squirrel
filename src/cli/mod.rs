@@ -12,6 +12,7 @@ pub mod docker;
 pub mod git;
 pub mod git_account;
 pub mod kube;
+pub mod linux;
 pub mod ls;
 pub mod prereq;
 pub mod ssh;

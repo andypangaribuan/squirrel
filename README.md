@@ -1,6 +1,6 @@
 # Squirrel (`sq`)
 
-`sq` (Squirrel) is a fast, single-binary Rust CLI toolkit (`v2.1.15`) for Kubernetes operations, YAML templating & local secret encryption, SSH/GCP tunnel management, formatted Docker output, `fzf` menu selection, and `.taskfile` execution.
+`sq` (Squirrel) is a fast, single-binary Rust CLI toolkit (`v2.1.24`) for Kubernetes operations, YAML templating & local secret encryption, SSH/GCP tunnel management, Linux host / VPS review & configuration (ssh, firewall, updates, disk, …), formatted Docker output, `fzf` menu selection, and `.taskfile` execution.
 
 ## Documentation
 
@@ -10,6 +10,7 @@
   - [02 — Kubernetes (`sq kube`) & Secret Management (`sq y-secret`)](./md/02-kube-and-secrets.md)
   - [03 — Tunnel Manager (`sq tunnel`)](./md/03-tunnel-manager.md)
   - [04 — Docker, Choose & Taskfile](./md/04-docker-choose-taskfile.md)
+  - [05 — Linux Host Configuration (`sq linux`)](./md/05-linux.md)
 - **AI Agent Rules:** [AGENTS.md](./AGENTS.md)
 
 ## Installing
@@ -34,6 +35,7 @@ sq --version
 | `sq docker` | Formatted `docker ps` (`-c`), `docker images` (`-c`, `-gze`), `docker compose` (`ps`/`-c`), and single-use `docker push` via `sq git account` |
 | `sq git` | Interactive `fzf` git menu: `-z` status, `-d` diff, `-s` save/push, `-p` pull, `-r` reset, `-b` branch, `-l` log, `account` (interactive `ls`/`add`/`edit`/`rm`/`lock`), `clone`, `edit`, `resolve` |
 | `sq kube` | Kubernetes pod viewer, YAML template renderer, `apply`/`diff`/`delete`/`conf`/`secret`, and pod ops |
+| `sq linux` | Review & update a Debian / Ubuntu host or VPS by topic: `sq linux review` (all topics, one summary); security: `ssh` (password/root login, port — auto-reverts unless a fresh login is confirmed), `firewall` (ufw), `users` (review), `sysctl` (hardening); maintenance: `updates` (security updates, unattended-upgrades, `upgrade`), `disk` (usage + cleanup), `journal` (journald limit), `docker` (log limits). Prompted values + hints, `-y`, `--dry-run` |
 | `sq ls` | Colorized tree-formatted directory & file listing (`--d<N>` depth, `--size` recursive sizes) |
 | `sq prereq` | Shows third-party CLI prerequisite status and install commands for the current OS (macOS / Debian Linux) |
 | `sq ssh` | Interactive `fzf` SSH host selector grouped by `~/.ssh/config` and `~/.ssh/config.d` |
@@ -65,6 +67,7 @@ This project uses Rust `1.100.0` via global Devbox (`~/.devbox/global/rust-1.100
 ./.taskfile check       # cargo check, build, clippy, and rustfmt check
 ./.taskfile test        # Run unit tests
 ./.taskfile release     # Build release binary (.releases/sq-darwin-arm64)
+./.taskfile release-linux [x86_64|aarch64]  # Static musl binaries via cross (.releases/sq-linux-<arch>, both by default)
 ./.taskfile cp-release  # Install release binary to /usr/local/bin/sq
 ```
 

@@ -42,6 +42,7 @@ const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("choose", "interactive fuzzy item selector with fzf"),
             ("taskfile", "parse and execute .taskfile tasks"),
             ("prereq", "check & show third-party CLI install guide for this OS"),
+            ("linux", "review & update a linux host / VPS: ssh, firewall, updates, disk, …"),
         ],
     ),
 ];
@@ -72,6 +73,7 @@ fn dispatch_command(cmd: &str, args: &[String]) {
         // Hidden compatibility bridge for repos cloned earlier with `sq git-account _credential` in .git/config
         "git-account" if args.first().is_some_and(|a| a == "_credential") => cli::git_account::run_git_account(args),
         "kube" => cli::kube::run(args),
+        "linux" => cli::linux::run(args),
         "ls" => cli::ls::run(args),
         "prereq" => cli::prereq::run(args),
         "ssh" => cli::ssh::run(args),
@@ -262,8 +264,8 @@ mod tests {
     fn test_render_interactive_commands_groups_and_separators() {
         let full = render_interactive_commands("");
         let lines: Vec<&str> = full.lines().collect();
-        // 4 headers + 3 separators + 12 commands = 19 lines
-        assert_eq!(lines.len(), 19);
+        // 4 headers + 3 separators + 13 commands = 20 lines
+        assert_eq!(lines.len(), 20);
         assert!(lines[0].starts_with("H\t") && lines[0].contains("git"));
         assert!(lines[1].starts_with("I\t") && lines[1].ends_with("\tgit"));
         assert_eq!(lines[2], "S\t \t");

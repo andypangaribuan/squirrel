@@ -10,6 +10,7 @@
 | `sq docker` | Clean, aligned `docker ps`, `docker images` (`-gze` encrypted export/import), `docker compose` (`ps`/`-c`), and single-use authenticated `docker push` (e.g. `ghcr.io` via `sq git account`) | `docker`, `gzip` |
 | `sq git` | Interactive `fzf` git workflow menu (`-z` status, `-d` diff, `-s` save/push, `-p` pull, `-r` reset, `-b` branch, `-l` log) & encrypted PAT manager (`account`, `clone`, `edit`, `resolve`) | `git`, `fzf`, built-in (`aes-gcm`) |
 | `sq kube` | Kubernetes pod dashboards, YAML templating, secret encryption/diffing, and pod operations | `kubectl`, `stern`, `watch`, `unbuffer` (`expect`), optional `docker` (`--cloud-sdk-container`) |
+| `sq linux` | Reviews & updates a Linux host / VPS (Debian / Ubuntu) by topic — security: `ssh`, `firewall` (ufw), `users`, `sysctl`; maintenance: `updates`, `disk`, `journal`, `docker`. `sq linux review` checks all topics; ssh / firewall changes auto-revert unless a fresh login is confirmed | `systemd` (`systemctl`, `systemd-run`, `journalctl`), `sudo`, `apt`, `sshd`, `ss`; `ufw`, `unattended-upgrades` (installed on demand), `docker` (optional) |
 | `sq ls` | Colorized tree-formatted directory and file listing with configurable depth (`--d<N>`) and recursive size calculation (`--size`) | Built-in |
 | `sq prereq` | Shows third-party CLI prerequisite status and install instructions for the current OS (macOS or Debian Linux) | Built-in |
 | `sq ssh` | Interactive `fzf` SSH host selector grouped by `~/.ssh/config` and `~/.ssh/config.d/*` with direct connect support | `ssh`, `fzf` |
@@ -18,7 +19,7 @@
 | `sq tmux` | Ergonomic `tmux` wrapper for session attach/create (`+`/`++`), kill (`-`/`--kill`), detach (`.`), pane splits (`--sb`/`--st`/`--sl`/`--sr`), and % resizing (`--w<N>`/`--h<N>`) | `tmux` |
 | `sq tunnel` | Interactive TUI and background auto-reconnecting daemon for SSH, GCloud IAP, and Cloud SQL Proxy tunnels | `ssh`, `docker` (for GCloud IAP / Cloud SQL Proxy) |
 | `sq y-secret` | Recursively scans directories for unencrypted `.secret.yml`/`.secret.yaml` files and optionally encrypts them | Built-in (`aes-gcm`, `pbkdf2`, `sha2`) |
-| `sq version` | Prints the current CLI version (`2.1.17`) — aliases: `--version`, `-v` | Built-in |
+| `sq version` | Prints the current CLI version (`2.1.24`) — aliases: `--version`, `-v` | Built-in |
 | `sq -i` | Opens an interactive `fzf` grouped command launcher (`--interactive`) with section headers, blank separators, and live search | `fzf` |
 | `sq help` | Prints categorized top-level command usage — aliases: `--help`, `-h` | Built-in |
 
@@ -49,7 +50,7 @@ Optimized for small, fast-starting binaries:
 
 ### `src/main.rs`
 
-- Defines `const VERSION: &str = "2.1.15";`.
+- Defines `const VERSION: &str = "2.1.24";`.
 - Parses `std::env::args().skip(1)` manually (no heavy CLI parser crate) and routes the first argument to the matching `src/cli/*` module.
 
 ### `src/color.rs`
@@ -96,7 +97,7 @@ DEVBOX_PROJECT_CWD="${root_dir}" devbox run --config ~/.devbox/global/rust-1.100
 | `./.taskfile test` | Runs `cargo test -q -- --test-threads=1` via Devbox `rust-1.100` |
 | `./.taskfile debug` | Builds debug binary (`target/debug/sq`) |
 | `./.taskfile release` | Builds portable macOS release binary (using native `/usr/bin/cc` + Apple SDK, `MACOSX_DEPLOYMENT_TARGET=11.0`, `-Wl,-dead_strip_dylibs`), verifies system-only dylibs via `otool -L`, moves to `.releases/sq-darwin-arm64`, ad-hoc signs with `codesign`, cleans `target/` |
-| `./.taskfile release-linux` | Cross-compiles static `x86_64-unknown-linux-musl` binary to `.releases/sq-linux-x86_64` via `cross` |
+| `./.taskfile release-linux [x86_64\|aarch64]` | Cross-compiles static musl binaries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`; both by default) to `.releases/sq-linux-<arch>` via `cross` |
 | `./.taskfile cp-release` | Copies `.releases/sq-darwin-arm64` to `/usr/local/bin/sq` and codesigns |
 | `./.taskfile cp-debug` | Copies `target/debug/sq` to `/usr/local/bin/sq` and codesigns |
 | `./.taskfile clean` | Runs `cargo clean` via Devbox `rust-1.100` |

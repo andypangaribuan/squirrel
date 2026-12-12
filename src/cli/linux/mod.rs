@@ -1,0 +1,261 @@
+/*
+ * Copyright (c) 2026.
+ * Created by Andy Pangaribuan
+ *
+ * This product is protected by copyright and distributed under
+ * licenses restricting copying, distribution and decompilation.
+ * All Rights Reserved.
+ */
+
+//! `sq linux` — show, review & update Linux host configuration (Debian / Ubuntu), e.g. a VPS.
+//!
+//! Each topic exposes `show` / `review` and, where it makes sense, `update` / `clean` (+ `upgrade` for updates),
+//! and contributes its findings to the all-topics `sq linux review`.
+
+mod disk;
+mod docker;
+mod firewall;
+mod journal;
+mod ssh;
+mod sys;
+mod sysctl;
+mod updates;
+mod users;
+
+use crate::{color, util};
+use sys::{Finding, Level};
+
+pub struct Topic {
+    pub name: &'static str,
+    pub group: &'static str,
+    pub actions: &'static str,
+    pub about: &'static str,
+    review: fn() -> Vec<Finding>,
+    run: fn(&[String]),
+}
+
+const TOPICS: &[Topic] = &[
+    Topic {
+        name: "ssh",
+        group: "security",
+        actions: "show review update",
+        about: "sshd login: password & root login, MaxAuthTries, port (auto-revert)",
+        review: ssh::collect_review,
+        run: ssh::run,
+    },
+    Topic {
+        name: "firewall",
+        group: "security",
+        actions: "show review update",
+        about: "ufw: deny incoming, SSH always open, allowed ports (auto-revert)",
+        review: firewall::collect_review,
+        run: firewall::run,
+    },
+    Topic {
+        name: "users",
+        group: "security",
+        actions: "show review",
+        about: "accounts, empty passwords, sudo / NOPASSWD, SSH keys (review only)",
+        review: users::collect_review,
+        run: users::run,
+    },
+    Topic {
+        name: "sysctl",
+        group: "security",
+        actions: "show review update",
+        about: "kernel & network hardening settings",
+        review: sysctl::collect_review,
+        run: sysctl::run,
+    },
+    Topic {
+        name: "updates",
+        group: "maintenance",
+        actions: "show review update upgrade clean",
+        about: "pending & security updates, reboot needed, unattended-upgrades",
+        review: updates::collect_review,
+        run: updates::run,
+    },
+    Topic {
+        name: "disk",
+        group: "maintenance",
+        actions: "show review clean",
+        about: "filesystem & inode usage, space users, guided cleanup",
+        review: disk::collect_review,
+        run: disk::run,
+    },
+    Topic {
+        name: "journal",
+        group: "maintenance",
+        actions: "show review update clean",
+        about: "systemd-journald disk usage, size limit & cleanup",
+        review: journal::collect_review,
+        run: journal::run,
+    },
+    Topic {
+        name: "docker",
+        group: "maintenance",
+        actions: "show review update clean",
+        about: "container log size limits (daemon.json) & log cleanup",
+        review: docker::collect_review,
+        run: docker::run,
+    },
+];
+
+pub fn run(args: &[String]) {
+    match args.first().map(String::as_str) {
+        None | Some("-h" | "--help" | "help") => print_help(),
+        Some("review") => run_review_all(&args[1..]),
+        Some(name) => match TOPICS.iter().find(|t| t.name == name) {
+            Some(topic) => (topic.run)(&args[1..]),
+            None => {
+                eprintln!("{} unknown topic or action: {}", color::bold_red("sq linux:"), name);
+                eprintln!("  see {}", color::yellow("sq linux --help"));
+                std::process::exit(1);
+            }
+        },
+    }
+}
+
+fn run_review_all(args: &[String]) {
+    let mut no_sudo = false;
+    let mut selected: Vec<&Topic> = Vec::new();
+    for a in args {
+        match a.as_str() {
+            "-h" | "--help" => return print_help(),
+            "--no-sudo" => no_sudo = true,
+            name => match TOPICS.iter().find(|t| t.name == name) {
+                Some(t) => selected.push(t),
+                None => {
+                    eprintln!("{} unknown topic or option for review: {}", color::bold_red("sq linux:"), name);
+                    eprintln!("  see {}", color::yellow("sq linux --help"));
+                    std::process::exit(1);
+                }
+            },
+        }
+    }
+    if selected.is_empty() {
+        selected = TOPICS.iter().collect();
+    }
+
+    sys::require_linux(false);
+    sys::prepare_root_reads(no_sudo);
+    let os = sys::read_os_release();
+    let results: Vec<(&str, Vec<Finding>)> = selected.iter().map(|t| (t.name, (t.review)())).collect();
+    util::print(render_review_all(&os.label(), sys::root_reads_available(), &results));
+}
+
+fn render_review_all(os_label: &str, root: bool, results: &[(&str, Vec<Finding>)]) -> String {
+    let mut header = format!("{} {}", color::bold_green("linux review"), color::gray(os_label));
+    if !root {
+        header.push_str(&color::gray("   (without root: some checks skipped)"));
+    }
+    let mut lines = vec![header];
+    let mut attention: Vec<&str> = Vec::new();
+
+    for (name, findings) in results {
+        lines.push(String::new());
+        lines.push(color::cyan(name));
+        lines.extend(sys::render_findings(findings));
+        if sys::worst_level(findings) >= Level::Warn {
+            attention.push(name);
+        }
+    }
+
+    let ok = results.len() - attention.len();
+    let topic_word = if results.len() == 1 { "topic" } else { "topics" };
+    let attention_label = if attention.is_empty() {
+        "0 need attention".to_string()
+    } else {
+        color::yellow(&format!("{} need attention ({})", attention.len(), attention.join(", ")))
+    };
+    lines.push(String::new());
+    lines.push(format!("{} {} {} · {} ok · {}", color::gray("summary:"), results.len(), topic_word, ok, attention_label));
+    lines.join("\n")
+}
+
+fn topic_lines(group: &str) -> String {
+    let name_w = TOPICS.iter().map(|t| t.name.len()).max().unwrap_or(8);
+    let actions_w = TOPICS.iter().map(|t| t.actions.len()).max().unwrap_or(10) + 2;
+    TOPICS
+        .iter()
+        .filter(|t| t.group == group)
+        .map(|t| {
+            let actions = format!("{:<w$}", format!("[{}]", t.actions.replace(' ', "|")), w = actions_w);
+            format!("  {:<name_w$}   {} {}", t.name, color::gray(&actions), t.about, name_w = name_w)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn print_help() {
+    let security = color::bold_green("security topics:");
+    let maintenance = color::bold_green("maintenance topics:");
+    let actions = color::bold_green("actions:");
+    let examples = color::bold_green("examples:");
+    let options = color::bold_green("options:");
+    let security_lines = topic_lines("security");
+    let maintenance_lines = topic_lines("maintenance");
+    util::print(format!(
+        r#"
+info : show, review & update Linux host configuration (Debian / Ubuntu), e.g. a VPS
+usage: sq linux review [topic ...] [--no-sudo]
+       sq linux <topic> [action] [options]
+
+{security}
+{security_lines}
+
+{maintenance}
+{maintenance_lines}
+
+{actions}
+  review             review every topic (or the ones listed) and summarize what needs attention
+  <topic>            show the topic's current state (same as `<topic> show`)
+  <topic> review     check the topic against recommended values and print the fix
+  <topic> update     write recommended configuration (prompts for each value with a hint)
+  <topic> clean      one-off cleanup (prompts for each step)
+
+{examples}
+  sq linux review
+  sq linux review ssh firewall
+  sq linux ssh update
+  sq linux firewall update --allow 80/tcp,443/tcp
+  sq linux updates upgrade
+  sq linux disk clean
+
+{options}
+  --no-sudo     review/show: never ask for the sudo password (root-only checks are skipped)
+  -h, --help    show this help message (also: sq linux <topic> --help)
+
+safety: ssh and firewall updates schedule an automatic revert (systemd-run) and ask you to confirm a
+        fresh SSH login within {secs}s; without a "yes" (or if your session drops) the change is undone."#,
+        secs = sys::REVERT_SECS
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_render_review_all_counts_attention() {
+        let results = vec![
+            ("journal", vec![Finding::new(Level::Fail, "SystemMaxUse not set").with_fix("sq linux journal update")]),
+            ("other", vec![Finding::new(Level::Ok, "fine"), Finding::new(Level::Info, "optional")]),
+        ];
+        let out = render_review_all("Debian GNU/Linux 12 (bookworm)", true, &results);
+        assert!(out.contains("Debian GNU/Linux 12 (bookworm)"));
+        assert!(out.contains("journal") && out.contains("SystemMaxUse not set"));
+        assert!(out.contains("2 topics · 1 ok · "));
+        assert!(out.contains("1 need attention (journal)"));
+        assert!(!out.contains("without root"));
+        assert!(render_review_all("x", false, &results).contains("without root"));
+    }
+
+    #[test]
+    fn test_topics_registry() {
+        let names: Vec<&str> = TOPICS.iter().map(|t| t.name).collect();
+        assert_eq!(names, vec!["ssh", "firewall", "users", "sysctl", "updates", "disk", "journal", "docker"]);
+        assert!(TOPICS.iter().all(|t| t.group == "security" || t.group == "maintenance"));
+        assert!(TOPICS.iter().all(|t| t.actions.starts_with("show review")));
+    }
+}

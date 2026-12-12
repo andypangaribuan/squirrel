@@ -1,6 +1,6 @@
 # Squirrel (`sq`) — Documentation & Agent Knowledge Base
 
-Welcome to **Squirrel (`sq`)**, a fast, single-binary Rust CLI toolkit (`v2.1.15`) built for daily DevOps, Kubernetes, Docker, SSH/GCP tunnel management, interactive taskfile execution, and local Kubernetes secret encryption.
+Welcome to **Squirrel (`sq`)**, a fast, single-binary Rust CLI toolkit (`v2.1.24`) built for daily DevOps, Kubernetes, Docker, SSH/GCP tunnel management, Linux host / VPS review & configuration (ssh, firewall, updates, disk, …), interactive taskfile execution, and local Kubernetes secret encryption.
 
 ---
 
@@ -29,7 +29,7 @@ squirrel/
 ├── docs/               # Published PDF documentation (`squirrel-guide.pdf`)
 ├── md/                 # Detailed Markdown specifications & agent knowledge base (Single Source of Truth)
 ├── src/                # Rust source code
-│   ├── main.rs         # CLI entry point, version constant (`2.1.15`), top-level command dispatch
+│   ├── main.rs         # CLI entry point, version constant (`2.1.24`), top-level command dispatch
 │   ├── color.rs        # ANSI terminal color helpers & YAML syntax colorizer
 │   ├── util.rs         # Shell/kubectl execution, timeouts, retries, docker exec wrapper, table parser/printer
 │   └── cli/            # Subcommand implementations
@@ -46,6 +46,7 @@ squirrel/
 │       ├── tmux.rs       # `sq tmux` — tmux session, split & pane resize shortcuts
 │       ├── y_secret.rs # `sq y-secret` — recursive unencrypted `.secret.yml` scanner & encryptor
 │       ├── kube/       # `sq kube` — pods viewer, YAML template renderer, apply/diff/delete, secret crypto
+│       ├── linux/      # `sq linux` — Linux host / VPS topics: ssh, firewall, users, sysctl, updates, disk, journal, docker
 │       └── tunnel/     # `sq tunnel` — TUI & background daemon for SSH, GCloud IAP, and Cloud SQL Proxy tunnels
 └── template/           # Default Kubernetes YAML manifest templates (root + `v2r/` Gateway API templates)
 ```
@@ -85,6 +86,8 @@ All build and test commands use the global Devbox `rust-1.100` toolchain (`~/.de
    - Complete specification of `sq tunnel`: interactive `ratatui` TUI (standard and `--min` modes, keybindings, live filtering, status indicators), CLI commands (`list`/`ls`/`status`, `start`, `stop`), `~/.squirrel/tunnel/` configuration files (`items.json`, `active.json`, `ssh-keys.config`, `logs/`), tunnel backends (`ssh-tunnel`, `docker-gcloud-tunnel`, `cloud-sql-proxy`), file locking (`flock`), and background worker supervision.
 4. **[04-docker-choose-taskfile.md](./04-docker-choose-taskfile.md)**
    - Reference for `sq docker` (`ps` with compact mode & port deduplication, `images` with `--contains`), `sq choose` (`fzf` selector with separators and direct mode), `sq taskfile` (`#: ` comment parser, `#: space`, `»` secondary notes, `--file`, `--execute`), `sq ls` (tree directory listing with `--d<N>` and `--size`), `sq ssh` (`fzf` grouped SSH host selector), and `sq prereq` (OS-specific prerequisite installer guide).
+5. **[05-linux.md](./05-linux.md)**
+   - Complete specification of `sq linux`: topic-based review & configuration of a Linux host / VPS (Debian / Ubuntu), the overall `sq linux review` summary, prompts with hints and validation, `-y` / `--dry-run` / `--no-sudo` / `--no-revert` flags, sudo handling (one password prompt up front), macOS behavior, the drop-in files sq writes, the **auto-revert timer** that undoes ssh / firewall changes unless a fresh login is confirmed, and every topic: `ssh` (sshd drop-in `10-sq.conf`, lockout guards), `firewall` (ufw vs. public listening ports, Docker bypass), `users` (UID 0, empty passwords, sudo / NOPASSWD, SSH keys), `sysctl` (hardening drop-in), `updates` (security updates, reboot needed, unattended-upgrades, Debian release support, upgrade / clean), `disk` (usage, inodes, space users, guided cleanup), `journal` (journald size limit drop-in, vacuum), and `docker` (json-file log limits in `daemon.json`, log truncation).
 
 ---
 
