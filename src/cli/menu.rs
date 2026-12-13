@@ -216,7 +216,7 @@ pub fn select(input: &str, prompt: &str, reload: &str, env: &[(&str, String)]) -
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("{}", color::bold_red("Error: fzf is not installed. Run 'sq prereq' for install instructions."));
+            eprintln!("{}", color::bold_red("Error: fzf is not installed. Install it with: sq prereq --install fzf"));
             std::process::exit(1);
         }
         Err(e) => {

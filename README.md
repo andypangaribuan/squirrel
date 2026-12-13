@@ -1,6 +1,6 @@
 # Squirrel (`sq`)
 
-`sq` (Squirrel) is a fast, single-binary Rust CLI toolkit (`v2.1.24`) for Kubernetes operations, YAML templating & local secret encryption, SSH/GCP tunnel management, Linux host / VPS review & configuration (ssh, firewall, updates, disk, …), formatted Docker output, `fzf` menu selection, and `.taskfile` execution.
+`sq` (Squirrel) is a fast, single-binary Rust CLI toolkit (`v2.1.25`) for Kubernetes operations, YAML templating & local secret encryption, SSH/GCP tunnel management, Linux host / VPS review & configuration (ssh, firewall, updates, disk, …), formatted Docker output, `fzf` menu selection, and `.taskfile` execution.
 
 ## Documentation
 
@@ -46,7 +46,7 @@ sq --version
 | `sq kube` | Kubernetes pod viewer, YAML template renderer, `apply`/`diff`/`delete`/`conf`/`secret`, and pod ops |
 | `sq linux` | Review & update a Debian / Ubuntu host or VPS by topic: `sq linux review` (all topics, one summary); security: `ssh` (password/root login, port — auto-reverts unless a fresh login is confirmed), `firewall` (ufw), `users` (review; Google Cloud's `google-sudoers` understood), `logins` (SSH logins, failed attempts, sudo use), `sysctl` (hardening); maintenance: `updates` (security updates, unattended-upgrades, `upgrade`), `time` (clock sync, timezone), `memory` (swap, OOM kills; adds a swapfile), `disk` (usage + cleanup), `journal` (journald limit), `docker` (log limits; ports published past ufw, privileged containers, `--bind local`). Prompted values + hints, `-y`, `--dry-run` |
 | `sq ls` | Colorized tree-formatted directory & file listing (`--d<N>` depth, `--size` recursive sizes) |
-| `sq prereq` | Shows third-party CLI prerequisite status and install commands for the current OS (macOS / Debian Linux) |
+| `sq prereq` | Checks the third-party CLIs `sq` uses (`--check`: version, path) and installs the ones you pick in a checklist (`--install`): `fzf`/`stern` from GitHub releases and `kubectl` from dl.k8s.io (SHA-256 checked), the rest with `apt-get` / Homebrew |
 | `sq ssh` | Interactive `fzf` SSH host selector grouped by `~/.ssh/config` and `~/.ssh/config.d` |
 | `sq ssh-tunnel` | Foreground auto-retrying SSH port-forward tunnel with port conflict killer & `Ctrl+C` exit |
 | `sq taskfile` | Parses and executes `#: ` documented functions in `.taskfile` |
@@ -57,7 +57,7 @@ sq --version
 
 ## Third-Party Packages
 
-Run `sq prereq` to check installed tools and view install instructions for your current OS (macOS or Debian Linux).
+Run `sq prereq --check` to see which tools are installed (version and path), and `sq prereq --install` to pick the ones to install in a checklist (or name them: `sq prereq --install fzf stern`). `fzf` and `stern` come from their latest GitHub release and `kubectl` from dl.k8s.io, checked against the published SHA-256 and placed in `/usr/local/bin` (`--dir` to change); the others come from `apt-get` (Debian / Ubuntu) or Homebrew (macOS).
 
 Common optional dependencies:
 

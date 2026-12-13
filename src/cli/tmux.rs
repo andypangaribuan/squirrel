@@ -250,7 +250,7 @@ fn run_interactive_ls(control_mode: bool) {
     {
         Ok(o) => o,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("{}", color::bold_red("Error: tmux is not installed. Run 'sq prereq' for install instructions."));
+            eprintln!("{}", color::bold_red("Error: tmux is not installed. Install it with: sq prereq --install tmux"));
             std::process::exit(1);
         }
         Err(e) => {
@@ -352,7 +352,7 @@ fn exec_tmux(tmux_args: &[String]) {
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("{}", color::bold_red("Error: tmux is not installed. Run 'sq prereq' for install instructions."));
+            eprintln!("{}", color::bold_red("Error: tmux is not installed. Install it with: sq prereq --install tmux"));
             std::process::exit(1);
         }
         Err(e) => {

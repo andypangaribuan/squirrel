@@ -89,7 +89,25 @@ pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
     Some(a.cmp(&b))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+/// The latest release of a GitHub repo (`owner/name`), read with curl from the GitHub API.
+pub fn latest_release(repo: &str) -> Result<Release, String> {
+    let api = format!("https://api.github.com/repos/{}/releases/latest", repo);
+    let (is_err, out) = util::exec(
+        &format!("curl -fsSL --max-time 30 -H 'Accept: application/vnd.github+json' {}", util::shell_single_quote(&api)),
+        false,
+        false,
+    );
+    if is_err {
+        return Err(format!(
+            "could not read the latest {} release from GitHub: {} (the GitHub API allows 60 requests per hour per IP address)",
+            repo,
+            out.trim()
+        ));
+    }
+    parse_release(&out)
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -133,18 +151,7 @@ pub fn run(args: &[String], current: &str) {
         fail("curl is required: install it first (Debian / Ubuntu: sudo apt-get install -y curl)");
     }
 
-    let api = format!("https://api.github.com/repos/{}/releases/latest", REPO);
-    let (is_err, out) = util::exec(
-        &format!("curl -fsSL --max-time 30 -H 'Accept: application/vnd.github+json' {}", util::shell_single_quote(&api)),
-        false,
-        false,
-    );
-    if is_err {
-        eprintln!("{} could not read the latest release from GitHub: {}", color::bold_red("error:"), out.trim());
-        eprintln!("  {}", color::gray("(the GitHub API allows 60 requests per hour per IP address: try again later)"));
-        std::process::exit(1);
-    }
-    let release = parse_release(&out).unwrap_or_else(|e| fail(&e));
+    let release = latest_release(REPO).unwrap_or_else(|e| fail(&e));
     let latest = release.tag.trim_start_matches('v').to_string();
     let order = compare_versions(current, &latest);
 
@@ -179,13 +186,10 @@ pub fn run(args: &[String], current: &str) {
     if target_str.contains("/target/debug/") || target_str.contains("/target/release/") {
         fail(&format!("{} is a cargo build: install sq first (see README.md), then run sq update", target_str));
     }
-    let Some(dir) = target.parent() else {
-        fail(&format!("cannot update {}", target_str));
-    };
 
     // download & verify in a temp file: nothing next to the installed sq changes until it is known to be good
     let tmp = std::env::temp_dir().join(format!("sq-update-{}", std::process::id()));
-    let result = download_and_install(asset, &latest, &tmp, dir, &target);
+    let result = download_and_install(asset, &latest, &tmp, &target);
     let _ = std::fs::remove_file(&tmp);
     if let Err(e) = result {
         fail(&e);
@@ -194,7 +198,7 @@ pub fn run(args: &[String], current: &str) {
     println!("{} sq {} {} → {} ({})", color::green("✓"), verb, current, latest, target_str);
 }
 
-fn download_and_install(asset: &Asset, latest: &str, tmp: &Path, dir: &Path, target: &Path) -> Result<(), String> {
+fn download_and_install(asset: &Asset, latest: &str, tmp: &Path, target: &Path) -> Result<(), String> {
     let q = |p: &Path| util::shell_single_quote(&p.to_string_lossy());
     println!("{} {}", color::gray("downloading"), color::gray(&asset.url));
     let (is_err, out) =
@@ -225,23 +229,7 @@ fn download_and_install(asset: &Asset, latest: &str, tmp: &Path, dir: &Path, tar
         println!("{} the release binary reports version {} (tag {})", color::yellow("⚠"), reported, latest);
     }
 
-    // same directory → `mv` is a rename: the old sq is replaced in one step, never half-written
-    let staging = dir.join(format!(".sq-update-{}", std::process::id()));
-    let script = format!("cp {tmp} {s} && chmod 0755 {s} && mv -f {s} {t}", tmp = q(tmp), s = q(&staging), t = q(target));
-    if dir_writable(dir) {
-        let (is_err, out) = util::exec(&script, false, false);
-        if is_err {
-            let _ = std::fs::remove_file(&staging);
-            return Err(format!("cannot replace {}: {}", target.display(), out.trim()));
-        }
-    } else {
-        println!("{}", color::gray(&format!("{} is not writable: using sudo", dir.display())));
-        let cmd = format!("sudo sh -c {}", util::shell_single_quote(&format!("{} || {{ rm -f {}; exit 1; }}", script, q(&staging))));
-        if util::exec(&cmd, false, true).0 {
-            return Err(format!("cannot replace {} (sudo failed?)", target.display()));
-        }
-    }
-
+    place_binary(tmp, target)?;
     let (is_err, out) = util::exec(&format!("{} version", q(target)), false, false);
     if is_err {
         return Err(format!("the new {} does not start: {}", target.display(), out.trim()));
@@ -249,7 +237,33 @@ fn download_and_install(asset: &Asset, latest: &str, tmp: &Path, dir: &Path, tar
     Ok(())
 }
 
-fn dir_writable(dir: &Path) -> bool {
+/// Put the file `src` at `target` (mode 0755) in one step: a copy next to `target`, renamed over it, with `sudo` when
+/// the directory isn't writable. A rename never leaves a half-written binary, a running copy keeps its old inode, and
+/// macOS doesn't kill a re-signed binary whose inode changed in place. Also used by `sq prereq --install`.
+pub fn place_binary(src: &Path, target: &Path) -> Result<(), String> {
+    let q = |p: &Path| util::shell_single_quote(&p.to_string_lossy());
+    let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
+        return Err(format!("cannot write {}", target.display()));
+    };
+    let staging = dir.join(format!(".{}.sq-{}", name.to_string_lossy(), std::process::id()));
+    let script = format!("cp {src} {s} && chmod 0755 {s} && mv -f {s} {t}", src = q(src), s = q(&staging), t = q(target));
+    if dir_writable(dir) {
+        let (is_err, out) = util::exec(&script, false, false);
+        if is_err {
+            let _ = std::fs::remove_file(&staging);
+            return Err(format!("cannot write {}: {}", target.display(), out.trim()));
+        }
+    } else {
+        println!("{}", color::gray(&format!("{} is not writable: using sudo", dir.display())));
+        let cmd = format!("sudo sh -c {}", util::shell_single_quote(&format!("{} || {{ rm -f {}; exit 1; }}", script, q(&staging))));
+        if util::exec(&cmd, false, true).0 {
+            return Err(format!("cannot write {} (sudo failed?)", target.display()));
+        }
+    }
+    Ok(())
+}
+
+pub fn dir_writable(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
         return false;

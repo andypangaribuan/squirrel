@@ -204,14 +204,79 @@ Interactive foreground SSH port-forward tunnel (`ssh -N -L <local-port>:<remote-
 
 ## 6. `sq prereq`
 
-Displays third-party CLI prerequisites used by `sq`, checks whether each binary is installed on `PATH` (`✓` / `✗`), and prints installation commands **exclusively for the current operating system**:
-
-- **macOS (`target_os = "macos"`):** Shows Homebrew (`brew install ...`) commands and a quick-install one-liner.
-- **Debian Linux (`target_os = "linux"`):** Shows `apt-get` commands for system tools, flags outdated `fzf` (`< 0.52`), and provides the architecture-aware (`amd64`/`arm64`) GitHub latest-release install steps for `fzf` (since Debian's `apt` package ships an older `fzf` lacking `--highlight-line` and `transform:` bindings).
+Implemented in `src/cli/prereq.rs`. Checks and installs the third-party CLIs `sq` uses.
 
 ```bash
-sq prereq
+sq prereq                              # same as --check
+sq prereq --check                      # each tool: version, path, what uses it
+sq prereq --install                    # checklist: pick what to install
+sq prereq --install fzf stern          # install these, no checklist (scripts, no terminal)
+sq prereq --install fzf --dir ~/.local/bin
 ```
+
+| Tool | Used by | `--install` gets it from |
+| :--- | :--- | :--- |
+| `fzf` (≥ 0.52) | `sq -i`, `sq choose`, `sq git`, `sq ssh`, `sq ssh-tunnel`, `sq tmux ls` | latest GitHub release (`junegunn/fzf`) |
+| `kubectl` | `sq kube` | stable release from `dl.k8s.io` |
+| `stern` | `sq kube action … pods logs` | latest GitHub release (`stern/stern`) |
+| `watch` | `sq kube pods -w`, `events --watch` | apt `procps` / brew `watch` |
+| `expect` (`unbuffer`) | `sq kube action … pods events --watch` | apt / brew `expect` |
+| `tmux` | `sq tmux` | apt / brew `tmux` |
+| `docker` | `sq docker`, `sq tunnel` (gcloud / Cloud SQL), `sq kube --cloud-sdk-container` | apt `docker.io` / `brew install --cask docker` |
+| `ssh` | `sq ssh`, `sq ssh-tunnel`, `sq tunnel` (ssh-tunnel) | apt `openssh-client` (comes with macOS) |
+
+### `--check`
+
+- Shows the OS and CPU (`macOS 15.5 · arm64`, `Debian GNU/Linux 12 (bookworm) · amd64` from `/etc/os-release`).
+- One line per tool: `✓` / `✗ missing` / `⚠` outdated, the version, the path that runs (the first match on `PATH`), and what uses it.
+  - The version is the first version-like word of the tool's version command (`fzf --version`, `kubectl version --client`, `ssh -V`, `expect -v`, …): `Client Version: v1.34.1` gives `1.34.1`, `OpenSSH_9.9p2` gives `9.9p2`.
+  - `fzf` older than `0.52` (Debian 12's apt `fzf` is `0.38`), or whose version can't be read, is `⚠ needs ≥ 0.52`: sq's menus use `--highlight-line` and `transform:` bindings.
+- Last line: `✓ all 8 installed`, or `⚠ N missing, M outdated: sq prereq --install`. It always exits 0.
+
+### `--install` checklist
+
+Drawn below the prompt with `ratatui`'s inline viewport, and erased when it closes. A terminal is required; without one, name the tools.
+
+- Each row shows a checkbox, the tool, `✓ version` / `✗ missing` / `⚠ 0.38.0 < 0.52`, and where `--install` gets it (`github junegunn/fzf → /usr/local/bin`, `apt tmux`, `brew --cask docker`).
+- Keys: `↑`/`↓` (`k`/`j`, `Ctrl+P`/`Ctrl+N`) move, `Space`/`Tab` toggles, `a` selects every missing or outdated tool (again: clears them), `Enter` installs, `Esc`/`q`/`Ctrl+C` cancels. `Enter` with nothing selected installs the tool under the cursor.
+- The cursor starts on the first missing tool.
+- Rows that can't be installed are dimmed `[·]` and say why when selected:
+  - a package tool that is already installed (`installed: upgrade it with apt-get` / `brew`);
+  - `ssh` on macOS (`comes with macOS`);
+  - no Homebrew (`needs Homebrew: https://brew.sh`) or no `apt-get`;
+  - a CPU without prebuilt binaries (only `amd64` / `arm64` are downloaded).
+- Downloaded tools (`fzf`, `stern`, `kubectl`) can always be selected: when installed, it updates them to the latest.
+
+With names (`sq prereq --install fzf tmux`), each name is a tool key or its binary (`unbuffer` = `expect`), case-insensitive. Names that can't be installed print `- ssh: comes with macOS` and are skipped; an unknown name is an error.
+
+### How tools are installed
+
+Package tools go first, then downloads. The run ends with `✓ N done`, or `✗ N done, failed: …` and exit code 1.
+
+- **Package tools** (only when missing: upgrading stays the package manager's job):
+  - Debian / Ubuntu: `sudo apt-get update`, then `sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y <packages>` (no `sudo` as root).
+  - macOS: `brew install <formulas>` and `brew install --cask docker`. Homebrew is found on `PATH`, or at `/opt/homebrew/bin/brew` / `/usr/local/bin/brew`.
+  - Each command is printed (`$ …`) and its output shown. Afterwards each tool is looked up again: `✓ tmux 3.3a → /usr/bin/tmux`.
+  - When a download is selected and `curl` is missing on Debian / Ubuntu, `curl` and `ca-certificates` are added to the apt install.
+- **Downloads** (`fzf`, `stern`, `kubectl`):
+  1. **Find the file.**
+     - GitHub: the latest release from the API (`update::latest_release`), and its `…[-_]{darwin|linux}_{amd64|arm64}.tar.gz` asset (`fzf-0.75.0-linux_arm64.tar.gz`, `stern_1.35.0_darwin_arm64.tar.gz`).
+     - kubectl: the tag from `https://dl.k8s.io/release/stable.txt` (must look like `v1.37.4`), then `…/release/<tag>/bin/<os>/<arch>/kubectl`.
+  2. **SHA-256.**
+     - GitHub: the asset's `digest`, else its line in the release's `checksums.txt` / `*_checksums.txt`.
+     - kubectl: the `.sha256` file next to it.
+     - No checksum published means the tool isn't installed.
+  3. **Skip when current.** If the installed copy (first on `PATH`, not outdated) is already the latest: `✓ already the latest: 0.75.0`.
+  4. **Download and verify.** `curl -fsSL` into a temp directory (`$TMPDIR/sq-prereq-<pid>`, removed afterwards), then the SHA-256 check. A mismatch installs nothing. Archives are unpacked with `tar -xzf`, and the binary is found inside.
+  5. **Place.** The binary goes to `/usr/local/bin` (`--dir DIR`; `~/` expanded, must be absolute). The directory is created if missing (`sudo mkdir -p` when needed). The binary is placed with `update::place_binary`, the same step `sq update` uses:
+     - copy to `.<name>.sq-<pid>` next to the target, `chmod 0755`, rename over it;
+     - one `sudo sh -c` when the directory isn't writable.
+  6. **Check.** The new binary must run and report a version: `✓ fzf 0.75.0 → /usr/local/bin/fzf`.
+  7. **Which copy runs now.** `PATH` is looked up again:
+     - Another copy comes first, e.g. Homebrew's `/opt/homebrew/bin/fzf` on macOS: `⚠ … comes first in PATH, so fzf still runs 0.74.3 from there: brew uninstall fzf, or put /usr/local/bin earlier in PATH`.
+     - The new copy hides older ones: `older copy /usr/bin/fzf is now hidden (sudo apt-get remove fzf to remove it)`, plus a reminder to open a new shell (or `hash -r`).
+     - The directory isn't on `PATH`: a warning.
+     - A removal command is suggested only when the owner is known: Homebrew (`…/Cellar/<formula>/…` gives `brew uninstall <formula>`), apt (`dpkg -S` gives `sudo apt-get remove <pkg>`), or the Google Cloud SDK (`gcloud components remove kubectl`). Otherwise the suggestion is to reorder `PATH`, never to delete another tool's file.
 
 ---
 

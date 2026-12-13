@@ -11,7 +11,7 @@ mod cli;
 mod color;
 mod util;
 
-const VERSION: &str = "2.1.24";
+const VERSION: &str = "2.1.25";
 
 const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ("git", &[("git", "interactive git workflow (-z/-d/-s/-p/-r/-b/-l) & encrypted PAT manager")]),
@@ -38,7 +38,7 @@ const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
             ("tmux", "manage tmux sessions, splits & panes with shortcuts"),
             ("choose", "interactive fuzzy item selector with fzf"),
             ("taskfile", "parse and execute .taskfile tasks"),
-            ("prereq", "check & show third-party CLI install guide for this OS"),
+            ("prereq", "check & install the third-party CLIs sq uses (fzf, kubectl, …)"),
             ("linux", "review & update a linux host / VPS: ssh, firewall, updates, disk, …"),
             ("update", "update sq itself to the latest GitHub release"),
         ],

@@ -12,7 +12,7 @@
 | `sq kube` | Kubernetes pod dashboards, YAML templating, secret encryption/diffing, and pod operations | `kubectl`, `stern`, `watch`, `unbuffer` (`expect`), optional `docker` (`--cloud-sdk-container`) |
 | `sq linux` | Reviews & updates a Linux host / VPS (Debian / Ubuntu) by topic — security: `ssh`, `firewall` (ufw), `users`, `logins`, `sysctl`; maintenance: `updates`, `time`, `memory`, `disk`, `journal`, `docker` (log limits and exposure). `sq linux review` checks all topics; ssh / firewall changes auto-revert unless a fresh login is confirmed | `systemd` (`systemctl`, `systemd-run`, `journalctl`), `sudo`, `apt`, `sshd`, `ss`; `ufw`, `unattended-upgrades` (installed on demand), `docker` (optional) |
 | `sq ls` | Colorized tree-formatted directory and file listing with configurable depth (`--d<N>`) and recursive size calculation (`--size`) | Built-in |
-| `sq prereq` | Shows third-party CLI prerequisite status and install instructions for the current OS (macOS or Debian Linux) | Built-in |
+| `sq prereq` | `--check` (default): each third-party CLI `sq` uses with its version and path. `--install`: a checklist to pick what to install (or `--install <tool...>`): `fzf` / `stern` from GitHub releases, `kubectl` from dl.k8s.io, the rest via `apt-get` / Homebrew | `curl`, `tar`, `ratatui` / `crossterm` (checklist) |
 | `sq ssh` | Interactive `fzf` SSH host selector grouped by `~/.ssh/config` and `~/.ssh/config.d/*` with direct connect support | `ssh`, `fzf` |
 | `sq ssh-tunnel` | Foreground auto-retrying SSH local port-forward tunnel (`ssh -N -L`) with `fzf` host picker, port prompts, local port conflict killer, and instant `Ctrl+C` exit | `ssh`, `fzf`, `lsof`/`ss` |
 | `sq taskfile` | Parses `#: ` annotated functions in `.taskfile` and executes tasks via Bash | `bash` |
@@ -20,7 +20,7 @@
 | `sq tunnel` | Interactive TUI and background auto-reconnecting daemon for SSH, GCloud IAP, and Cloud SQL Proxy tunnels | `ssh`, `docker` (for GCloud IAP / Cloud SQL Proxy) |
 | `sq update` | Updates `sq` itself to the latest GitHub release: `--check` only compares versions, `--force` reinstalls even when the installed `sq` is the same or newer | `curl`, built-in (`sha2`, `serde_json`) |
 | `sq y-secret` | Recursively scans directories for unencrypted `.secret.yml`/`.secret.yaml` files and optionally encrypts them | Built-in (`aes-gcm`, `pbkdf2`, `sha2`) |
-| `sq version` | Prints the current CLI version (`2.1.24`) — aliases: `--version`, `-v` | Built-in |
+| `sq version` | Prints the current CLI version (`2.1.25`) — aliases: `--version`, `-v` | Built-in |
 | `sq -i` | Opens an interactive `fzf` grouped command launcher (`--interactive`) with section headers, blank separators, and live search, up to 90% of the terminal height. Shares its menu engine (`src/cli/menu.rs`) with `sq choose` | `fzf` (≥ 0.52) |
 | `sq help` | Prints categorized top-level command usage — aliases: `--help`, `-h` | Built-in |
 
@@ -53,7 +53,7 @@ Optimized for small, fast-starting binaries:
 
 ### `src/main.rs`
 
-- Defines `const VERSION: &str = "2.1.24";`.
+- Defines `const VERSION: &str = "2.1.25";`.
 - Parses `std::env::args().skip(1)` manually (no heavy CLI parser crate) and routes the first argument to the matching `src/cli/*` module.
 
 ### `src/color.rs`
@@ -91,14 +91,14 @@ Centralizes shell execution, resilient `kubectl` invocation, container-proxied e
 Implemented in `src/cli/update.rs`. Usage: `sq update [--check] [--force]`.
 
 1. **Latest release:** `curl -fsSL https://api.github.com/repos/andypangaribuan/squirrel/releases/latest` gives `tag_name` and each asset's `browser_download_url` and `digest` (`sha256:…`). Unauthenticated, the API allows 60 requests per hour per IP address. When it refuses, sq says so and changes nothing.
-2. **Version check:** the tag (`v2.1.24`) is compared numerically with `VERSION` (`2.1.9` < `2.1.10`).
+2. **Version check:** the tag (`v2.1.25`) is compared numerically with `VERSION` (`2.1.9` < `2.1.10`).
    - Older installed version: update.
    - Same version: `✓ already up to date`.
    - Newer installed version (a local build): reports it and does nothing.
    - `--force` installs the release in the last two cases too. `--check` prints both versions and `update available` / `up to date`, then stops.
 3. **Asset for this build:** from `std::env::consts`: `sq-linux-x86_64`, `sq-linux-aarch64`, `sq-darwin-arm64` (case-insensitive match). A release without it is an error, so every release must upload all three binaries from `.releases/`.
 4. **Download & verify:** `curl -fsSL` to a temp file, SHA-256 compared with the asset digest (a mismatch stops before anything changes; if GitHub has no digest, sq warns). The file is made executable and run once (`<tmp> version`); a binary that doesn't run on this machine stops the update. A version that doesn't match the tag only prints a warning.
-5. **Swap:** the target is the running binary (`current_exe`, symlinks resolved; cargo builds under `target/` are refused). The new file is copied next to it as `.sq-update-<pid>`, made `0755`, and renamed over it (`mv -f`):
+5. **Swap:** the target is the running binary (`current_exe`, symlinks resolved; cargo builds under `target/` are refused). The new file is copied next to it as `.sq.sq-<pid>`, made `0755`, and renamed over it (`mv -f`). This step is `update::place_binary`, which `sq prereq --install` also uses:
    - A rename replaces `sq` in one step, so it is never half-written. The running process keeps the old file.
    - macOS doesn't kill the new ad-hoc-signed binary, which can happen when a signed file is overwritten in place.
    - When the directory isn't writable (e.g. root-owned `/usr/local/bin`), the copy and rename run in one `sudo sh -c`.
