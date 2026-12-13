@@ -15,6 +15,7 @@ use crate::{color, util};
 use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -1023,16 +1024,192 @@ pub enum ValueKind {
     Timezone,
 }
 
-/// What to ask for when a value flag is missing.
+/// What to ask for when a value flag is missing. Asked as a guided question: the setting, its current value, what
+/// it does, why the suggested answer (the default), what that can break, and advice; then the question itself.
 pub struct PromptSpec<'a> {
     pub flag: &'a str,
     pub label: &'a str,
+    /// What the setting does.
     pub about: &'a str,
+    /// The options (a choice) or examples (a value).
     pub hint: &'a str,
     pub default: String,
     pub kind: ValueKind,
     /// Allow `-` to mean "leave unset / skip".
     pub optional: bool,
+    /// The current value (`""`: not set / not applicable).
+    pub now: String,
+    /// Why the suggested answer: the risk or the benefit.
+    pub why: &'a str,
+    /// What the suggested answer can break, or the trade-off.
+    pub breaks: &'a str,
+    /// Which answer to pick, and when another one.
+    pub advice: &'a str,
+    /// The question, e.g. `allow logging in with a password?` (`""`: the label).
+    pub ask: &'a str,
+}
+
+impl Default for PromptSpec<'_> {
+    fn default() -> Self {
+        Self {
+            flag: "",
+            label: "",
+            about: "",
+            hint: "",
+            default: String::new(),
+            kind: ValueKind::Choice(YES_NO),
+            optional: false,
+            now: String::new(),
+            why: "",
+            breaks: "",
+            advice: "",
+            ask: "",
+        }
+    }
+}
+
+pub const YES_NO: &[&str] = &["yes", "no"];
+
+/// A yes/no choice: asked as `[Y/n]` / `[y/N]`.
+fn is_yes_no(kind: ValueKind) -> bool {
+    matches!(kind, ValueKind::Choice(o) if o.len() == 2 && o.contains(&"yes") && o.contains(&"no"))
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Guided questions: numbered, explained, summarized
+// ---------------------------------------------------------------------------------------------------------------------
+
+struct Questions {
+    /// Flags (or keys) of the questions this run may ask, in order: they get `[i/n]`; others are follow-ups (`↳`).
+    counted: Vec<String>,
+    asked: usize,
+    /// (label, current value, answer) of every question answered at the prompt.
+    answers: Vec<(String, String, String)>,
+}
+
+static QUESTIONS: Mutex<Questions> = Mutex::new(Questions { counted: Vec::new(), asked: 0, answers: Vec::new() });
+
+/// Start a set of numbered questions: `keys` are the flags this run may ask (follow-ups that depend on an answer are
+/// left out). Flags given on the command line aren't asked, and `-y` asks nothing.
+pub fn begin_questions(opts: &ActionArgs, keys: &[&str]) {
+    let mut q = QUESTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    q.counted = if opts.yes { Vec::new() } else { keys.iter().filter(|k| opts.value(k).is_none()).map(|k| k.to_string()).collect() };
+    q.asked = 0;
+    q.answers.clear();
+}
+
+/// `[2/5] ` for a counted question, `↳ ` for a follow-up, `` when no set was started.
+pub fn question_number(key: &str) -> String {
+    let mut q = QUESTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.counted.is_empty() {
+        return String::new();
+    }
+    if q.counted.iter().any(|k| k == key) {
+        q.asked += 1;
+        format!("[{}/{}] ", q.asked, q.counted.len())
+    } else {
+        "↳ ".to_string()
+    }
+}
+
+/// Remember an answer for the `your answers:` summary (done by the prompts; for custom questions too).
+pub fn record_answer(label: &str, now: &str, answer: &str) {
+    let mut q = QUESTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    q.answers.push((label.to_string(), now.to_string(), answer.to_string()));
+}
+
+/// Replace how the last answer shows in the summary, e.g. `open` → `closed` instead of `yes` / `no`.
+pub fn amend_answer(now: &str, answer: &str) {
+    let mut q = QUESTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = q.answers.last_mut() {
+        last.1 = now.to_string();
+        last.2 = answer.to_string();
+    }
+}
+
+/// `✓ label  now → answer` (a change, or yes), `· label  value (unchanged)` / `· label  no`.
+pub fn render_answers(answers: &[(String, String, String)]) -> Vec<String> {
+    let width = answers.iter().map(|(l, ..)| l.chars().count()).max().unwrap_or(0);
+    let shown = |v: &str| if v == "-" { "none".to_string() } else { v.to_string() };
+    answers
+        .iter()
+        .map(|(label, now, answer)| {
+            let pad = format!("{:<width$}", label, width = width);
+            if now.is_empty() {
+                let yes = answer != "no" && answer != "-";
+                let mark = if yes { color::green("✓") } else { color::gray("·") };
+                format!("  {} {}  {}", mark, pad, if yes { shown(answer) } else { color::gray(&shown(answer)) })
+            } else if now.eq_ignore_ascii_case(answer) || (now == "none" && answer == "-") {
+                format!("  {} {}  {}", color::gray("·"), pad, color::gray(&format!("{} (unchanged)", shown(answer))))
+            } else {
+                format!("  {} {}  {} → {}", color::green("✓"), pad, now, shown(answer))
+            }
+        })
+        .collect()
+}
+
+/// Print `your answers:` for the questions answered at the prompt (nothing when all came from flags / `-y`).
+pub fn print_answers() {
+    let answers = std::mem::take(&mut QUESTIONS.lock().unwrap_or_else(|e| e.into_inner()).answers);
+    if answers.is_empty() {
+        return;
+    }
+    println!();
+    println!("{}", color::bold_green("your answers:"));
+    for line in render_answers(&answers) {
+        println!("{}", line);
+    }
+}
+
+/// `label  text` lines (label gray, 7 wide), the text wrapped at `width` columns with a hanging indent.
+pub fn labelled(label: &str, text: &str, width: usize, paint: &dyn Fn(&str) -> String) -> Vec<String> {
+    let pad = 8;
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width.saturating_sub(pad) {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    out.push(line);
+    out.iter()
+        .enumerate()
+        .map(
+            |(i, l)| {
+                if i == 0 { format!("{} {}", color::gray(&format!("{:<7}", label)), paint(l)) } else { format!("{:pad$}{}", "", paint(l)) }
+            },
+        )
+        .collect()
+}
+
+/// The explanation block of a guided question: header (`[i/n] label   now: …`), then does / options / why / breaks /
+/// advice, each wrapped at 100 columns.
+pub fn render_question(spec: &PromptSpec, number: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let now = if spec.now.is_empty() { String::new() } else { format!("   {} {}", color::gray("now:"), spec.now) };
+    lines.push(format!("{}{}{}", color::cyan(number), color::cyan(spec.label), now));
+    let plain = |t: &str| t.to_string();
+    let hint_label = match spec.kind {
+        ValueKind::Choice(_) | ValueKind::Subset(_) => "options",
+        _ => "e.g.",
+    };
+    let mut rows: Vec<(&str, &str)> = vec![("does", spec.about)];
+    if !is_yes_no(spec.kind) {
+        rows.push((hint_label, spec.hint));
+    }
+    rows.extend([("why", spec.why), ("breaks", spec.breaks)]);
+    for (label, text) in rows.into_iter().filter(|(_, t)| !t.trim().is_empty()) {
+        lines.extend(labelled(label, text, 96, &plain).into_iter().map(|l| format!("    {}", l)));
+    }
+    if !spec.advice.is_empty() {
+        let green = |t: &str| color::green(t);
+        lines.extend(labelled("advice", spec.advice, 96, &green).into_iter().map(|l| format!("    {}", l)));
+    }
+    lines
 }
 
 pub fn validate_value(kind: ValueKind, optional: bool, raw: &str) -> Result<String, String> {
@@ -1106,30 +1283,39 @@ pub fn resolve_value(opts: &ActionArgs, spec: &PromptSpec) -> Option<String> {
 
 fn prompt_value(spec: &PromptSpec) -> Option<String> {
     println!();
-    println!("{}: {}", color::cyan(spec.label), spec.about);
-    // a hint can say what `-` means for its own prompt
-    let skip_note =
-        if spec.optional && !spec.hint.contains("'-' =") { color::gray("   ('-' = leave unset / skip)") } else { String::new() };
-    println!("  {} {}{}", color::gray("hint:"), color::yellow(spec.hint), skip_note);
-    loop {
-        print!("  value [{}]: ", color::yellow(&spec.default));
-        let _ = io::stdout().flush();
-        let mut buf = String::new();
-        match io::stdin().read_line(&mut buf) {
-            Ok(0) | Err(_) => {
-                println!();
-                return None;
-            }
-            Ok(_) => {
-                let input = buf.trim();
-                let candidate = if input.is_empty() { spec.default.as_str() } else { input };
-                match validate_value(spec.kind, spec.optional, candidate) {
-                    Ok(v) => return Some(v),
-                    Err(e) => eprintln!("  {}", color::red(&e)),
+    for line in render_question(spec, &question_number(spec.flag)) {
+        println!("{}", line);
+    }
+    let ask = if spec.ask.is_empty() { format!("{}?", spec.label) } else { spec.ask.to_string() };
+    let value = if is_yes_no(spec.kind) {
+        ask_yes_no(&format!("  {}", ask), spec.default == "yes").map(|yes| if yes { "yes" } else { "no" }.to_string())?
+    } else {
+        // a hint can say what `-` means for its own prompt
+        if spec.optional && !spec.hint.contains("'-' =") {
+            println!("    {}", color::gray("('-' = none / leave unset)"));
+        }
+        loop {
+            print!("  {} [{}]: ", ask, color::yellow(&spec.default));
+            let _ = io::stdout().flush();
+            let mut buf = String::new();
+            match io::stdin().read_line(&mut buf) {
+                Ok(0) | Err(_) => {
+                    println!();
+                    return None;
+                }
+                Ok(_) => {
+                    let input = buf.trim();
+                    let candidate = if input.is_empty() { spec.default.as_str() } else { input };
+                    match validate_value(spec.kind, spec.optional, candidate) {
+                        Ok(v) => break v,
+                        Err(e) => eprintln!("  {}", color::red(&e)),
+                    }
                 }
             }
         }
-    }
+    };
+    record_answer(spec.label, &spec.now, &value);
+    Some(value)
 }
 
 /// `<question> [y/N]:` — only an explicit y/yes confirms.
@@ -1635,6 +1821,74 @@ pub fn table(headers: &[&str], rows: &[Vec<String>]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Text without ANSI colors.
+    fn plain(t: &str) -> String {
+        let mut out = String::new();
+        let mut esc = false;
+        for c in t.chars() {
+            match c {
+                '\x1b' => esc = true,
+                'm' if esc => esc = false,
+                _ if esc => {}
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_guided_question() {
+        let spec = PromptSpec {
+            flag: "--password-auth",
+            label: "PasswordAuthentication",
+            about: "allow logging in with a password",
+            hint: "no, yes",
+            default: "no".into(),
+            kind: ValueKind::Choice(YES_NO),
+            now: "yes".into(),
+            why: "bots try passwords all day",
+            breaks: "logging in without your key",
+            advice: "no",
+            ask: "allow logging in with a password?",
+            ..Default::default()
+        };
+        let out = plain(&render_question(&spec, "[1/5] ").join("\n"));
+        assert!(out.starts_with("[1/5] PasswordAuthentication   now: yes"), "{}", out);
+        for part in ["does    allow logging", "why     bots", "breaks  logging in", "advice  no"] {
+            assert!(out.contains(part), "{} missing in {}", part, out);
+        }
+        assert!(!out.contains("options"), "a yes/no question doesn't list its options: {}", out);
+        let port = PromptSpec { label: "Port", about: "the port", hint: "22, 2222", kind: ValueKind::Port, ..Default::default() };
+        let out = plain(&render_question(&port, "").join("\n"));
+        assert!(out.contains("e.g.    22, 2222") && !out.contains("now:") && !out.contains("why"), "{}", out);
+        assert!(is_yes_no(ValueKind::Choice(&["no", "yes"])) && !is_yes_no(ValueKind::Choice(&["allow", "limit"])));
+    }
+
+    #[test]
+    fn test_question_numbers_and_answers() {
+        let opts = parse_action_args(&["--port".to_string(), "22".to_string()], &["--port"], &[]).unwrap();
+        begin_questions(&opts, &["--password-auth", "--port", "--x11"]);
+        assert_eq!(question_number("--password-auth"), "[1/2] ", "--port comes from the command line: not counted");
+        assert_eq!(question_number("--reboot-time"), "↳ ", "a follow-up");
+        assert_eq!(question_number("--x11"), "[2/2] ");
+        let yes = parse_action_args(&["-y".to_string()], &[], &[]).unwrap();
+        begin_questions(&yes, &["--x11"]);
+        assert_eq!(question_number("--x11"), "", "-y asks nothing");
+
+        let answers = vec![
+            ("PasswordAuthentication".to_string(), "yes".to_string(), "no".to_string()),
+            ("Port".to_string(), "22".to_string(), "22".to_string()),
+            ("apt cache".to_string(), String::new(), "yes".to_string()),
+            ("rotated logs".to_string(), String::new(), "no".to_string()),
+            ("MaxRetentionSec".to_string(), "none".to_string(), "-".to_string()),
+        ];
+        let out = plain(&render_answers(&answers).join("\n"));
+        assert!(out.contains("✓ PasswordAuthentication  yes → no"), "{}", out);
+        assert!(out.contains("· Port                    22 (unchanged)"), "{}", out);
+        assert!(out.contains("✓ apt cache               yes") && out.contains("· rotated logs            no"), "{}", out);
+        assert!(out.contains("· MaxRetentionSec         none (unchanged)"), "{}", out);
+    }
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()

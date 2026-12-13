@@ -805,7 +805,8 @@ fn run_update(args: &[String]) {
         state.swappiness.map(|v| v.to_string()).unwrap_or_else(|| "?".into())
     );
 
-    // swapfile: only when no swap is on
+    // swapfile: only when no swap is on; vm.swappiness then follows a yes
+    sys::begin_questions(&opts, if state.swap_total() > 0 { &["--swappiness"] } else { &["--swap"] });
     let mut swap_cmds: Vec<String> = Vec::new();
     let mut new_fstab: Option<String> = None;
     let mut swap_size = String::new();
@@ -825,10 +826,15 @@ fn run_update(args: &[String]) {
                 flag: "--swap",
                 label: "swapfile",
                 about: &about,
-                hint: "1G, 2G, 4G (about RAM size, at most 4G, is plenty as a safety net)",
+                hint: "1G, 2G, 4G   ('-' = no swap)",
                 default: DEFAULT_SWAP.into(),
                 kind: ValueKind::Size,
                 optional: true,
+                now: "no swap".into(),
+                why: "without swap, a memory spike makes the kernel kill a process (OOM); a little swap absorbs short spikes",
+                breaks: "it takes that much disk space; a server that swaps a lot gets slow (still better than a killed process)",
+                advice: "about the RAM size, at most 4G (2G suits most servers); '-' to stay without swap",
+                ask: "swapfile size?",
             },
         ) else {
             return sys::cancelled();
@@ -866,11 +872,18 @@ fn run_update(args: &[String]) {
             &PromptSpec {
                 flag: "--swappiness",
                 label: "vm.swappiness",
-                about: "how eagerly the kernel swaps: low = only under real memory pressure (kernel default 60)",
-                hint: "10 (safety net), 60 (kernel default)",
+                about: "how eagerly the kernel moves memory to swap: low = only under real memory pressure \
+                        (the kernel's default is 60)",
+                hint: "10 (swap as a safety net), 60 (kernel default)",
                 default: state.swappiness_dropin.unwrap_or(DEFAULT_SWAPPINESS).to_string(),
                 kind: ValueKind::Int(0, 100),
                 optional: false,
+                now: state.swappiness.map(|v| v.to_string()).unwrap_or_default(),
+                why: "a low value keeps programs in RAM and uses swap only when memory runs out; 60 swaps idle memory out \
+                      early, which slows programs when they wake up",
+                breaks: "nothing; 0-1 leaves swap nearly unused, so an OOM kill can come first",
+                advice: "10",
+                ask: "vm.swappiness?",
             },
         ) else {
             return sys::cancelled();
@@ -883,6 +896,7 @@ fn run_update(args: &[String]) {
         println!("{} no swap: --swappiness ignored", color::gray("·"));
     }
 
+    sys::print_answers();
     println!();
     if swap_cmds.is_empty() && swappiness.is_none() {
         println!("{} already up to date", color::green("✓"));
@@ -903,7 +917,7 @@ fn run_update(args: &[String]) {
         println!("  {}", color::yellow(&format!("write {}: vm.swappiness = {}", SYSCTL_DROPIN, v)));
         println!("  {}", color::yellow(&sys::sudo(&format!("sysctl -w vm.swappiness={}", v))));
     }
-    if !sys::confirm_apply(&opts, "run?") {
+    if !sys::confirm_apply(&opts, "run these commands now?") {
         return;
     }
     if !sys::sudo_validate() {

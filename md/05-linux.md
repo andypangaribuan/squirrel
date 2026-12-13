@@ -27,8 +27,8 @@ sq linux                         # help + topic list
 sq linux review [topic ...]      # review ALL topics (or the listed ones) → one summary
 sq linux <topic>                 # show (same as `<topic> show`)
 sq linux <topic> review          # check against recommended values, print the fix
-sq linux <topic> update          # write recommended configuration (prompts with hints)
-sq linux <topic> clean           # one-off cleanup (prompts for each step)
+sq linux <topic> update          # write recommended configuration (one explained question at a time)
+sq linux <topic> clean           # one-off cleanup (one explained question per step)
 ```
 
 | Group | Topic | Actions | Description |
@@ -59,13 +59,27 @@ sq linux <topic> clean           # one-off cleanup (prompts for each step)
 
 ## 2. Prompts & Common Flags
 
-Each value is resolved in this order: **flag → default with `-y` → interactive prompt**. The prompt explains the setting, shows example values (hint), and puts the default in `[brackets]`. Press Enter to accept it:
+Each value is resolved in this order: **flag → default with `-y` → interactive question**. `update` and `clean` ask **one question at a time**, numbered `[1/5]`, `[2/5]`, …, each explaining the decision before asking it:
 
 ```text
-PasswordAuthentication: allow logging in with a password (no = SSH keys only)
-  hint: no (keys only), yes
-  value [no]:
+[1/5] PasswordAuthentication   now: yes
+    does    allow logging in with a password; no = SSH keys only
+    why     bots try passwords on every public server all day; an SSH key can't be guessed
+    breaks  logging in with only a password, e.g. from a computer without your key (sq refuses no
+            while your login user has no key in authorized_keys)
+    advice  no, once you log in with an SSH key
+  allow logging in with a password? [y/N]:
 ```
+
+- **Header:** `[i/n]`, the setting, and `now:`, the value in effect (e.g. from `sshd -T`). A follow-up that only an answer brings up (the reboot time after `Automatic-Reboot yes`, `vm.swappiness` after a new swapfile) shows `↳` instead of a number.
+- **`does`:** what the setting does.
+- **`options` / `e.g.`:** the choices, or example values.
+- **`why`:** why the suggested answer (the risk it removes, or its benefit).
+- **`breaks`:** what the suggested answer can break, or the trade-off.
+- **`advice`:** which answer to pick, and when another one.
+- **The question:** yes/no settings are asked as `[Y/n]` / `[y/N]` (y / yes / n / no). Other values show the default in `[brackets]`. Enter takes the suggested answer in both cases.
+- **`your answers:`** follows the last question, before anything is written: `✓ PasswordAuthentication  yes → no`, `· Port  22 (unchanged)`, `✓ apt cache  yes`. Then sq shows the file or commands, and a final question says what it will do: `write this file and reload sshd now? [y/N]`, `apply these ufw changes now?`, `run these commands now?`.
+- Values given as flags aren't asked (and aren't counted in `[i/n]`). `-y` asks nothing.
 
 - **Validation** (an invalid value prints a red error and asks again):
   - **Sizes** need a number plus `K`/`M`/`G`/`T` (`500m` → `500M`); a bare `200` would mean 200 bytes.
@@ -206,9 +220,13 @@ Port 2222                            # only when not 22
 
 **`update [--allow <ports>|-] [--ssh allow|limit] [--no-revert] [-y] [--dry-run]`** (ufw only):
 - Refuses when firewalld or an nftables ruleset is already filtering.
-- Prompts for:
-  - **allowed ports:** default is the current simple rules plus `80/tcp` / `443/tcp` when a web server listens publicly. The SSH port is always kept, including the port of the current session.
-  - **SSH rule:** `allow`, or `limit` (blocks an IP after 6 connections in 30 s).
+- Asks one question per port (the SSH port is always kept and not asked, including the port of the current session):
+  - **`keep 80/tcp open to everyone? [Y/n]`** for each simple rule open now, and `open 80/tcp …? [Y/n]` for 80 / 443 when a web server listens there. `now:` says whether it is open and what listens (`open to everyone · caddy listens`, or `nothing listens on it now`).
+  - **`open 9000/tcp to everyone? [y/N]`** for each service that listens on all interfaces but ufw blocks (`now: blocked · python3 listens on all interfaces`). Docker's ports aren't asked: ufw doesn't filter them (see `review`).
+  - **other ports to open?** (comma-separated, `-` = none) for services you'll start later.
+  - **SSH rule:** `allow`, or `limit` (an address that opens 6 or more connections within 30 s is blocked for a while).
+  - `your answers:` lists `· 80/tcp  open (unchanged)`, `✓ 443/tcp  open → closed`, `✓ 9000/tcp  blocked → open`.
+  - `--allow <ports>|-` skips the port questions and sets the whole list at once: the current simple rules plus `80/tcp` / `443/tcp` when a web server listens publicly, by default with `-y`.
 - Plans the commands:
   - installs ufw if missing (before the backup, so a revert restores the fresh defaults);
   - `ufw default deny incoming` unless the incoming policy already is `deny` or `reject`;
@@ -628,7 +646,7 @@ Publishing a port on all interfaces (`- 5244:5244`, `-p 5244:5244`) opens it to 
    - Host and privileges: `require_linux`, `find_bin` / `command_exists`, `prepare_root_reads` / `exec_root_noninteractive` / `read_file_maybe_root`, `sudo` / `sudo_validate`, `read_passwd` / `read_group` / `group_members`.
    - Journal: `read_journal` (root, else the user with a `complete` flag; use `-t` / `-u` filters, since `--grep` exits 1 when nothing matches) and `parse_journal_line` for `-o short-iso`.
    - Writes: `write_root_file`, `FileBackup`, and `guarded_apply` when a change can lock you out.
-   - Flags and prompts: `parse_or_exit`, `resolve_value` + `PromptSpec` + `ValueKind`, `confirm_apply`.
+   - Flags and questions: `parse_or_exit`, `resolve_value` + `PromptSpec` (with `now` / `why` / `breaks` / `advice` / `ask`, rendered by `render_question`) + `ValueKind`, `begin_questions` (the `[i/n]` numbering) and `print_answers` (the `your answers:` summary), `confirm_apply`.
    - Output: `ok` / `info` / `warn` / `fail`, `print_review`, `row` / `table`.
 
    Keep parsing and review logic pure so they can be unit-tested on macOS.

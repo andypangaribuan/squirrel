@@ -1363,16 +1363,30 @@ fn run_update(args: &[String]) {
         cfg.max_file.clone().unwrap_or_else(|| "1".into())
     );
 
+    // a specific address (not loopback) in "ip" was set on purpose: keep it, don't offer all/local
+    let current_bind = state.default_bind();
+    let ask_bind = !current_bind.as_deref().is_some_and(|ip| reach(ip) != Reach::Local);
+    let mut keys = vec!["--max-size", "--max-file"];
+    if ask_bind {
+        keys.push("--bind");
+    }
+    keys.push("--restart");
+    sys::begin_questions(&opts, &keys);
     let Some(max_size) = sys::resolve_value(
         &opts,
         &PromptSpec {
             flag: "--max-size",
             label: "max-size",
-            about: "rotate a container's log file at this size",
+            about: "start a new log file when a container's log reaches this size (applies to containers created after it)",
             hint: "10M, 50M, 100M",
             default: cfg.max_size.as_deref().map(to_prompt_size).unwrap_or_else(|| DEFAULT_MAX_SIZE.into()),
             kind: ValueKind::Size,
             optional: false,
+            now: if real { cfg.max_size.clone().unwrap_or_else(|| "unlimited".into()) } else { String::new() },
+            why: "without a limit, json-file logs grow forever and a chatty container fills the disk",
+            breaks: "docker logs shows less history",
+            advice: "10M-50M",
+            ask: "rotate container logs at?",
         },
     ) else {
         return sys::cancelled();
@@ -1382,18 +1396,41 @@ fn run_update(args: &[String]) {
         &PromptSpec {
             flag: "--max-file",
             label: "max-file",
-            about: "log files kept per container (max disk per container = max-size × max-file)",
+            about: "log files kept per container: each takes at most max-size × max-file of disk",
             hint: "3, 5",
             default: cfg.max_file.clone().unwrap_or_else(|| DEFAULT_MAX_FILE.into()),
             kind: ValueKind::Int(1, 100),
             optional: false,
+            now: if real { cfg.max_file.clone().unwrap_or_else(|| "1".into()) } else { String::new() },
+            why: "a few files keep some history after a rotation",
+            breaks: "nothing; more files use more disk",
+            advice: "3",
+            ask: "log files to keep per container?",
         },
     ) else {
         return sys::cancelled();
     };
 
-    // a specific address (not loopback) in "ip" was set on purpose: keep it, don't offer all/local
-    let current_bind = state.default_bind();
+    // ports that follow the default address and are public now: `local` takes them off the internet
+    let affected: Vec<String> = state
+        .containers
+        .iter()
+        .flatten()
+        .filter(|c| c.running)
+        .filter_map(|c| {
+            let ports: Vec<&PortBinding> = c.exposed().into_iter().filter(|p| c.default_bound.contains(&p.host_port)).collect();
+            (!ports.is_empty()).then(|| format!("{} {}", c.name, port_list(&ports)))
+        })
+        .collect();
+    let bind_breaks = if affected.is_empty() {
+        "local: a port published without an address is reachable from this server only (none is public now)".to_string()
+    } else {
+        format!(
+            "local: at their next start, these ports become reachable from this server only: {} \
+             (publish the public ones as \"0.0.0.0:443:443\" first)",
+            affected.join(", ")
+        )
+    };
     let bind = match current_bind.as_deref() {
         Some(ip) if reach(ip) != Reach::Local => {
             println!("{} default bind {} (daemon.json \"ip\") kept as it is", color::gray("·"), ip);
@@ -1405,12 +1442,17 @@ fn run_update(args: &[String]) {
                 &PromptSpec {
                     flag: "--bind",
                     label: "default bind",
-                    about: "address for ports published without one (-p 8080:80); local = 127.0.0.1, this host only \
-                            (publish the public ones explicitly: \"0.0.0.0:443:443\")",
-                    hint: "all (Docker's default: every interface, past ufw), local",
+                    about: "the address for ports published without one (-p 8080:80 or - 8080:80 in compose)",
+                    hint: "all (every interface: open to everyone, past ufw; Docker's default), local (127.0.0.1: this server only)",
                     default: if cur.is_some() { "local".into() } else { "all".into() },
                     kind: ValueKind::Choice(BIND_CHOICES),
                     optional: false,
+                    now: if real { if cur.is_some() { "local" } else { "all" }.into() } else { String::new() },
+                    why: "local makes a forgotten -p 5432:5432 private by default instead of open to the internet",
+                    breaks: &bind_breaks,
+                    advice: "local when only a reverse proxy faces the internet and its ports are published with an address; \
+                             otherwise all, and publish private ports as 127.0.0.1:<port>:<port>",
+                    ask: "default address for published ports?",
                 },
             ) else {
                 return sys::cancelled();
@@ -1450,23 +1492,19 @@ fn run_update(args: &[String]) {
             default: "no".into(),
             kind: ValueKind::Choice(YES_NO),
             optional: false,
+            why: "dockerd reads daemon.json when it starts; new log limits then apply to containers created after it",
+            breaks: if live_restore { "nothing: containers keep running" } else { "every running container restarts (a short outage)" },
+            advice: "no, and restart at a quiet time (sudo systemctl restart docker)",
+            ask: "restart docker now?",
+            ..Default::default()
         },
     ) else {
         return sys::cancelled();
     };
 
+    sys::print_answers();
     let content = render_json(&merged);
     if bind.as_deref() == Some("local") && current_bind.is_none() {
-        let affected: Vec<String> = state
-            .containers
-            .iter()
-            .flatten()
-            .filter(|c| c.running)
-            .filter_map(|c| {
-                let ports: Vec<&PortBinding> = c.exposed().into_iter().filter(|p| c.default_bound.contains(&p.host_port)).collect();
-                (!ports.is_empty()).then(|| format!("{} {}", c.name, port_list(&ports)))
-            })
-            .collect();
         println!();
         if affected.is_empty() {
             println!("{} no running container publishes a port without an address", color::gray("·"));
@@ -1501,7 +1539,7 @@ fn run_update(args: &[String]) {
     if restart == "yes" {
         println!("then: {}", color::yellow(&sys::sudo("systemctl restart docker")));
     }
-    if !sys::confirm_apply(&opts, "apply?") {
+    if !sys::confirm_apply(&opts, "write daemon.json now?") {
         return;
     }
     if !sys::sudo_validate() {
@@ -1587,10 +1625,16 @@ fn run_clean(args: &[String]) {
             default: DEFAULT_TRUNCATE.into(),
             kind: ValueKind::Size,
             optional: false,
+            why: "frees the space right away; set a max-size (sq linux docker update) so the logs don't grow back",
+            breaks: "those containers lose their log history (docker logs starts empty)",
+            advice: "100M",
+            ask: "truncate logs larger than?",
+            ..Default::default()
         },
     ) else {
         return sys::cancelled();
     };
+    sys::print_answers();
     let limit = sys::parse_size(&threshold).unwrap_or(u64::MAX);
     let targets: Vec<&Container> = containers.iter().filter(|c| !c.path.is_empty() && c.bytes.is_some_and(|b| b > limit)).collect();
     if targets.is_empty() {
@@ -1605,7 +1649,7 @@ fn run_clean(args: &[String]) {
     for c in &targets {
         println!("  {} {}", c.name, color::gray(&sys::format_size(c.bytes.unwrap_or(0))));
     }
-    if !sys::confirm_apply(&opts, "run?") {
+    if !sys::confirm_apply(&opts, "truncate these logs now?") {
         return;
     }
     if !sys::sudo_validate() || !sys::run_shown(&cmd) {

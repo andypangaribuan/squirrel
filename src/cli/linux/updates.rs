@@ -503,17 +503,26 @@ fn run_update(args: &[String]) {
     };
     let status = if state.uu_enabled() { color::green("enabled") } else { color::yellow("not enabled") };
     println!("{}  unattended-upgrades {}", color::bold_green("updates"), status);
+    // the reboot time is a follow-up: asked only after a yes
+    sys::begin_questions(&opts, &["--auto-reboot"]);
 
     let Some(auto_reboot) = sys::resolve_value(
         &opts,
         &PromptSpec {
             flag: "--auto-reboot",
             label: "Automatic-Reboot",
-            about: "reboot automatically when an update needs it (e.g. a new kernel)",
+            about: "unattended-upgrades reboots the server by itself when an installed update needs it (a new kernel, libc)",
             hint: "no, yes",
             default: if state.auto_reboot() { "yes".into() } else { "no".into() },
             kind: ValueKind::Choice(YES_NO),
             optional: false,
+            now: if real { if state.auto_reboot() { "yes" } else { "no" }.into() } else { String::new() },
+            why: "a kernel security update only protects after a reboot; without it, the fix waits until someone reboots",
+            breaks: "a few minutes of downtime at the reboot time; your containers and services must start again on boot \
+                     (restart policies, enabled systemd units)",
+            advice: "yes if everything comes back by itself after a reboot; no if someone must watch it \
+                     (then check sq linux updates review for \"reboot needed\")",
+            ask: "reboot automatically when an update needs it?",
         },
     ) else {
         return sys::cancelled();
@@ -526,11 +535,16 @@ fn run_update(args: &[String]) {
             &PromptSpec {
                 flag: "--reboot-time",
                 label: "Automatic-Reboot-Time",
-                about: "when to reboot (server local time, 24h)",
+                about: "when the automatic reboot happens (this server's local time, 24h)",
                 hint: "02:00, 04:00",
-                default: if current == "now" { "04:00".into() } else { current },
+                default: if current == "now" { "04:00".into() } else { current.clone() },
                 kind: ValueKind::Clock,
                 optional: false,
+                now: if real && state.auto_reboot() { current } else { String::new() },
+                why: "the reboot waits for this time, so it doesn't happen in the middle of the day",
+                advice: "the hour with the least traffic, e.g. 04:00",
+                ask: "reboot at what time?",
+                ..Default::default()
             },
         ) else {
             return sys::cancelled();
@@ -540,6 +554,7 @@ fn run_update(args: &[String]) {
         String::new()
     };
 
+    sys::print_answers();
     let content = render_dropin(auto_reboot, &reboot_time);
     let mut cmds: Vec<String> = Vec::new();
     if !state.uu_installed {
@@ -568,7 +583,7 @@ fn run_update(args: &[String]) {
     for c in cmds.iter().filter(|c| !c.contains("apt-get install")) {
         println!("then: {}", color::yellow(c));
     }
-    if !sys::confirm_apply(&opts, "apply?") {
+    if !sys::confirm_apply(&opts, "write this file and apply it now?") {
         return;
     }
     if !sys::sudo_validate() {
@@ -690,18 +705,32 @@ fn run_clean(args: &[String]) {
     }
 
     let mut cmds = Vec::new();
+    let keys: Vec<&str> = [(!unused.is_empty(), "--autoremove"), (cache >= 1024 * 1024, "--cache")]
+        .into_iter()
+        .filter_map(|(ask, k)| ask.then_some(k))
+        .collect();
+    sys::begin_questions(&opts, &keys);
     if !unused.is_empty() {
-        let about = format!("remove unused packages, old kernels included: {}", names_preview(&unused));
+        let about = format!(
+            "remove {} package(s) installed as dependencies of something since removed, old kernels included: {}",
+            unused.len(),
+            names_preview(&unused)
+        );
         let Some(v) = sys::resolve_value(
             &opts,
             &PromptSpec {
                 flag: "--autoremove",
-                label: "autoremove",
+                label: "unused packages",
                 about: &about,
                 hint: "yes, no",
                 default: "yes".into(),
                 kind: ValueKind::Choice(YES_NO),
                 optional: false,
+                why: "nothing installed needs them; old kernels alone can take hundreds of MB in /boot and /lib/modules",
+                breaks: "nothing that's still installed; the running kernel is kept",
+                advice: "yes",
+                ask: "remove them (apt-get autoremove --purge)?",
+                ..Default::default()
             },
         ) else {
             return sys::cancelled();
@@ -722,6 +751,11 @@ fn run_clean(args: &[String]) {
                 default: "yes".into(),
                 kind: ValueKind::Choice(YES_NO),
                 optional: false,
+                why: "apt keeps every package it downloaded; they're only needed to reinstall without downloading again",
+                breaks: "nothing: apt downloads a package again when it needs it",
+                advice: "yes",
+                ask: "delete them (apt-get clean)?",
+                ..Default::default()
             },
         ) else {
             return sys::cancelled();
@@ -730,6 +764,7 @@ fn run_clean(args: &[String]) {
             cmds.push(sys::sudo(APT_CLEAN_CMD));
         }
     }
+    sys::print_answers();
     if cmds.is_empty() {
         return sys::cancelled();
     }
@@ -738,7 +773,7 @@ fn run_clean(args: &[String]) {
     for c in &cmds {
         println!("  {}", color::yellow(c));
     }
-    if !sys::confirm_apply(&opts, "run?") {
+    if !sys::confirm_apply(&opts, "run these commands now?") {
         return;
     }
     if !sys::sudo_validate() {

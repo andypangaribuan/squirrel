@@ -455,16 +455,23 @@ fn run_update(args: &[String]) {
     println!("{}", summary_line(&state));
 
     let current = |key: &str, fallback: &str| state.config.get(key).map(|s| s.value.clone()).unwrap_or_else(|| fallback.to_string());
+    let now = |key: &str, unset: &str| state.config.get(key).map(|s| s.value.clone()).unwrap_or_else(|| unset.to_string());
+    sys::begin_questions(&opts, &["--max-use", "--max-age"]);
     let Some(max_use) = sys::resolve_value(
         &opts,
         &PromptSpec {
             flag: "--max-use",
             label: "SystemMaxUse",
-            about: "the most disk space the journal may use",
+            about: "the most disk space the journal may use; the oldest entries are deleted to stay below it",
             hint: "200M, 500M, 1G   (units: K M G T)",
             default: current("SystemMaxUse", DEFAULT_MAX_USE),
             kind: ValueKind::Size,
             optional: false,
+            now: now("SystemMaxUse", "default (10% of the filesystem, at most 4G)"),
+            why: "the default can take GBs on a small VPS disk, and a full disk stops databases and Docker",
+            breaks: "less history: on a busy server 200M may only cover a few days",
+            advice: "200M-500M on a small VPS; 1G or more when you need weeks of logs",
+            ask: "journal size limit?",
         },
     ) else {
         println!("{}", color::gray("cancelled: nothing changed"));
@@ -475,17 +482,23 @@ fn run_update(args: &[String]) {
         &PromptSpec {
             flag: "--max-age",
             label: "MaxRetentionSec",
-            about: "delete entries older than this (optional)",
-            hint: "7d, 2w, 1month",
+            about: "also delete entries older than this, whatever the size",
+            hint: "7d, 2w, 1month   ('-' = no age limit)",
             default: current("MaxRetentionSec", DEFAULT_MAX_AGE),
             kind: ValueKind::Time,
             optional: true,
+            now: now("MaxRetentionSec", "none"),
+            why: "only for a policy that limits how long logs are kept (privacy)",
+            breaks: "older logs are gone even when there is space for them",
+            advice: "- (no age limit), unless a policy requires one",
+            ask: "maximum age?",
         },
     ) else {
         println!("{}", color::gray("cancelled: nothing changed"));
         return;
     };
 
+    sys::print_answers();
     let content = render_dropin(&max_use, &max_age);
     if real && std::fs::read_to_string(DROPIN_PATH).is_ok_and(|c| c == content) && is_applied(&state.config, &max_use, &max_age) {
         println!();
@@ -502,7 +515,7 @@ fn run_update(args: &[String]) {
         println!("{}", color::gray("dry run: nothing changed"));
         return;
     }
-    if !opts.yes && !sys::confirm("apply?") {
+    if !opts.yes && !sys::confirm("write this file and restart journald now?") {
         println!("{}", color::gray("cancelled: nothing changed"));
         return;
     }
@@ -582,16 +595,23 @@ fn run_clean(args: &[String]) {
     let usage_label = before.as_ref().map(|u| sys::format_size(u.bytes)).unwrap_or_else(|| "unknown".to_string());
     println!("{}  usage {}", color::bold_green("journal"), color::cyan(&usage_label));
 
+    sys::begin_questions(&opts, &["--size", "--time"]);
+    let size_about = format!("delete the oldest archived journal files until they take at most this much (now {})", usage_label);
     let Some(size) = sys::resolve_value(
         &opts,
         &PromptSpec {
             flag: "--size",
             label: "vacuum size",
-            about: "shrink archived journals to at most",
-            hint: "100M, 200M, 1G",
+            about: &size_about,
+            hint: "100M, 200M, 1G   ('-' = no size limit)",
             default: DEFAULT_VACUUM_SIZE.to_string(),
             kind: ValueKind::Size,
             optional: true,
+            why: "frees disk space right away",
+            breaks: "those old entries are gone (the journal currently being written is kept)",
+            advice: "100M; '-' to only clean by age",
+            ask: "shrink archived journals to?",
+            ..Default::default()
         },
     ) else {
         println!("{}", color::gray("cancelled: nothing changed"));
@@ -602,17 +622,23 @@ fn run_clean(args: &[String]) {
         &PromptSpec {
             flag: "--time",
             label: "vacuum time",
-            about: "remove archived entries older than",
-            hint: "7d, 2w, 1month",
+            about: "also delete archived journal files older than this",
+            hint: "7d, 2w, 1month   ('-' = no age limit)",
             default: DEFAULT_VACUUM_TIME.to_string(),
             kind: ValueKind::Time,
             optional: true,
+            why: "old entries are rarely read",
+            breaks: "logs older than that are gone",
+            advice: "7d; '-' to only clean by size",
+            ask: "delete archived entries older than?",
+            ..Default::default()
         },
     ) else {
         println!("{}", color::gray("cancelled: nothing changed"));
         return;
     };
 
+    sys::print_answers();
     let cmds = clean_commands(&size, &time);
     println!();
     println!("will run:");
@@ -624,7 +650,7 @@ fn run_clean(args: &[String]) {
         println!("{}", color::gray("dry run: nothing changed"));
         return;
     }
-    if !opts.yes && !sys::confirm("run?") {
+    if !opts.yes && !sys::confirm("run these commands now?") {
         println!("{}", color::gray("cancelled: nothing changed"));
         return;
     }

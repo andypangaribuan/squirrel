@@ -313,6 +313,10 @@ struct Step {
     about: String,
     default: &'static str,
     cmds: Vec<String>,
+    why: &'static str,
+    breaks: &'static str,
+    advice: &'static str,
+    ask: &'static str,
 }
 
 fn plan_steps(s: &DiskState) -> Vec<Step> {
@@ -325,6 +329,10 @@ fn plan_steps(s: &DiskState) -> Vec<Step> {
             about: format!("delete downloaded .deb files ({})", sys::format_size(s.apt_cache.unwrap_or(0))),
             default: "yes",
             cmds: vec![sys::sudo(updates::APT_CLEAN_CMD)],
+            why: "apt keeps every package it downloaded; they're only needed to reinstall without downloading again",
+            breaks: "nothing: apt downloads a package again when it needs it",
+            advice: "yes",
+            ask: "delete them (apt-get clean)?",
         });
     }
     if !s.unused_packages.is_empty() {
@@ -334,6 +342,10 @@ fn plan_steps(s: &DiskState) -> Vec<Step> {
             about: format!("remove {} unused package(s), old kernels included", s.unused_packages.len()),
             default: "yes",
             cmds: vec![sys::sudo(updates::AUTOREMOVE_CMD)],
+            why: "nothing installed needs them; old kernels alone can take hundreds of MB in /boot and /lib/modules",
+            breaks: "nothing that's still installed; the running kernel is kept",
+            advice: "yes",
+            ask: "remove them (apt-get autoremove --purge)?",
         });
     }
     if s.rotated_logs >= MIB {
@@ -343,6 +355,10 @@ fn plan_steps(s: &DiskState) -> Vec<Step> {
             about: format!("delete old rotated logs in /var/log: *.gz, *.1 … ({})", sys::format_size(s.rotated_logs)),
             default: "no",
             cmds: vec![sys::sudo(&format!("{} -delete", ROTATED_LOGS_FIND.replace('(', "\\(").replace(')', "\\)")))],
+            why: "old logs only matter when you look into something that happened back then",
+            breaks: "you can no longer read those older logs (logrotate deletes them anyway after its rotate count)",
+            advice: "no, unless the disk is nearly full",
+            ask: "delete them?",
         });
     }
     if s.coredumps.unwrap_or(0) >= MIB {
@@ -352,6 +368,10 @@ fn plan_steps(s: &DiskState) -> Vec<Step> {
             about: format!("delete crash dumps in {} ({})", COREDUMP_DIR, sys::format_size(s.coredumps.unwrap_or(0))),
             default: "yes",
             cmds: vec![sys::sudo(&format!("find {} -type f -delete", COREDUMP_DIR))],
+            why: "a core dump is only useful to debug the crash that wrote it",
+            breaks: "you can't debug those crashes from their dumps anymore",
+            advice: "yes, unless you are debugging a crash right now",
+            ask: "delete them?",
         });
     }
     if let Some(d) = &s.docker
@@ -368,6 +388,11 @@ fn plan_steps(s: &DiskState) -> Vec<Step> {
             ),
             default: "no",
             cmds: vec![sys::sudo(docker::PRUNE_CMD)],
+            why: "unused images and build cache often take several GB",
+            breaks: "stopped containers are deleted with their logs; the next deploy pulls or builds those images again \
+                     (slower, needs the network)",
+            advice: "yes when the disk is short and the images can be pulled again; no for images you can't rebuild",
+            ask: "prune Docker (docker system prune -a)?",
         });
     }
     steps
@@ -401,7 +426,11 @@ fn run_clean(args: &[String]) {
     }
 
     let mut cmds: Vec<String> = Vec::new();
-    for step in plan_steps(&state) {
+    let steps = plan_steps(&state);
+    let journal_asked = state.journal.is_some_and(|j| j > 1024 * 1024);
+    let keys: Vec<&str> = steps.iter().map(|s| s.flag).chain(journal_asked.then_some("--journal")).collect();
+    sys::begin_questions(&opts, &keys);
+    for step in steps {
         let Some(v) = sys::resolve_value(
             &opts,
             &PromptSpec {
@@ -412,6 +441,11 @@ fn run_clean(args: &[String]) {
                 default: step.default.into(),
                 kind: ValueKind::Choice(YES_NO),
                 optional: false,
+                why: step.why,
+                breaks: step.breaks,
+                advice: step.advice,
+                ask: step.ask,
+                ..Default::default()
             },
         ) else {
             return sys::cancelled();
@@ -431,10 +465,15 @@ fn run_clean(args: &[String]) {
                 flag: "--journal",
                 label: "journal",
                 about: &about,
-                hint: "100M, 200M, 1G",
+                hint: "100M, 200M, 1G   ('-' = leave it)",
                 default: default.into(),
                 kind: ValueKind::Size,
                 optional: true,
+                why: "old journal entries are rarely read; the oldest go first",
+                breaks: "entries beyond that size are deleted (set a lasting limit with sq linux journal update)",
+                advice: "100M on a small disk; '-' to keep everything",
+                ask: "shrink the journal to?",
+                ..Default::default()
             },
         ) else {
             return sys::cancelled();
@@ -447,6 +486,7 @@ fn run_clean(args: &[String]) {
         }
     }
 
+    sys::print_answers();
     if cmds.is_empty() {
         println!();
         println!("{} nothing to clean", color::green("✓"));
@@ -457,7 +497,7 @@ fn run_clean(args: &[String]) {
     for c in &cmds {
         println!("  {}", color::yellow(c));
     }
-    if !sys::confirm_apply(&opts, "run?") {
+    if !sys::confirm_apply(&opts, "run these commands now?") {
         return;
     }
     if !sys::sudo_validate() {

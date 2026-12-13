@@ -846,6 +846,118 @@ pub fn plan_commands(s: &FwState, wanted: &[String], ssh_rule: &str) -> Vec<Stri
 }
 
 /// Default allow list: existing simple rules (minus SSH) plus 80/443 when a web server listens publicly.
+/// One port question of `update`: keep a port open (default yes) or open a blocked listener (default no).
+struct PortQuestion {
+    key: String,
+    port: String,
+    open_now: bool,
+    why: String,
+    breaks: String,
+    advice: String,
+    now: String,
+    about: String,
+    ask: String,
+}
+
+impl PortQuestion {
+    fn spec(&self) -> PromptSpec<'_> {
+        PromptSpec {
+            flag: &self.key,
+            label: &self.port,
+            about: &self.about,
+            hint: "yes, no",
+            default: if self.open_now || WEB.contains(&self.port.as_str()) { "yes" } else { "no" }.into(),
+            kind: ValueKind::Choice(sys::YES_NO),
+            optional: false,
+            now: self.now.clone(),
+            why: &self.why,
+            breaks: &self.breaks,
+            advice: &self.advice,
+            ask: &self.ask,
+        }
+    }
+}
+
+const WEB: &[&str] = &["80/tcp", "443/tcp"];
+
+/// The questions of an interactive `update`: (ports open now or web ports with a listener, blocked public listeners).
+/// SSH ports are always kept and not asked; Docker's ports aren't asked (ufw doesn't filter them).
+fn port_questions(s: &FwState) -> (Vec<PortQuestion>, Vec<PortQuestion>) {
+    let public = public_ports(&s.listeners);
+    let listener = |spec: &str| -> String {
+        let Some((port, proto)) = spec.split_once('/') else {
+            return String::new();
+        };
+        port.parse::<u16>().ok().and_then(|p| public.get(&(p, proto.to_string()))).map(|(_, process)| process.clone()).unwrap_or_default()
+    };
+    // a single port: whatever rule opens it (`80,443/tcp` too); a range: its own rule
+    let allowed = |spec: &str| {
+        s.ufw.as_ref().is_some_and(|u| match spec.split_once('/').and_then(|(p, proto)| p.parse::<u16>().ok().map(|p| (p, proto))) {
+            Some((port, proto)) => u.allows(port, proto),
+            None => u.managed_rules().iter().any(|(r, _)| r == spec),
+        })
+    };
+    let mut keep = Vec::new();
+    let listed = default_allow(s);
+    for spec in listed.split(',').filter(|p| *p != "-") {
+        let process = listener(spec);
+        let open_now = allowed(spec);
+        let who = if process.is_empty() { "nothing listens on it now".to_string() } else { format!("{} listens", process) };
+        let web = WEB.contains(&spec);
+        keep.push(PortQuestion {
+            key: format!("keep {}", spec),
+            port: spec.to_string(),
+            open_now,
+            now: format!("{} · {}", if open_now { "open to everyone" } else { "blocked" }, who),
+            about: "a ufw rule that lets any address on the internet connect to this port".to_string(),
+            why: if web {
+                "a public website or reverse proxy needs it".to_string()
+            } else {
+                "keep only the ports people or services outside this server must reach".to_string()
+            },
+            breaks: format!(
+                "closing it: clients outside this server can no longer reach {} on it",
+                if process.is_empty() { "anything" } else { process.as_str() }
+            ),
+            advice: if process.is_empty() {
+                "close it (n) if no service will use it; keep it (y) if its service is only stopped".to_string()
+            } else if web {
+                "keep it (y) for a public website".to_string()
+            } else {
+                format!(
+                    "keep it (y) if outside clients use {}; close it (n) if only this server, a reverse proxy or an SSH tunnel does",
+                    process
+                )
+            },
+            ask: if open_now { format!("keep {} open to everyone?", spec) } else { format!("open {} to everyone?", spec) },
+        });
+    }
+    let mut open = Vec::new();
+    for ((port, proto), (_, process)) in &public {
+        let spec = format!("{}/{}", port, proto);
+        let skip = process == DOCKER_PROXY
+            || (proto == "tcp" && s.ssh_ports.contains(port))
+            || keep.iter().any(|q| q.port == spec)
+            || s.ufw.as_ref().is_some_and(|u| u.allows(*port, proto));
+        if skip {
+            continue;
+        }
+        let name = if process.is_empty() { "a process".to_string() } else { process.clone() };
+        open.push(PortQuestion {
+            key: format!("open {}", spec),
+            port: spec.clone(),
+            open_now: false,
+            now: format!("blocked · {} listens on all interfaces", name),
+            about: format!("{} accepts connections from anywhere, but ufw blocks them from outside", name),
+            why: format!("open it only if people or services outside this server must reach {} directly", name),
+            breaks: format!("opening it: anyone on the internet can connect to {}, so it must handle logins and updates itself", name),
+            advice: "no (n) if it sits behind a reverse proxy or you reach it through an SSH tunnel (ssh -L)".to_string(),
+            ask: format!("open {} to everyone?", spec),
+        });
+    }
+    (keep, open)
+}
+
 fn default_allow(s: &FwState) -> String {
     let ssh: Vec<String> = s.ssh_ports.iter().map(|p| format!("{}/tcp", p)).collect();
     let mut out: Vec<String> = s
@@ -948,40 +1060,100 @@ fn run_update(args: &[String]) {
 
     let ssh_specs: Vec<String> = state.ssh_ports.iter().map(|p| format!("{}/tcp", p)).collect();
     let ssh_list = ssh_specs.join(", ");
-    let allow_hint = format!("80/tcp, 443/tcp, 51820/udp   (SSH {} is always kept)", ssh_list);
-    let Some(allow) = sys::resolve_value(
-        &opts,
-        &PromptSpec {
-            flag: "--allow",
-            label: "allowed ports",
-            about: "ports open to everyone besides SSH (comma-separated)",
-            hint: &allow_hint,
-            default: default_allow(&state),
-            kind: ValueKind::Ports,
-            optional: true,
-        },
-    ) else {
-        return sys::cancelled();
+    let (keep, open) = port_questions(&state);
+    let interactive = opts.value("--allow").is_none() && !opts.yes && sys::stdin_is_terminal();
+    let allow = if interactive {
+        // one question per port: keep the ones open now, open the blocked listeners, then any others
+        let keys: Vec<String> =
+            keep.iter().chain(open.iter()).map(|q| q.key.clone()).chain(["--allow".to_string(), "--ssh".to_string()]).collect();
+        sys::begin_questions(&opts, &keys.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut wanted: Vec<String> = Vec::new();
+        for q in keep.iter().chain(open.iter()) {
+            let Some(answer) = sys::resolve_value(&opts, &q.spec()) else {
+                return sys::cancelled();
+            };
+            let was = if q.open_now { "open" } else { "blocked" };
+            sys::amend_answer(
+                was,
+                if answer == "yes" {
+                    "open"
+                } else if q.open_now {
+                    "closed"
+                } else {
+                    "blocked"
+                },
+            );
+            if answer == "yes" {
+                wanted.push(q.port.clone());
+            }
+        }
+        let Some(more) = sys::resolve_value(
+            &opts,
+            &PromptSpec {
+                flag: "--allow",
+                label: "other ports",
+                about: "more ports to open to everyone, e.g. for a service you'll start later (comma-separated)",
+                hint: "51820/udp, 8443/tcp   ('-' = none)",
+                default: "-".into(),
+                kind: ValueKind::Ports,
+                optional: true,
+                advice: "- (none), unless you know a port is needed",
+                ask: "other ports to open?",
+                ..Default::default()
+            },
+        ) else {
+            return sys::cancelled();
+        };
+        wanted.extend(more.split(',').filter(|p| *p != "-" && !wanted.contains(&p.to_string())).map(String::from).collect::<Vec<_>>());
+        if wanted.is_empty() { "-".to_string() } else { wanted.join(",") }
+    } else {
+        sys::begin_questions(&opts, &["--allow", "--ssh"]);
+        let allow_hint = format!("80/tcp, 443/tcp, 51820/udp   (SSH {} is always kept; '-' = none)", ssh_list);
+        let Some(allow) = sys::resolve_value(
+            &opts,
+            &PromptSpec {
+                flag: "--allow",
+                label: "allowed ports",
+                about: "ports open to everyone besides SSH (comma-separated)",
+                hint: &allow_hint,
+                default: default_allow(&state),
+                kind: ValueKind::Ports,
+                optional: true,
+                ..Default::default()
+            },
+        ) else {
+            return sys::cancelled();
+        };
+        allow
     };
-    let current_ssh_rule = state
-        .ufw
-        .as_ref()
-        .and_then(|u| u.managed_rules().into_iter().find(|(spec, _)| ssh_specs.contains(spec)).map(|(_, a)| a))
-        .unwrap_or_else(|| "allow".to_string());
+    let current_ssh_rule =
+        state.ufw.as_ref().and_then(|u| u.managed_rules().into_iter().find(|(spec, _)| ssh_specs.contains(spec)).map(|(_, a)| a));
+    let ssh_about = format!(
+        "how ufw opens SSH ({}): allow = always; limit = an address that opens 6 or more connections within 30 seconds \
+         is blocked for a while",
+        ssh_list
+    );
     let Some(ssh_rule) = sys::resolve_value(
         &opts,
         &PromptSpec {
             flag: "--ssh",
             label: "SSH rule",
-            about: "how the SSH port is opened",
-            hint: "allow, limit (blocks an IP after 6 connections in 30s)",
-            default: current_ssh_rule,
+            about: &ssh_about,
+            hint: "allow, limit",
+            default: current_ssh_rule.clone().unwrap_or_else(|| "allow".to_string()),
             kind: ValueKind::Choice(SSH_RULE),
             optional: false,
+            now: current_ssh_rule.unwrap_or_default(),
+            why: "limit slows down password guessing from one address",
+            breaks: "limit can block you when a tool opens many SSH connections quickly (Ansible, scp or rsync in a loop, \
+                     VS Code Remote)",
+            advice: "limit while password logins are on; allow when SSH accepts keys only",
+            ask: "how should ufw open SSH?",
         },
     ) else {
         return sys::cancelled();
     };
+    sys::print_answers();
 
     let wanted: Vec<String> = if allow == "-" { Vec::new() } else { allow.split(',').map(String::from).collect() };
     let cmds = plan_commands(&state, &wanted, &ssh_rule);
@@ -1045,7 +1217,7 @@ fn run_update(args: &[String]) {
     if real && !opts.dry_run {
         sys::require_revert_tools(opts.has("--no-revert"));
     }
-    if !sys::confirm_apply(&opts, "apply?") {
+    if !sys::confirm_apply(&opts, "apply these ufw changes now?") {
         return;
     }
     if !sys::sudo_validate() {
@@ -1095,11 +1267,12 @@ usage: sq linux firewall [show|review|update] [options]
   show      (default) active firewall, ufw rules, public listening ports and whether they are allowed
   review    check that a firewall is active, incoming is denied, SSH is allowed, and what is exposed
   update    ufw: install if missing, default deny incoming (allow outgoing when enabling ufw), keep the
-            SSH port open to everyone, allow the ports you list (removing other simple port rules),
-            enable; then asks you to confirm a fresh login (auto-revert)
+            SSH port open to everyone, ask one question per port (keep it / open it), remove the
+            other simple port rules, enable; then asks you to confirm a fresh login (auto-revert)
 
 {update_opts}
-  --allow <ports>       ports open to everyone besides SSH, e.g. 80/tcp,443/tcp; '-' = none
+  --allow <ports>       skip the per-port questions: ports open to everyone besides SSH, e.g. 80/tcp,443/tcp;
+                        '-' = none
                         (default: current simple rules + 80/443 when a web server listens)
   --ssh <allow|limit>   how the SSH port is opened; limit blocks an IP after 6 connections in 30s
   --no-revert           apply without the auto-revert timer / confirmation
@@ -1237,6 +1410,31 @@ To                         Action      From
         let row = show.lines().find(|l| l.contains("8081/tcp") && l.contains("docker-proxy")).unwrap();
         assert!(row.contains("open (Docker, not filtered by ufw)") && !row.contains("blocked"), "{}", row);
         assert!(show.contains("8081/tcp published to everyone, past ufw"), "{}", show);
+    }
+
+    #[test]
+    fn test_port_questions() {
+        let mut s = state(Some(UFW));
+        s.listeners = vec![
+            Listener { proto: "tcp".into(), addr: "0.0.0.0".into(), port: 22, process: "sshd".into() },
+            Listener { proto: "tcp".into(), addr: "0.0.0.0".into(), port: 80, process: "caddy".into() },
+            Listener { proto: "tcp".into(), addr: "0.0.0.0".into(), port: 8080, process: "api".into() },
+            Listener { proto: "tcp".into(), addr: "0.0.0.0".into(), port: 9000, process: "node".into() },
+            Listener { proto: "tcp".into(), addr: "0.0.0.0".into(), port: 5244, process: "docker-proxy".into() },
+            Listener { proto: "tcp".into(), addr: "127.0.0.1".into(), port: 5432, process: "postgres".into() },
+        ];
+        let (keep, open) = port_questions(&s);
+        let ports = |v: &[PortQuestion]| v.iter().map(|q| q.port.clone()).collect::<Vec<_>>();
+        assert!(ports(&keep).contains(&"80/tcp".to_string()) && ports(&keep).contains(&"8080/tcp".to_string()), "{:?}", ports(&keep));
+        assert!(!ports(&keep).iter().chain(ports(&open).iter()).any(|p| p == "22/tcp"), "SSH is always kept, not asked");
+        assert_eq!(ports(&open), vec!["9000/tcp"], "allowed, docker-proxy and loopback listeners aren't asked");
+        let node = open[0].spec();
+        assert_eq!((node.default.as_str(), node.ask), ("no", "open 9000/tcp to everyone?"));
+        assert!(node.now.contains("blocked · node listens"), "{}", node.now);
+        let web = keep.iter().find(|q| q.port == "80/tcp").unwrap().spec();
+        assert_eq!((web.default.as_str(), web.ask), ("yes", "keep 80/tcp open to everyone?"), "allowed through the 80,443/tcp rule");
+        let api = keep.iter().find(|q| q.port == "8080/tcp").unwrap().spec();
+        assert!(api.now.starts_with("open to everyone · api listens"), "{}", api.now);
     }
 
     #[test]

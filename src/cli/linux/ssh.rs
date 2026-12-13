@@ -668,17 +668,26 @@ fn run_update(args: &[String]) {
 
     let current = state.dropin.as_deref().map(parse_dropin).unwrap_or_default();
     let default = |key: &str, recommended: &str| current.get(key).cloned().unwrap_or_else(|| recommended.to_string());
+    // the value sshd uses now (`sshd -T`, else the config files); empty in the macOS preview
+    let now = |key: &str| if real { state.value(key) } else { String::new() };
+    sys::begin_questions(&opts, &["--password-auth", "--root-login", "--port", "--max-auth-tries", "--x11"]);
 
     let password = resolve_or_cancel(
         &opts,
         PromptSpec {
             flag: "--password-auth",
             label: "PasswordAuthentication",
-            about: "allow logging in with a password (no = SSH keys only)",
+            about: "allow logging in with a password; no = SSH keys only",
             hint: "no (keys only), yes",
             default: default("passwordauthentication", "no"),
             kind: ValueKind::Choice(YES_NO),
             optional: false,
+            now: now("passwordauthentication"),
+            why: "bots try passwords on every public server all day; an SSH key can't be guessed",
+            breaks: "logging in with only a password, e.g. from a computer without your key \
+                     (sq refuses no while your login user has no key in authorized_keys)",
+            advice: "no, once you log in with an SSH key",
+            ask: "allow logging in with a password?",
         },
     );
     let root_login = resolve_or_cancel(
@@ -686,11 +695,18 @@ fn run_update(args: &[String]) {
         PromptSpec {
             flag: "--root-login",
             label: "PermitRootLogin",
-            about: "how root may log in over SSH",
-            hint: "prohibit-password (key only), no, yes",
+            about: "whether and how root can log in over SSH directly",
+            hint: "prohibit-password (root with an SSH key only), no (log in as a user, then sudo), yes (with a password too), \
+                   forced-commands-only (a key that runs one fixed command)",
             default: default("permitrootlogin", "prohibit-password"),
             kind: ValueKind::Choice(ROOT_LOGIN),
             optional: false,
+            now: now("permitrootlogin"),
+            why: "root is the account every bot tries first, and a direct root login skips sudo's record of who did what",
+            breaks: "no: scripts or tools that log in as root (backups, deploys) stop working; prohibit-password keeps \
+                     root's SSH keys working (sq refuses a value that would lock out your own root session)",
+            advice: "prohibit-password; no if everyone logs in as a user with sudo",
+            ask: "how may root log in?",
         },
     );
     let port: u16 = resolve_or_cancel(
@@ -698,11 +714,17 @@ fn run_update(args: &[String]) {
         PromptSpec {
             flag: "--port",
             label: "Port",
-            about: "the port sshd listens on",
-            hint: "22, 2222   (a new port must also be open in your provider's firewall)",
+            about: "the TCP port sshd listens on",
+            hint: "22, 2222",
             default: state.ports().first().copied().unwrap_or(22).to_string(),
             kind: ValueKind::Port,
             optional: false,
+            now: if real { state.ports().iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ") } else { String::new() },
+            why: "a port other than 22 only cuts the bot noise in the logs; keys and attempt limits are what keep logins safe",
+            breaks: "a new port must also be open in your provider's firewall, and every ssh / scp needs -p <port> \
+                     (sq opens it in ufw and restores the old setup if you can't log in again)",
+            advice: "keep the current port unless the log noise bothers you",
+            ask: "which port should sshd listen on?",
         },
     )
     .parse()
@@ -712,11 +734,17 @@ fn run_update(args: &[String]) {
         PromptSpec {
             flag: "--max-auth-tries",
             label: "MaxAuthTries",
-            about: "failed authentication attempts allowed per connection",
-            hint: "3, 4, 6   (sshd default 6)",
+            about: "authentication attempts allowed per connection before sshd drops it (sshd's default is 6)",
+            hint: "3, 4, 6",
             default: default("maxauthtries", "3"),
             kind: ValueKind::Int(1, 10),
             optional: false,
+            now: now("maxauthtries"),
+            why: "fewer attempts per connection slow down password guessing",
+            breaks: "every key your ssh-agent offers counts as an attempt: with more keys than the limit, the right one may \
+                     never be tried (fix on your side: IdentitiesOnly yes, or ssh -i <key>)",
+            advice: "3; 6 if you keep many keys in your ssh-agent",
+            ask: "attempts allowed per connection?",
         },
     );
     let x11 = resolve_or_cancel(
@@ -724,11 +752,16 @@ fn run_update(args: &[String]) {
         PromptSpec {
             flag: "--x11",
             label: "X11Forwarding",
-            about: "forward graphical X11 apps (not needed on a server)",
+            about: "show graphical programs running on the server on your screen (ssh -X)",
             hint: "no, yes",
             default: default("x11forwarding", "no"),
             kind: ValueKind::Choice(YES_NO),
             optional: false,
+            now: now("x11forwarding"),
+            why: "a server rarely needs it, and it gives the server a channel into your local display",
+            breaks: "ssh -X / ssh -Y",
+            advice: "no",
+            ask: "allow X11 forwarding (ssh -X)?",
         },
     );
 
@@ -757,6 +790,7 @@ fn run_update(args: &[String]) {
         std::process::exit(1);
     }
 
+    sys::print_answers();
     let content = render_dropin(&desired, write_port);
     // A new port needs a ufw rule, open to everyone like the firewall topic keeps SSH.
     let ufw_rules: Vec<String> = if real && port_changed && firewall::ufw_enabled() {
@@ -799,7 +833,7 @@ fn run_update(args: &[String]) {
     if real && !opts.dry_run {
         sys::require_revert_tools(opts.has("--no-revert"));
     }
-    if !sys::confirm_apply(&opts, "apply?") {
+    if !sys::confirm_apply(&opts, "write this file and reload sshd now?") {
         return;
     }
     if !sys::sudo_validate() {

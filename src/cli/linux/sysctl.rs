@@ -185,31 +185,6 @@ fn advice(e: &Explain) -> String {
     }
 }
 
-/// `label  text` lines, the text wrapped at `width` with a hanging indent.
-fn labelled(label: &str, text: &str, width: usize, paint: &dyn Fn(&str) -> String) -> Vec<String> {
-    let pad = 8;
-    let mut out: Vec<String> = Vec::new();
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width.saturating_sub(pad) {
-            out.push(std::mem::take(&mut line));
-        }
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        line.push_str(word);
-    }
-    out.push(line);
-    out.iter()
-        .enumerate()
-        .map(
-            |(i, l)| {
-                if i == 0 { format!("{} {}", color::gray(&format!("{:<7}", label)), paint(l)) } else { format!("{:pad$}{}", "", paint(l)) }
-            },
-        )
-        .collect()
-}
-
 /// A key that differs: (key, current, recommended, short why).
 type Diff = (&'static str, String, &'static str, &'static str);
 
@@ -237,10 +212,10 @@ fn render_group(group: &[&Diff], number: Option<(usize, usize)>) -> Vec<String> 
     }
     let plain = |t: &str| t.to_string();
     for (label, text) in [("does", e.does), ("why", e.why), ("breaks", e.breaks)] {
-        lines.extend(labelled(label, text, 96, &plain).into_iter().map(|l| format!("    {}", l)));
+        lines.extend(sys::labelled(label, text, 96, &plain).into_iter().map(|l| format!("    {}", l)));
     }
     let paint = |t: &str| if e.skip_if.is_none() { color::green(t) } else { color::yellow(t) };
-    lines.extend(labelled("advice", &advice(e), 96, &paint).into_iter().map(|l| format!("    {}", l)));
+    lines.extend(sys::labelled("advice", &advice(e), 96, &paint).into_iter().map(|l| format!("    {}", l)));
     lines
 }
 
@@ -547,6 +522,7 @@ fn run_update(args: &[String]) {
                 default: before.clone(),
                 kind: ValueKind::Subset(KEYS),
                 optional: true,
+                ..Default::default()
             },
         ) else {
             return sys::cancelled();

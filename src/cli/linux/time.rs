@@ -236,16 +236,24 @@ fn run_update(args: &[String]) {
         if state.synced { "yes" } else { "no" }
     );
 
+    let sync_needed = sync_plan(&state).is_some();
+    sys::begin_questions(&opts, if sync_needed { &["--timezone", "--sync"] } else { &["--timezone"] });
     let Some(timezone) = sys::resolve_value(
         &opts,
         &PromptSpec {
             flag: "--timezone",
             label: "timezone",
-            about: "local time for logs, cron and `date` (UTC keeps logs comparable across servers)",
+            about: "the local time used by logs, cron schedules, timers and `date`",
             hint: "UTC, Asia/Jakarta, Asia/Singapore, Europe/Berlin",
             default: if state.timezone.is_empty() { "UTC".into() } else { state.timezone.clone() },
             kind: ValueKind::Timezone,
             optional: false,
+            now: state.timezone.clone(),
+            why: "UTC keeps logs comparable across servers and has no daylight-saving jumps; a local zone makes cron \
+                  times and logs read like your own clock",
+            breaks: "changing it shifts when cron jobs and timers written in local time run",
+            advice: "keep the current zone; UTC for a new server or several servers",
+            ask: "which timezone?",
         },
     ) else {
         return sys::cancelled();
@@ -273,6 +281,12 @@ fn run_update(args: &[String]) {
                 default: "yes".into(),
                 kind: ValueKind::Choice(YES_NO),
                 optional: false,
+                now: "not running".into(),
+                why: "a drifting clock breaks TLS certificate checks, 2FA codes, log order across servers and database \
+                      replication",
+                breaks: "nothing",
+                advice: "yes",
+                ask: "keep the clock synced?",
             },
         ) else {
             return sys::cancelled();
@@ -288,6 +302,7 @@ fn run_update(args: &[String]) {
     if state.local_rtc {
         cmds.push(sys::sudo("timedatectl set-local-rtc 0"));
     }
+    sys::print_answers();
 
     println!();
     if cmds.is_empty() {
@@ -298,7 +313,7 @@ fn run_update(args: &[String]) {
     for c in &cmds {
         println!("  {}", color::yellow(c));
     }
-    if !sys::confirm_apply(&opts, "run?") {
+    if !sys::confirm_apply(&opts, "run these commands now?") {
         return;
     }
     if !sys::sudo_validate() {
