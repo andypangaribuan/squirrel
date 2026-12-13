@@ -1,6 +1,6 @@
 # Squirrel (`sq`) — Documentation & Agent Knowledge Base
 
-Welcome to **Squirrel (`sq`)**, a fast, single-binary Rust CLI toolkit (`v2.1.27`) built for daily DevOps, Kubernetes, Docker, SSH/GCP tunnel management, Linux host / VPS review & configuration (ssh, firewall, updates, disk, …), interactive taskfile execution, and local Kubernetes secret encryption.
+Welcome to **Squirrel (`sq`)**, a fast, single-binary Rust CLI toolkit (`v2.1.29`) built for daily DevOps, Kubernetes, Docker, SSH/GCP tunnel management, Linux host / VPS review & configuration (ssh, firewall, updates, disk, …), interactive taskfile execution, and local Kubernetes secret encryption.
 
 ---
 
@@ -29,7 +29,7 @@ squirrel/
 ├── docs/               # Published PDF documentation (`squirrel-guide.pdf`)
 ├── md/                 # Detailed Markdown specifications & agent knowledge base (Single Source of Truth)
 ├── src/                # Rust source code
-│   ├── main.rs         # CLI entry point, version constant (`2.1.27`), top-level command dispatch
+│   ├── main.rs         # CLI entry point, version constant (`2.1.29`), top-level command dispatch
 │   ├── color.rs        # ANSI terminal color helpers & YAML syntax colorizer
 │   ├── util.rs         # Shell/kubectl execution, timeouts, retries, docker exec wrapper, table parser/printer
 │   └── cli/            # Subcommand implementations

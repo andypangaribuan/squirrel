@@ -210,27 +210,62 @@ fn labelled(label: &str, text: &str, width: usize, paint: &dyn Fn(&str) -> Strin
         .collect()
 }
 
-/// The `update` listing: differing keys of one kind together, each kind with what / why / breaks / advice.
-pub fn render_differences(differing: &[(&'static str, String, &'static str, &'static str)]) -> Vec<String> {
+/// A key that differs: (key, current, recommended, short why).
+type Diff = (&'static str, String, &'static str, &'static str);
+
+/// Differing keys of one kind (e.g. the `all` / `default` variants) together, in order: one question each.
+fn group_differences(differing: &[Diff]) -> Vec<Vec<&Diff>> {
+    let mut groups: Vec<Vec<&Diff>> = Vec::new();
+    for d in differing {
+        match groups.last_mut() {
+            Some(g) if std::ptr::eq(explain(g[0].0), explain(d.0)) => g.push(d),
+            _ => groups.push(vec![d]),
+        }
+    }
+    groups
+}
+
+/// One kind: its keys `current → recommended` (the first one after `[i/n]`), then does / why / breaks / advice.
+fn render_group(group: &[&Diff], number: Option<(usize, usize)>) -> Vec<String> {
+    let e = explain(group[0].0);
+    let prefix = number.map(|(i, n)| format!("[{}/{}] ", i, n)).unwrap_or_default();
+    let width = group.iter().map(|(k, ..)| k.len()).max().unwrap_or(0);
     let mut lines = Vec::new();
-    let mut i = 0;
-    while i < differing.len() {
-        let e = explain(differing[i].0);
-        let group: Vec<_> = differing[i..].iter().take_while(|(k, ..)| std::ptr::eq(explain(k), e)).collect();
-        let width = group.iter().map(|(k, ..)| k.len()).max().unwrap_or(0);
+    for (j, (k, cur, want, _)) in group.iter().enumerate() {
+        let lead = if j == 0 { color::cyan(&prefix) } else { " ".repeat(prefix.len()) };
+        lines.push(format!("  {}{:<width$}  {} → {}", lead, k, color::yellow(cur), color::cyan(want), width = width));
+    }
+    let plain = |t: &str| t.to_string();
+    for (label, text) in [("does", e.does), ("why", e.why), ("breaks", e.breaks)] {
+        lines.extend(labelled(label, text, 96, &plain).into_iter().map(|l| format!("    {}", l)));
+    }
+    let paint = |t: &str| if e.skip_if.is_none() { color::green(t) } else { color::yellow(t) };
+    lines.extend(labelled("advice", &advice(e), 96, &paint).into_iter().map(|l| format!("    {}", l)));
+    lines
+}
+
+/// The listing without questions (`--exclude` / `-y`): every kind with its explanation.
+pub fn render_differences(differing: &[Diff]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for g in group_differences(differing) {
         lines.push(String::new());
-        for (k, cur, want, _) in &group {
-            lines.push(format!("  {:<width$}  {} → {}", k, color::yellow(cur), color::cyan(want), width = width));
-        }
-        let plain = |t: &str| t.to_string();
-        for (label, text) in [("does", e.does), ("why", e.why), ("breaks", e.breaks)] {
-            lines.extend(labelled(label, text, 96, &plain).into_iter().map(|l| format!("    {}", l)));
-        }
-        let paint = |t: &str| if e.skip_if.is_none() { color::green(t) } else { color::yellow(t) };
-        lines.extend(labelled("advice", &advice(e), 96, &paint).into_iter().map(|l| format!("    {}", l)));
-        i += group.len();
+        lines.extend(render_group(&g, None));
     }
     lines
+}
+
+/// `change kernel.kptr_restrict from 0 to 1?`, `change both keys from 1 to 0?`.
+fn question(group: &[&Diff]) -> String {
+    let (key, cur, want, _) = group[0];
+    if group.len() == 1 {
+        return format!("change {} from {} to {}?", key, cur, want);
+    }
+    let which = if group.len() == 2 { "both keys".to_string() } else { format!("these {} keys", group.len()) };
+    if group.iter().all(|d| d.1 == *cur) {
+        format!("change {} from {} to {}?", which, cur, want)
+    } else {
+        format!("change {} to {}?", which, want)
+    }
 }
 
 /// Searched in priority order: a file in an earlier dir replaces a same-named file in a later one.
@@ -487,45 +522,88 @@ fn run_update(args: &[String]) {
     };
 
     let differing = state.differing();
-    println!("{}  {} of {} settings differ from recommended", color::bold_green("sysctl"), differing.len(), state.supported().len());
-    for line in render_differences(&differing) {
-        println!("{}", line);
-    }
-    // keys worth a second thought: the ones that can break something
-    let maybe: Vec<&str> = differing.iter().map(|(k, ..)| *k).filter(|k| explain(k).skip_if.is_some()).collect();
-    if !differing.is_empty() {
-        println!();
-        let all = if differing.len() == 1 { "apply it".to_string() } else { format!("apply all {}", differing.len()) };
-        if maybe.is_empty() {
-            println!("{} {}: none of them affects a normal server", color::bold_green("recommendation:"), all);
-        } else {
-            println!(
-                "{} {}; leave one out only if the \"unless\" in its advice is true for this machine",
-                color::bold_green("recommendation:"),
-                all
-            );
-        }
-    }
-    let hint = format!(
-        "{}   ('-' = leave out nothing, apply all)",
-        if maybe.is_empty() { "e.g. kernel.yama.ptrace_scope".to_string() } else { maybe.join(",") }
-    );
+    let groups = group_differences(&differing);
+    let supported = state.supported().len();
+    // keys left out of sq's drop-in last time: asked with "no" as the default, kept out when they aren't asked
+    let before = excluded_in_dropin(&state);
+    let left_before: Vec<&str> = KEYS.iter().copied().filter(|k| before.split(',').any(|x| x == *k)).collect();
 
-    let Some(exclude) = sys::resolve_value(
-        &opts,
-        &PromptSpec {
-            flag: "--exclude",
-            label: "leave out",
-            about: "keys to skip, comma-separated (they keep their current value)",
-            hint: &hint,
-            default: excluded_in_dropin(&state),
-            kind: ValueKind::Subset(KEYS),
-            optional: true,
-        },
-    ) else {
-        return sys::cancelled();
+    let excluded: Vec<&str> = if groups.is_empty() && opts.value("--exclude").is_none() {
+        // nothing to decide: keys left out last time stay out
+        println!("{}  all {} settings match the recommended values", color::bold_green("sysctl"), supported);
+        left_before.clone()
+    } else if opts.value("--exclude").is_some() || opts.yes {
+        println!("{}  {} of {} settings differ from recommended", color::bold_green("sysctl"), differing.len(), supported);
+        for line in render_differences(&differing) {
+            println!("{}", line);
+        }
+        let Some(exclude) = sys::resolve_value(
+            &opts,
+            &PromptSpec {
+                flag: "--exclude",
+                label: "leave out",
+                about: "keys to skip, comma-separated (they keep their current value)",
+                hint: "kernel.yama.ptrace_scope   ('-' = leave out nothing, apply all)",
+                default: before.clone(),
+                kind: ValueKind::Subset(KEYS),
+                optional: true,
+            },
+        ) else {
+            return sys::cancelled();
+        };
+        KEYS.iter().copied().filter(|k| exclude.split(',').any(|x| x == *k)).collect()
+    } else {
+        if !sys::stdin_is_terminal() {
+            eprintln!(
+                "{} stdin is not a terminal: pass --exclude <keys|-> or -y to use the default ({})",
+                color::bold_red("error:"),
+                before
+            );
+            std::process::exit(1);
+        }
+        let n = groups.len();
+        println!(
+            "{}  {} of {} settings differ from recommended: {} {}, Enter = the answer in capitals",
+            color::bold_green("sysctl"),
+            differing.len(),
+            supported,
+            n,
+            if n == 1 { "question" } else { "questions" }
+        );
+        let asked: Vec<&str> = differing.iter().map(|d| d.0).collect();
+        let mut out: Vec<&str> = left_before.iter().copied().filter(|k| !asked.contains(k)).collect();
+        let mut answers: Vec<(&[&Diff], bool)> = Vec::new();
+        for (i, group) in groups.iter().enumerate() {
+            println!();
+            for line in render_group(group, Some((i + 1, n))) {
+                println!("{}", line);
+            }
+            let was_left_out = group.iter().all(|d| left_before.contains(&d.0));
+            if was_left_out {
+                println!("    {}", color::gray(&format!("you left this out last time ({})", DROPIN_PATH)));
+            }
+            let Some(yes) = sys::ask_yes_no(&format!("  {}", question(group)), !was_left_out) else {
+                return sys::cancelled();
+            };
+            if !yes {
+                out.extend(group.iter().map(|d| d.0));
+            }
+            answers.push((group, yes));
+        }
+        println!();
+        println!("{}", color::bold_green("your answers:"));
+        let width = differing.iter().map(|d| d.0.len()).max().unwrap_or(0);
+        for (group, yes) in &answers {
+            for (k, cur, want, _) in group.iter() {
+                if *yes {
+                    println!("  {} {:<width$}  {} → {}", color::green("✓"), k, cur, want, width = width);
+                } else {
+                    println!("  {} {:<width$}  {}", color::gray("·"), k, color::gray(&format!("stays {} (left out)", cur)), width = width);
+                }
+            }
+        }
+        out
     };
-    let excluded: Vec<&str> = if exclude == "-" { Vec::new() } else { exclude.split(',').collect() };
     let keys: Vec<&str> = state.supported().into_iter().filter(|k| !excluded.contains(k)).collect();
     let content = render_dropin(&keys);
     let pending: Vec<_> = differing.iter().filter(|(k, ..)| keys.contains(k)).collect();
@@ -543,7 +621,7 @@ fn run_update(args: &[String]) {
     if !excluded.is_empty() {
         println!("{}", color::gray("left-out keys keep their current value (a value sq applied earlier stays until reboot)"));
     }
-    if !sys::confirm_apply(&opts, "apply?") {
+    if !sys::confirm_apply(&opts, "write this file and apply it now?") {
         return;
     }
     if !sys::sudo_validate() {
@@ -587,11 +665,12 @@ usage: sq linux sysctl [show|review|update] [options]
 {actions}
   show      (default) each recommended setting: current value, recommended value, the file that sets it
   review    list settings that differ from the recommended set and files that override sq's at boot
-  update    explain each difference (what it does, why, what it can break), write {DROPIN_PATH}
-            and apply it with sysctl -p
+  update    explain each difference (what it does, why, what it can break) and ask one yes/no question
+            per setting, then write {DROPIN_PATH} and apply it with sysctl -p
 
 {update_opts}
-  --exclude <keys>   comma-separated keys to leave out, e.g. kernel.yama.ptrace_scope; '-' = none
+  --exclude <keys>   skip the questions: comma-separated keys to leave out, e.g. kernel.yama.ptrace_scope;
+                     '-' = none (-y: keep the keys left out last time)
 
 {common}
   -y, --yes          no prompts: use flag values or defaults and apply without confirmation
@@ -704,6 +783,27 @@ mod tests {
         assert!(f[1].details.is_empty(), "already explained for the all key");
         let ptrace = f.iter().find(|x| x.message.starts_with("kernel.yama.ptrace_scope")).unwrap();
         assert!(ptrace.details.iter().any(|d| d.contains("leave it out (sq linux sysctl update) if you attach")), "{:?}", ptrace);
+    }
+
+    #[test]
+    fn test_questions() {
+        let s = state(&[
+            ("net.ipv4.conf.all.send_redirects", "1"),
+            ("net.ipv4.conf.default.send_redirects", "1"),
+            ("net.ipv4.conf.all.accept_source_route", "1"),
+            ("net.ipv4.conf.default.accept_source_route", "0"),
+            ("net.ipv6.conf.all.accept_source_route", "2"),
+            ("kernel.kptr_restrict", "0"),
+        ]);
+        let differing = s.differing();
+        let groups = group_differences(&differing);
+        assert_eq!(groups.iter().map(|g| g.len()).collect::<Vec<_>>(), vec![2, 2, 1], "one question per kind of setting");
+        assert_eq!(question(&groups[0]), "change both keys from 1 to 0?");
+        assert_eq!(question(&groups[1]), "change both keys to 0?", "different current values");
+        assert_eq!(question(&groups[2]), "change kernel.kptr_restrict from 0 to 1?");
+        let numbered = render_group(&groups[0], Some((1, 3))).join("\n");
+        assert!(numbered.contains("[1/3] ") && numbered.contains("net.ipv4.conf.default.send_redirects"), "{}", numbered);
+        assert!(group_differences(&[]).is_empty());
     }
 
     #[test]

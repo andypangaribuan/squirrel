@@ -1146,6 +1146,27 @@ pub fn confirm(question: &str) -> bool {
     }
 }
 
+/// `<question> [Y/n]:` (or `[y/N]:`): Enter takes the default, anything but y / n asks again. `None` on end of input.
+pub fn ask_yes_no(question: &str, default: bool) -> Option<bool> {
+    loop {
+        print!("{} {}: ", question, if default { "[Y/n]" } else { "[y/N]" });
+        let _ = io::stdout().flush();
+        let mut buf = String::new();
+        match io::stdin().read_line(&mut buf) {
+            Ok(0) | Err(_) => {
+                println!();
+                return None;
+            }
+            Ok(_) => match buf.trim().to_ascii_lowercase().as_str() {
+                "" => return Some(default),
+                "y" | "yes" => return Some(true),
+                "n" | "no" => return Some(false),
+                _ => println!("  {}", color::red("answer y (yes) or n (no)")),
+            },
+        }
+    }
+}
+
 /// The usual "apply?" gate: stops on `--dry-run`, skips the question with `-y`. Returns `true` to go ahead.
 pub fn confirm_apply(opts: &ActionArgs, question: &str) -> bool {
     if opts.dry_run {

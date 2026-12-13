@@ -287,13 +287,25 @@ Recommended set (19 keys):
 
 - **`show`:** a table of key, current value (from `/proc/sys`, no root needed), recommended value, and the file that sets it. Files are read in boot order: `sysctl.d` from `/etc` → `/run` → `/usr/local/lib` → `/usr/lib` by file name, then `/etc/sysctl.conf`. Globs and the `-key` / `a/b/c` forms are understood.
 - **`review`:** `⚠ key = current → recommended: why` per difference, with indented `why:` (the risk) and `breaks:` (side effects) lines, once per kind of key (e.g. the `all` and `default` variants share them), plus `leave it out … if …` when there's a case for skipping it. A key you excluded is `·` instead. `⚠` when a file later in boot order overrides sq's value. Keys missing on this kernel are skipped.
-- **`update [--exclude <keys>|-]`:** lists the differences grouped by kind, each with:
+- **`update [--exclude <keys>|-]`:** asks one yes/no question per setting that differs, `[1/2]`, `[2/2]`, …. Variants of one setting (`all` / `default`, IPv4 / IPv6) share a question (`change both keys from 1 to 0?`). Each question shows:
+  - The keys with `current → recommended`.
   - `does`: what the setting does.
   - `why`: the risk the recommended value removes.
   - `breaks`: what it can break.
   - `advice`: `safe to apply` (green), or `apply, unless …: then leave it out` (yellow).
 
-  A `recommendation:` line follows. The `leave out` prompt suggests the keys whose advice has an "unless" (`-` = leave out nothing, apply all). sq then writes the drop-in with the remaining keys this kernel has, runs `sudo sysctl -p <file>`, and verifies the values are active.
+  ```text
+  [1/2] kernel.kptr_restrict  0 → 1
+    does    non-root users see kernel memory addresses in /proc (kallsyms, modules, …) as zeros; …
+    …
+    advice  safe to apply
+  change kernel.kptr_restrict from 0 to 1? [Y/n]:
+  ```
+
+  - Enter takes the answer in capitals: yes, or no for a key you left out last time (`you left this out last time`). Anything but y / n asks again. Ctrl-D cancels without changes.
+  - `your answers:` then lists `✓ key  0 → 1` or `· key  stays 0 (left out)`. sq shows the drop-in it will write (the keys you said yes to, plus the ones that already match) and asks `write this file and apply it now? [y/N]`.
+  - It then runs `sudo sysctl -p <file>` and verifies the values are active. Keys you said no to keep their current value.
+  - `--exclude <keys|->` or `-y` skips the questions: the explanations are still printed, and `-y` keeps the keys left out last time. Without a terminal, one of them is required.
 
   | Setting | Recommended | Why | Can break | Advice |
   |---|---|---|---|---|
