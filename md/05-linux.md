@@ -272,6 +272,7 @@ Recommended set (19 keys):
   - Real filesystems from `df -PTk` / `df -Pi`, with size, used, free, use%, and inode use%.
   - Skipped: pseudo filesystems, container overlays except `/`, Docker/snap mounts, bind mounts of the same device (the shortest mount path is kept), and bind-mounted files.
   - Space users: journal, apt cache, unused packages, `/var/log`, rotated logs (`*.gz`, `*.[0-9]`, `*.old`), core dumps (`/var/lib/systemd/coredump`), and Docker (`docker system df` per type: total, reclaimable = unused images + stopped containers + build cache, and unused volumes listed separately).
+  - **Unused images** aren't taken from Docker's `RECLAIMABLE` column. Before Docker 29, that column counts every layer that images share (a common base such as debian or alpine) as reclaimable, even when only images in use share it. `docker system prune -a` then frees 0B while `docker system df` keeps showing GBs. sq adds up the `UniqueSize` of the images no container uses (`docker system df -v --format '{{json .}}'`), which is exactly what a prune frees in the usual case. A layer shared only by unused images is freed too but not counted, so the figure is a lower bound: it never promises space a prune can't free.
 - **`review`:**
   - Per filesystem: `⚠` at ≥ 80% and `✗` at ≥ 90% (same for inodes).
   - `⚠` apt cache > 500M, `⚠` core dumps > 100M, `⚠` Docker reclaimable > 1G (with the breakdown, e.g. `unused images 3.5G, build cache 200.0M`).
@@ -283,7 +284,7 @@ Recommended set (19 keys):
   | :--- | :--- | :--- |
   | `--apt-cache` | `apt-get clean` | yes |
   | `--autoremove` | `apt-get autoremove --purge -y` | yes |
-  | `--journal <size>` | `journalctl --rotate` + `--vacuum-size` | `100M` when the journal is bigger, else `-` |
+  | `--journal <size>` | `journalctl --rotate` + `--vacuum-size`. Skipped when the journal is already within the size: vacuum would free nothing, and `--rotate` starts new journal files that take space | `100M` when the journal is bigger, else `-` |
   | `--rotated-logs` | `find /var/log … -delete` | no |
   | `--coredumps` | `find /var/lib/systemd/coredump -type f -delete` | yes |
   | `--docker` | `docker system prune -a -f`: stopped containers, unused networks, all build cache, and every image no container uses (pulled or built again when needed). Volumes are kept | no |
@@ -399,7 +400,7 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
 ## 12. Testing
 
 - **Unit tests (any OS):**
-  - **Parsers:** sshd config (first-value-wins, includes, ports, Match), `sshd -T`, `ss`, `ufw status` / `ufw show added`, shadow / group / sudoers, sysctl files, `apt-get -s` simulations, `apt-config dump`, `df`, `docker system df` / `inspect`, and the journal `cat-config` / disk usage.
+  - **Parsers:** sshd config (first-value-wins, includes, ports, Match), `sshd -T`, `ss`, `ufw status` / `ufw show added`, shadow / group / sudoers, sysctl files, `apt-get -s` simulations, `apt-config dump`, `df`, `docker system df` (incl. `-v` unique image sizes) / `inspect`, and the journal `cat-config` / disk usage.
   - **Review logic:** findings and fixes for every topic.
   - **Guards and planning:** lockout guards, the port plan, ufw command planning, and Debian release support dates.
   - **Output:** drop-in rendering, `daemon.json` merging, value validation, dates, and the revert backup scripts.

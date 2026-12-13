@@ -44,6 +44,7 @@ squirrel/
 │       ├── ssh_tunnel.rs # `sq ssh-tunnel` — interactive foreground SSH port-forward tunnel with port conflict killer & auto-retry
 │       ├── taskfile.rs   # `sq taskfile` — `.taskfile` task parser & bash executor
 │       ├── tmux.rs       # `sq tmux` — tmux session, split & pane resize shortcuts
+│       ├── update.rs     # `sq update` — self-update from the latest GitHub release (SHA-256 checked, atomic swap)
 │       ├── y_secret.rs # `sq y-secret` — recursive unencrypted `.secret.yml` scanner & encryptor
 │       ├── kube/       # `sq kube` — pods viewer, YAML template renderer, apply/diff/delete, secret crypto
 │       ├── linux/      # `sq linux` — Linux host / VPS topics: ssh, firewall, users, sysctl, updates, disk, journal, docker
@@ -79,7 +80,7 @@ All build and test commands use the global Devbox `rust-1.100` toolchain (`~/.de
 ## Documentation Index (`./md/`)
 
 1. **[01-cli-overview-and-architecture.md](./01-cli-overview-and-architecture.md)**
-   - Top-level commands, module layout, `util.rs` command execution & `kubectl` timeout/retry/container-exec architecture, `color.rs` ANSI helpers, `.taskfile` workflows, and build configuration.
+   - Top-level commands, module layout, `util.rs` command execution & `kubectl` timeout/retry/container-exec architecture, `color.rs` ANSI helpers, the `sq update` self-update (GitHub release, SHA-256 check, atomic swap), `.taskfile` workflows, and build configuration.
 2. **[02-kube-and-secrets.md](./02-kube-and-secrets.md)**
    - Complete specification of `sq kube pods`, `sq kube action` (`apply`, `yml`, `diff`, `delete`, `conf`, `secret`, `pods` subcommands), `KYML_*` environment & `.cm.yml`/`.secret.yml` substitution, template lookup hierarchy, block directives (`DELETE_LINE`, `DELETE_BLOCK`, `DEFAULT`), AES-256-GCM secret encryption, and `sq y-secret`.
 3. **[03-tunnel-manager.md](./03-tunnel-manager.md)**

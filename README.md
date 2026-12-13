@@ -21,6 +21,15 @@ sudo curl -L https://github.com/andypangaribuan/squirrel/releases/latest/downloa
 sudo chmod +x /usr/local/bin/sq
 ```
 
+### Updating
+
+```sh
+sq update           # install the latest release if it is newer
+sq update --check   # only show the installed and the latest version
+```
+
+`sq update` downloads the binary for your OS / CPU from the latest GitHub release, checks it against the SHA-256 GitHub publishes, makes sure it runs, then swaps it in place of the installed `sq` (using `sudo` when `/usr/local/bin` isn't writable).
+
 ## Usage
 
 ```sh
@@ -43,6 +52,7 @@ sq --version
 | `sq taskfile` | Parses and executes `#: ` documented functions in `.taskfile` |
 | `sq tmux` | Ergonomic `tmux` shortcuts (`+`/`++` session, `.` detach, `-` kill, `--sb`/`--st`/`--sl`/`--sr` split, `--w`/`--h` resize) |
 | `sq tunnel` | Interactive TUI (`--min`) and background daemon for SSH, GCloud IAP, and Cloud SQL Proxy tunnels |
+| `sq update` | Updates `sq` itself to the latest GitHub release (`--check` to only compare versions, `--force` to reinstall) |
 | `sq y-secret` | Recursively scans for unencrypted `.secret.yml` files (`-x` to encrypt with AES-256-GCM) |
 
 ## Third-Party Packages

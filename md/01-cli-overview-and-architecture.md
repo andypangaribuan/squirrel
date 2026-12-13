@@ -18,6 +18,7 @@
 | `sq taskfile` | Parses `#: ` annotated functions in `.taskfile` and executes tasks via Bash | `bash` |
 | `sq tmux` | Ergonomic `tmux` wrapper for session attach/create (`+`/`++`), kill (`-`/`--kill`), detach (`.`), pane splits (`--sb`/`--st`/`--sl`/`--sr`), and % resizing (`--w<N>`/`--h<N>`) | `tmux` |
 | `sq tunnel` | Interactive TUI and background auto-reconnecting daemon for SSH, GCloud IAP, and Cloud SQL Proxy tunnels | `ssh`, `docker` (for GCloud IAP / Cloud SQL Proxy) |
+| `sq update` | Updates `sq` itself to the latest GitHub release: `--check` only compares versions, `--force` reinstalls even when the installed `sq` is the same or newer | `curl`, built-in (`sha2`, `serde_json`) |
 | `sq y-secret` | Recursively scans directories for unencrypted `.secret.yml`/`.secret.yaml` files and optionally encrypts them | Built-in (`aes-gcm`, `pbkdf2`, `sha2`) |
 | `sq version` | Prints the current CLI version (`2.1.24`) — aliases: `--version`, `-v` | Built-in |
 | `sq -i` | Opens an interactive `fzf` grouped command launcher (`--interactive`) with section headers, blank separators, and live search | `fzf` |
@@ -80,6 +81,26 @@ Centralizes shell execution, resilient `kubectl` invocation, container-proxied e
 4. **Table Utilities (`table_loader`, `table_to_items`, `table_print`):**
    - `table_loader`: Parses column-aligned tabular CLI output (`docker ps`, `docker images`, `kubectl get`, `kubectl top`) by detecting header column start offsets separated by 2+ spaces, ignoring empty lines and `WARNING:` lines.
    - `table_print`: Renders cleanly aligned tables with 3-space column padding.
+
+---
+
+## Self-Update (`sq update`)
+
+Implemented in `src/cli/update.rs`. Usage: `sq update [--check] [--force]`.
+
+1. **Latest release:** `curl -fsSL https://api.github.com/repos/andypangaribuan/squirrel/releases/latest` gives `tag_name` and each asset's `browser_download_url` and `digest` (`sha256:…`). Unauthenticated, the API allows 60 requests per hour per IP address. When it refuses, sq says so and changes nothing.
+2. **Version check:** the tag (`v2.1.24`) is compared numerically with `VERSION` (`2.1.9` < `2.1.10`).
+   - Older installed version: update.
+   - Same version: `✓ already up to date`.
+   - Newer installed version (a local build): reports it and does nothing.
+   - `--force` installs the release in the last two cases too. `--check` prints both versions and `update available` / `up to date`, then stops.
+3. **Asset for this build:** from `std::env::consts`: `sq-linux-x86_64`, `sq-linux-aarch64`, `sq-darwin-arm64` (case-insensitive match). A release without it is an error, so every release must upload all three binaries from `.releases/`.
+4. **Download & verify:** `curl -fsSL` to a temp file, SHA-256 compared with the asset digest (a mismatch stops before anything changes; if GitHub has no digest, sq warns). The file is made executable and run once (`<tmp> version`); a binary that doesn't run on this machine stops the update. A version that doesn't match the tag only prints a warning.
+5. **Swap:** the target is the running binary (`current_exe`, symlinks resolved; cargo builds under `target/` are refused). The new file is copied next to it as `.sq-update-<pid>`, made `0755`, and renamed over it (`mv -f`):
+   - A rename replaces `sq` in one step, so it is never half-written. The running process keeps the old file.
+   - macOS doesn't kill the new ad-hoc-signed binary, which can happen when a signed file is overwritten in place.
+   - When the directory isn't writable (e.g. root-owned `/usr/local/bin`), the copy and rename run in one `sudo sh -c`.
+6. **Check:** runs the installed `sq version`, then prints `✓ sq updated <old> → <new> (<path>)` (`reinstalled` with `--force`).
 
 ---
 

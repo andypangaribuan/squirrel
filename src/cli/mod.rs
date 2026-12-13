@@ -20,4 +20,5 @@ pub mod ssh_tunnel;
 pub mod taskfile;
 pub mod tmux;
 pub mod tunnel;
+pub mod update;
 pub mod y_secret;

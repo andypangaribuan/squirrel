@@ -44,12 +44,13 @@ fn docker_out(args: &str) -> Option<String> {
 // Disk usage (`docker system df`), shared with `sq linux disk`
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// `docker system df` per type. "Reclaimable" there means "not used by any container", which is more than a
-/// plain `docker system prune` removes (only dangling images / build cache), so the types are kept apart.
+/// `docker system df` per type, except unused images (see `unused_image_bytes`). The types are kept apart because
+/// a plain `docker system prune` removes less (only dangling images / build cache) than `PRUNE_CMD`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DockerUsage {
     pub total: u64,
-    /// Images no container uses (dangling and tagged).
+    /// Space freed by removing the images no container uses (dangling and tagged): their layers that no other image
+    /// shares. Not Docker's own "reclaimable" column, which older Docker versions overstate.
     pub images: u64,
     /// Writable layers of stopped containers.
     pub containers: u64,
@@ -117,8 +118,32 @@ pub fn parse_system_df(out: &str) -> DockerUsage {
     u
 }
 
+/// What removing the images no container uses frees, from `docker system df -v --format '{{json .}}'`: the sum of
+/// their unique sizes. Docker < 29 reports as "reclaimable" every layer shared between images (a common base such
+/// as debian or alpine), even when only images in use share it: `docker system prune -a` then frees 0B while
+/// `docker system df` keeps showing GBs. A layer shared only by unused images is freed too but not counted here,
+/// so this is a lower bound: it never promises space a prune can't free. Unknown counts or sizes count as in use.
+pub fn unused_image_bytes(verbose_json: &str) -> u64 {
+    let Ok(v) = serde_json::from_str::<Value>(verbose_json.trim()) else {
+        return 0;
+    };
+    let field = |img: &Value, key: &str| img.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    v.get("Images")
+        .and_then(Value::as_array)
+        .map(|images| {
+            images
+                .iter()
+                .filter(|img| field(img, "Containers").trim() == "0")
+                .filter_map(|img| parse_docker_size(&field(img, "UniqueSize")))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
 pub fn usage() -> Option<DockerUsage> {
-    docker_out("system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}'").map(|o| parse_system_df(&o))
+    let mut u = docker_out("system df --format '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}'").map(|o| parse_system_df(&o))?;
+    u.images = docker_out("system df -v --format '{{json .}}'").map(|o| unused_image_bytes(&o)).unwrap_or(0);
+    Some(u)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -676,6 +701,22 @@ note: limits apply to containers created after the change: recreate existing one
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn test_unused_image_bytes_ignores_layers_shared_with_images_in_use() {
+        // Docker 20.10: `docker system df` said "Images 99.69MB reclaimable (99%)" with every image but one in use;
+        // `docker system prune -a -f` freed 20MB, the unique size of the unused image
+        let out = r#"{"Images":[{"Containers":"0","ID":"sha256:575b","Repository":"sqtest-old","SharedSize":"49.69MB","Size":"69.7MB","Tag":"latest","UniqueSize":"20MB"},{"Containers":"1","ID":"sha256:b0b3","Repository":"sqtest-b","SharedSize":"79.69MB","Size":"79.7MB","Tag":"latest","UniqueSize":"2B"},{"Containers":"2","ID":"sha256:9686","Repository":"nginx","SharedSize":"49.69MB","Size":"49.69MB","Tag":"1.27-alpine","UniqueSize":"0B"}],"Containers":[],"Volumes":[],"BuildCache":[]}"#;
+        assert_eq!(unused_image_bytes(out), 20_000_000);
+        // Docker 29 (containerd store): 40.96MB freed
+        let out = r#"{"Images":[{"Containers":"0","UniqueSize":"40.03MB"},{"Containers":"0","UniqueSize":"15kB"},{"Containers":"1","UniqueSize":"23.69kB"},{"Containers":"0","UniqueSize":"908.6kB"}]}"#;
+        assert_eq!(unused_image_bytes(out), 40_953_600);
+        // every image in use: nothing to free, whatever `docker system df` says
+        assert_eq!(unused_image_bytes(r#"{"Images":[{"Containers":"3","UniqueSize":"1GB"}]}"#), 0);
+        // unknown counts or sizes count as in use; bad output frees nothing
+        assert_eq!(unused_image_bytes(r#"{"Images":[{"Containers":"N/A","UniqueSize":"1GB"},{"Containers":"0","UniqueSize":"N/A"}]}"#), 0);
+        assert_eq!(unused_image_bytes("template parsing error"), 0);
+    }
 
     #[test]
     fn test_parse_docker_size_and_system_df() {

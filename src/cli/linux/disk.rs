@@ -439,7 +439,10 @@ fn run_clean(args: &[String]) {
         ) else {
             return sys::cancelled();
         };
-        if size != "-" {
+        // Vacuum can't free anything below the target, and `--rotate` starts new journal files that take space.
+        if size != "-" && sys::parse_size(&size).is_some_and(|target| target >= j) {
+            println!("{}", color::gray(&format!("journal: {} is already within {}, skipped", sys::format_size(j), size)));
+        } else if size != "-" {
             cmds.extend(journal::clean_commands(&size, "-"));
         }
     }
