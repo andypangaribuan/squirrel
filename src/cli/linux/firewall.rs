@@ -13,6 +13,7 @@
 //! what the firewall allows. `update` manages ufw only: default deny incoming, the SSH port is always allowed,
 //! plus the ports you list. Changes are guarded by the auto-revert timer (see `sys::guarded_apply`).
 
+use super::docker;
 use super::ssh;
 use super::sys::{self, Finding, PromptSpec, ValueKind};
 use crate::{color, util};
@@ -75,6 +76,25 @@ pub fn listening_sockets() -> Vec<Listener> {
         return parse_ss(&out);
     }
     parse_ss(&util::exec("ss -tulnH 2>/dev/null", false, false).1)
+}
+
+/// The process Docker runs for each port it publishes on the host (`-p 8080:80`).
+const DOCKER_PROXY: &str = "docker-proxy";
+
+/// Public ports Docker publishes (`5244/tcp`): ufw doesn't filter them.
+fn docker_ports(public: &BTreeMap<(u16, String), (Vec<String>, String)>) -> Vec<String> {
+    public.iter().filter(|(_, (_, process))| process == DOCKER_PROXY).map(|((port, proto), _)| format!("{}/{}", port, proto)).collect()
+}
+
+/// (port, proto) → (container, public on purpose) for the ports running containers publish to everyone.
+fn docker_published(s: &FwState) -> BTreeMap<(u16, String), (String, bool)> {
+    let mut out = BTreeMap::new();
+    for c in s.containers.iter().flatten().filter(|c| c.running) {
+        for e in c.exposure() {
+            out.insert((e.binding.host_port, e.binding.proto.clone()), (c.name.clone(), e.exception));
+        }
+    }
+    out
 }
 
 /// Public listeners grouped by `port/proto` → (addresses, process).
@@ -437,6 +457,12 @@ pub struct FwState {
     pub listeners: Vec<Listener>,
     pub ssh_ports: Vec<u16>,
     pub docker: bool,
+    /// Docker containers with their compose `ports:` entries (`None`: Docker not installed, or `docker` unusable).
+    pub containers: Option<Vec<docker::Container>>,
+    /// DOCKER-USER rules besides the default (`None`: unknown).
+    pub docker_user_rules: Option<usize>,
+    /// daemon.json `"ip"` is loopback: ports published without an address stay on this host.
+    pub docker_local_default: bool,
 }
 
 impl Default for FwState {
@@ -450,6 +476,9 @@ impl Default for FwState {
             listeners: Vec::new(),
             ssh_ports: vec![22],
             docker: false,
+            containers: None,
+            docker_user_rules: None,
+            docker_local_default: false,
         }
     }
 }
@@ -470,10 +499,6 @@ impl FwState {
             Backend::None
         }
     }
-
-    fn docker_published(&self) -> bool {
-        self.listeners.iter().any(|l| l.process == "docker-proxy" && l.is_public())
-    }
 }
 
 pub fn load_state() -> FwState {
@@ -491,6 +516,7 @@ pub fn load_state() -> FwState {
     } else {
         sys::exec_root_noninteractive("nft list ruleset").map(|o| o.lines().any(|l| l.contains("hook input") && l.contains("policy drop")))
     };
+    let docker = sys::command_exists("dockerd") || Path::new("/var/lib/docker").is_dir();
     FwState {
         ufw_installed,
         ufw,
@@ -499,7 +525,10 @@ pub fn load_state() -> FwState {
         nft_input_drop,
         listeners: listening_sockets(),
         ssh_ports: ssh::current_ports(),
-        docker: sys::command_exists("dockerd") || Path::new("/var/lib/docker").is_dir(),
+        docker,
+        containers: if docker { docker::inspect_containers() } else { None },
+        docker_user_rules: if docker { docker::docker_user_rules() } else { None },
+        docker_local_default: docker && docker::local_default_bind(),
     }
 }
 
@@ -547,11 +576,18 @@ pub fn render_show(s: &FwState) -> String {
     }
 
     let ufw = s.ufw.as_ref().filter(|u| u.active);
+    let published = docker_published(s);
     lines.push(String::new());
     let rows: Vec<Vec<String>> = public_ports(&s.listeners)
         .into_iter()
         .map(|((port, proto), (addrs, process))| {
+            let container = published.get(&(port, proto.clone())).filter(|_| process == DOCKER_PROXY);
             let status = match (s.backend(), ufw) {
+                _ if container.is_some_and(|(_, on_purpose)| *on_purpose) => {
+                    color::gray(&format!("open on purpose (# {})", docker::EXCEPTION))
+                }
+                // Docker forwards these to the container in its own iptables rules: ufw never sees the traffic
+                (Backend::Ufw, Some(_)) if process == DOCKER_PROXY => color::yellow("open (Docker, not filtered by ufw)"),
                 (Backend::Ufw, Some(u)) if u.allows(port, &proto) => color::green("allowed"),
                 (Backend::Ufw, Some(u)) if !u.ifaces_for(port, &proto).is_empty() => {
                     color::yellow(&format!("allowed on {} only", u.ifaces_for(port, &proto).join(", ")))
@@ -559,6 +595,10 @@ pub fn render_show(s: &FwState) -> String {
                 (Backend::Ufw, Some(_)) => color::gray("blocked"),
                 (Backend::None, _) => color::yellow("exposed"),
                 _ => color::gray("see firewall"),
+            };
+            let process = match container {
+                Some((name, _)) => format!("{} ({})", process, name),
+                None => process,
             };
             vec![format!("{}/{}", port, proto), process, addrs.join(", "), status]
         })
@@ -570,10 +610,32 @@ pub fn render_show(s: &FwState) -> String {
     }
     lines.push(String::new());
     lines.push(sys::row("ssh port", s.ssh_ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")));
-    lines.push(sys::row(
-        "docker",
-        if s.docker { color::yellow("installed (published ports bypass ufw)") } else { color::gray("not installed") },
-    ));
+    let (open, on_purpose): (Vec<String>, Vec<String>) = match &s.containers {
+        Some(_) => {
+            let (mut open, mut on_purpose) = (Vec::new(), Vec::new());
+            for ((port, proto), (_, purpose)) in &published {
+                if *purpose { &mut on_purpose } else { &mut open }.push(format!("{}/{}", port, proto));
+            }
+            (open, on_purpose)
+        }
+        None => (docker_ports(&public_ports(&s.listeners)), Vec::new()),
+    };
+    let purpose =
+        if on_purpose.is_empty() { String::new() } else { color::gray(&format!(" · open on purpose: {}", on_purpose.join(", "))) };
+    let docker = if !s.docker {
+        color::gray("not installed")
+    } else if open.is_empty() && on_purpose.is_empty() {
+        format!("installed {}", color::gray("(no ports published to everyone; ufw wouldn't filter them)"))
+    } else if open.is_empty() {
+        format!("installed{}", purpose)
+    } else {
+        format!(
+            "{}{}",
+            color::yellow(&format!("installed · {} published to everyone, past ufw (details: sq linux firewall review)", open.join(", "))),
+            purpose
+        )
+    };
+    lines.push(sys::row("docker", docker));
     lines.join("\n")
 }
 
@@ -628,7 +690,9 @@ pub fn review(s: &FwState) -> Vec<Finding> {
                         f.push(sys::fail(format!("SSH port {}/tcp is not allowed: new logins are blocked", p)).with_fix(FIX));
                     }
                 }
-                let (open, rest): (Vec<_>, Vec<_>) = public.iter().partition(|((p, proto), _)| u.allows(*p, proto));
+                // Docker's ports aren't ufw's to allow or block: reported with Docker below
+                let (open, rest): (Vec<_>, Vec<_>) =
+                    public.iter().filter(|(_, (_, process))| process != DOCKER_PROXY).partition(|((p, proto), _)| u.allows(*p, proto));
                 let (on_iface, blocked): (Vec<_>, Vec<_>) =
                     rest.into_iter().partition(|((p, proto), _)| !u.ifaces_for(*p, proto).is_empty());
                 if !open.is_empty() {
@@ -692,11 +756,57 @@ pub fn review(s: &FwState) -> Vec<Finding> {
     }
 
     if s.docker {
-        let msg = "Docker publishes ports (-p) through its own iptables rules, bypassing ufw: publish on 127.0.0.1 or filter in \
-                   DOCKER-USER (per container: sq linux docker review)";
-        if s.docker_published() { f.push(sys::warn(msg)) } else { f.push(sys::info(format!("Docker installed: {}", msg))) }
+        review_docker(s, &public, &mut f);
     }
     f
+}
+
+/// Ports Docker publishes to everyone: per container (with the compose line to change, or how to mark it public on
+/// purpose) when `docker inspect` works, else from the `docker-proxy` listeners.
+fn review_docker(s: &FwState, public: &BTreeMap<(u16, String), (Vec<String>, String)>, f: &mut Vec<Finding>) {
+    let why = if s.backend() == Backend::Ufw {
+        vec![
+            "Docker sends traffic for a published port (-p) straight to the container with its own iptables rules".to_string(),
+            "(nat PREROUTING → FORWARD); ufw only filters what is addressed to this host (INPUT), so its rules never apply".to_string(),
+            "only a cloud firewall in front of the server can still block these ports".to_string(),
+        ]
+    } else {
+        vec!["Docker sends traffic for published ports (-p) to the container with its own iptables rules".to_string()]
+    };
+    let gray = |v: Vec<String>| v.iter().map(|d| color::gray(d)).collect::<Vec<_>>();
+    if let Some(list) = &s.containers {
+        let exposure = docker::exposure_findings(list, s.docker_user_rules, s.docker_local_default);
+        let flagged = exposure.iter().any(|x| x.level >= sys::Level::Warn);
+        let published = list.iter().any(|c| c.running && !c.exposed().is_empty());
+        f.extend(exposure);
+        if flagged {
+            f.push(sys::info("why ufw doesn't apply to Docker's ports").with_details(gray(why)));
+        } else if !published {
+            f.push(sys::info(
+                "Docker installed: a port it publishes on all interfaces (-p 8080:80) would skip ufw; publish on 127.0.0.1 (sq linux docker review)",
+            ));
+        }
+        return;
+    }
+    let published = docker_ports(public);
+    if published.is_empty() {
+        f.push(sys::info(
+            "Docker installed: a port it publishes on all interfaces (-p 8080:80) would skip ufw; publish on 127.0.0.1 (sq linux docker review)",
+        ));
+        return;
+    }
+    let mut details = why;
+    details.push(format!(
+        "{} only needed here (reverse proxy, SSH tunnel): publish as 127.0.0.1:<port>:<port>, or {}",
+        if published.len() == 1 { "is it" } else { "are they" },
+        "sq linux docker update --bind local"
+    ));
+    details.push("needed from outside, but only from some addresses: filter in the DOCKER-USER chain or the cloud firewall".to_string());
+    details.push(format!(
+        "public on purpose: end its compose ports line with # {} (per container: sq linux docker review)",
+        docker::EXCEPTION
+    ));
+    f.push(sys::warn(format!("open to everyone through Docker, past ufw: {}", published.join(", "))).with_details(gray(details)));
 }
 
 /// ufw commands that move the current state to: default deny incoming, SSH ports via `ssh_rule`, `wanted` open.
@@ -1114,9 +1224,58 @@ To                         Action      From
     fn test_review_docker_warning() {
         let mut s = state(Some(UFW));
         s.docker = true;
-        assert!(review(&s).iter().any(|x| x.level == sys::Level::Info && x.message.contains("DOCKER-USER")));
+        assert!(review(&s).iter().any(|x| x.level == sys::Level::Info && x.message.starts_with("Docker installed: a port it publishes")));
         s.listeners.push(Listener { proto: "tcp".into(), addr: "0.0.0.0".into(), port: 8081, process: "docker-proxy".into() });
-        assert!(review(&s).iter().any(|x| x.level == sys::Level::Warn && x.message.contains("DOCKER-USER")));
+        s.listeners.push(Listener { proto: "tcp".into(), addr: "::".into(), port: 8081, process: "docker-proxy".into() });
+        let f = review(&s);
+        let docker = f.iter().find(|x| x.message == "open to everyone through Docker, past ufw: 8081/tcp").unwrap();
+        assert_eq!(docker.level, sys::Level::Warn);
+        assert!(docker.details.iter().any(|d| d.contains("sq linux docker update --bind local")), "{:?}", docker.details);
+        // ufw has no rule for 8081, but it isn't "blocked by ufw"
+        assert!(!f.iter().any(|x| x.message.starts_with("blocked by ufw") && x.message.contains("8081")), "{:?}", f);
+        let show = render_show(&s);
+        let row = show.lines().find(|l| l.contains("8081/tcp") && l.contains("docker-proxy")).unwrap();
+        assert!(row.contains("open (Docker, not filtered by ufw)") && !row.contains("blocked"), "{}", row);
+        assert!(show.contains("8081/tcp published to everyone, past ufw"), "{}", show);
+    }
+
+    #[test]
+    fn test_review_docker_containers() {
+        let mut s = state(Some(UFW));
+        s.docker = true;
+        for (addr, port) in [("0.0.0.0", 5244), ("0.0.0.0", 5245)] {
+            s.listeners.push(Listener { proto: "tcp".into(), addr: addr.into(), port, process: "docker-proxy".into() });
+        }
+        let bind =
+            |port: u16| docker::PortBinding { host_ip: "0.0.0.0".into(), host_port: port, container_port: port, proto: "tcp".into() };
+        let compose = "services:\n  alist:\n    ports:\n      - 5244:5244\n      - 5245:5245 # sq-firewall-exception\n";
+        let alist = docker::Container {
+            name: "alist".into(),
+            running: true,
+            ports: vec![bind(5244), bind(5245)],
+            compose: Some(("/srv/alist/compose.yml".into(), "alist".into())),
+            compose_ports: docker::compose_ports(compose, "/srv/alist/compose.yml", "alist"),
+            ..Default::default()
+        };
+        s.containers = Some(vec![alist]);
+        let f = review(&s);
+        let w = f.iter().find(|x| x.level == sys::Level::Warn).expect("container warning");
+        assert_eq!(w.message, "container alist publishes 5244/tcp to everyone (Docker's ports aren't filtered by ufw)");
+        let d = w.details.join("\n");
+        assert!(d.contains("/srv/alist/compose.yml line 4:") && d.contains("- 5244:5244 # sq-firewall-exception"), "{}", d);
+        assert!(f.iter().any(|x| x.message == "why ufw doesn't apply to Docker's ports" && !x.details.is_empty()));
+        assert!(f.iter().any(|x| x.level == sys::Level::Info && x.message == "public on purpose (sq-firewall-exception): alist 5245"));
+        assert!(!f.iter().any(|x| x.message.starts_with("open to everyone through Docker")), "per container, not from the listeners");
+
+        let show = render_show(&s);
+        let row = |port: &str| show.lines().find(|l| l.contains(port)).unwrap().to_string();
+        assert!(row("5244/tcp").contains("docker-proxy (alist)") && row("5244/tcp").contains("open (Docker, not filtered by ufw)"));
+        assert!(row("5245/tcp").contains("open on purpose (# sq-firewall-exception)"), "{}", show);
+        assert!(
+            show.contains("installed · 5244/tcp published to everyone, past ufw") && show.contains("open on purpose: 5245/tcp"),
+            "{}",
+            show
+        );
     }
 
     #[test]

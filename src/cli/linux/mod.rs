@@ -179,13 +179,34 @@ fn render_review_all(os_label: &str, root: bool, results: &[(&str, Vec<Finding>)
     let mut lines = vec![header];
     let mut attention: Vec<&str> = Vec::new();
 
+    // a finding two topics share (Docker's public ports: firewall and docker) is shown under the first one only
+    let mut printed: Vec<(&str, &str)> = Vec::new();
     for (name, findings) in results {
         lines.push(String::new());
         lines.push(color::cyan(name));
-        lines.extend(sys::render_findings(findings));
-        if sys::worst_level(findings) >= Level::Warn {
+        let mut earlier: Vec<&str> = Vec::new();
+        let own: Vec<&Finding> = findings
+            .iter()
+            .filter(|f| match printed.iter().find(|(_, msg)| *msg == f.message) {
+                Some((topic, _)) => {
+                    if !earlier.contains(topic) {
+                        earlier.push(topic);
+                    }
+                    false
+                }
+                None => true,
+            })
+            .collect();
+        let mut shown: Vec<Finding> = own.iter().map(|f| (*f).clone()).collect();
+        if sys::worst_level(&shown) >= Level::Warn {
             attention.push(name);
         }
+        if !earlier.is_empty() {
+            let n = findings.len() - own.len();
+            shown.push(Finding::new(Level::Info, format!("{} more shown under {} above", n, earlier.join(", "))));
+        }
+        lines.extend(sys::render_findings(&shown));
+        printed.extend(own.iter().map(|f| (*name, f.message.as_str())));
     }
 
     let ok = results.len() - attention.len();
@@ -278,6 +299,19 @@ mod tests {
         assert!(out.contains("1 need attention (journal)"));
         assert!(!out.contains("without root"));
         assert!(render_review_all("x", false, &results).contains("without root"));
+    }
+
+    #[test]
+    fn test_review_all_shared_findings() {
+        let port = || Finding::new(Level::Warn, "container alist publishes 5244/tcp to everyone");
+        let results = vec![
+            ("firewall", vec![Finding::new(Level::Ok, "ufw active"), port()]),
+            ("docker", vec![port(), Finding::new(Level::Ok, "log limits set")]),
+        ];
+        let out = render_review_all("x", true, &results);
+        assert_eq!(out.matches("container alist publishes 5244/tcp").count(), 1, "{}", out);
+        assert!(out.contains("1 more shown under firewall above"), "{}", out);
+        assert!(out.contains("1 need attention (firewall)"), "{}", out);
     }
 
     #[test]

@@ -19,6 +19,10 @@
 //! (databases and internal services fail), plus privileged containers, mounted Docker sockets, host networking,
 //! a Docker API on TCP, and the `docker` group (root without a password). `update --bind local` sets
 //! daemon.json `"ip": "127.0.0.1"` so ports published without an address stay on this host.
+//!
+//! Each public port is matched to its entry in the compose file (`com.docker.compose.project.config_files`), so the
+//! warning shows the line to change. A port that is public on purpose ends that line with `# sq-firewall-exception`
+//! (or, for `docker run`, has the label `sq-firewall-exception=<port>`): it is then listed as a note, not a warning.
 
 use super::firewall;
 use super::sys::{self, Finding, PromptSpec, ValueKind};
@@ -305,6 +309,10 @@ pub struct Container {
     pub docker_sock: bool,
     /// (compose file(s), service) from the compose labels.
     pub compose: Option<(String, String)>,
+    /// The `sq-firewall-exception` label: host ports public on purpose (`5244,8080`, `all`).
+    pub exception_label: Option<String>,
+    /// The service's `ports:` entries in its compose file(s) (read for containers with public ports).
+    pub compose_ports: Vec<ComposePort>,
 }
 
 impl Container {
@@ -326,6 +334,326 @@ impl Container {
             _ => String::new(),
         }
     }
+
+    /// Ports published on all interfaces, each with its compose entry and whether it is public on purpose.
+    pub fn exposure(&self) -> Vec<ExposedPort> {
+        self.exposed()
+            .into_iter()
+            .map(|p| {
+                let entry = find_entry(&self.compose_ports, p).cloned();
+                let label = self.exception_label.as_deref().is_some_and(|l| label_covers(l, p.host_port));
+                ExposedPort {
+                    binding: p.clone(),
+                    service: internal_service(p.container_port, p.host_port),
+                    exception: label || entry.as_ref().is_some_and(|e| e.exception),
+                    entry,
+                }
+            })
+            .collect()
+    }
+}
+
+/// A port a running container publishes on all interfaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExposedPort {
+    pub binding: PortBinding,
+    /// `postgres`, … for a database / internal port.
+    pub service: Option<&'static str>,
+    /// Its entry in the compose file, when found.
+    pub entry: Option<ComposePort>,
+    /// Public on purpose: `# sq-firewall-exception` on its compose line, or the container label.
+    pub exception: bool,
+}
+
+impl ExposedPort {
+    /// 80 / 443: a public reverse proxy is the normal case.
+    pub fn web(&self) -> bool {
+        self.service.is_none() && WEB_PORTS.contains(&self.binding.host_port)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Compose `ports:` entries & `# sq-firewall-exception`
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// Marks a published port as public on purpose, which turns its warning into a note: a comment on its compose
+/// `ports:` line (`- 5244:5244 # sq-firewall-exception`), or for `docker run` a label
+/// (`--label sq-firewall-exception=5244`: host ports separated by commas, or `all`).
+pub const EXCEPTION: &str = "sq-firewall-exception";
+
+/// One entry of a service's `ports:` list in a compose file.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ComposePort {
+    pub file: String,
+    /// 1-based line of the entry (its `-`).
+    pub line: usize,
+    /// That line without its indentation, e.g. `- "5244:5244" # web ui`.
+    pub text: String,
+    /// The short-syntax value as written (`5244:5244`, `${PORT:-8080}:80`); empty for the long syntax.
+    pub spec: String,
+    /// Host port range; `None` when it isn't a number (`${PORT}`) or isn't given (`- "80"`: a random host port).
+    pub host: Option<(u16, u16)>,
+    pub container: Option<(u16, u16)>,
+    pub proto: String,
+    /// Long syntax (`- target: 80` with `published:` / `host_ip:` keys).
+    pub long: bool,
+    /// One of a flow list on the `ports:` line itself (`ports: ["80:80", "443:443"]`).
+    pub flow: bool,
+    /// `sq-firewall-exception` in a comment on one of its lines.
+    pub exception: bool,
+}
+
+/// (code, comment) of a YAML line: `#` starts a comment at the start or after whitespace, outside quotes.
+fn split_comment(line: &str) -> (&str, &str) {
+    let (mut single, mut double, mut prev) = (false, false, ' ');
+    for (i, c) in line.char_indices() {
+        match c {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '#' if !single && !double && prev.is_whitespace() => return (&line[..i], &line[i + 1..]),
+            _ => {}
+        }
+        prev = c;
+    }
+    (line, "")
+}
+
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
+
+/// (key, value) of a `key: value` / `key:` line, quotes around the key removed. `None` for anything else,
+/// including `5244:5244` (no space after the colon) and `"127.0.0.1:80:80"`.
+fn yaml_key(code: &str) -> Option<(&str, &str)> {
+    let t = code.trim();
+    let (key, rest) = match t.chars().next()? {
+        q @ ('"' | '\'') => {
+            let end = t[1..].find(q)? + 1;
+            (&t[1..end], &t[end + 1..])
+        }
+        _ => {
+            let (i, _) = t.char_indices().find(|&(i, c)| c == ':' && t[i + 1..].chars().next().is_none_or(char::is_whitespace))?;
+            (&t[..i], &t[i..])
+        }
+    };
+    let value = rest.strip_prefix(':')?;
+    (value.is_empty() || value.starts_with(char::is_whitespace)).then(|| (key.trim(), value.trim()))
+}
+
+/// `${PORT:-5244}` → its default; a variable without one becomes `?` (not a number).
+fn expand_defaults(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.strip_prefix('{').and_then(|a| a.split_once('}')) {
+            Some((body, tail)) => {
+                out.push_str(body.split_once(":-").or_else(|| body.split_once('-')).map(|(_, d)| d).unwrap_or("?"));
+                rest = tail;
+            }
+            None => {
+                out.push('?');
+                rest = after.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `5000-5010` / `5244` → a range.
+fn port_range(s: &str) -> Option<(u16, u16)> {
+    let s = s.trim();
+    match s.split_once('-') {
+        Some((a, b)) => Some((a.parse().ok()?, b.parse().ok()?)),
+        None => s.parse().ok().map(|p| (p, p)),
+    }
+}
+
+/// Short syntax `[ip:][host:]container[/proto]` → (host, container, proto).
+type PortRange = (u16, u16);
+
+fn parse_short_port(spec: &str) -> (Option<PortRange>, Option<PortRange>, String) {
+    let s = expand_defaults(spec.trim().trim_matches(['"', '\'']));
+    let (s, proto) = match s.rsplit_once('/') {
+        Some((a, p)) => (a.to_string(), p.to_string()),
+        None => (s.clone(), "tcp".to_string()),
+    };
+    let rest = match s.strip_prefix('[') {
+        Some(r) => r.split_once("]:").map(|(_, r)| r.to_string()).unwrap_or_default(),
+        None => s,
+    };
+    match rest.split(':').collect::<Vec<_>>().as_slice() {
+        [c] => (None, port_range(c), proto),
+        [h, c] | [_, h, c] => (port_range(h), port_range(c), proto),
+        _ => (None, None, proto),
+    }
+}
+
+/// Byte offsets of `:` outside `${…}`.
+fn top_colons(s: &str) -> Vec<usize> {
+    let mut depth = 0usize;
+    let mut out = Vec::new();
+    for (i, c) in s.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => out.push(i),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A short-syntax value published on 127.0.0.1 only: `5244:5244` → `127.0.0.1:5244:5244`, `0.0.0.0:80:80` /
+/// `[::]:80:80` → `127.0.0.1:80:80`, `80` → `127.0.0.1::80`.
+pub fn local_spec(spec: &str) -> String {
+    let s = spec.trim().trim_matches(['"', '\'']);
+    let rest = match s.strip_prefix('[') {
+        Some(r) => r.split_once("]:").map_or(s, |(_, r)| r),
+        None => match top_colons(s).as_slice() {
+            [first, _] => &s[first + 1..],
+            _ => s,
+        },
+    };
+    if top_colons(rest).is_empty() { format!("127.0.0.1::{}", rest) } else { format!("127.0.0.1:{}", rest) }
+}
+
+fn compose_entry(lines: &[&str], idx: &[usize], file: &str) -> ComposePort {
+    let first = idx[0];
+    let body = split_comment(lines[first]).0.trim_start().trim_start_matches('-').trim();
+    let mut e = ComposePort {
+        file: file.to_string(),
+        line: first + 1,
+        text: lines[first].trim().to_string(),
+        proto: "tcp".to_string(),
+        exception: idx.iter().any(|&i| split_comment(lines[i]).1.contains(EXCEPTION)),
+        ..Default::default()
+    };
+    if yaml_key(body).is_some() {
+        e.long = true;
+        let codes = std::iter::once(body).chain(idx[1..].iter().map(|&i| split_comment(lines[i]).0));
+        for (k, v) in codes.filter_map(yaml_key) {
+            let v = expand_defaults(v.trim_matches(['"', '\'']));
+            match k {
+                "target" => e.container = port_range(&v),
+                "published" => e.host = port_range(&v),
+                "protocol" => e.proto = v,
+                _ => {}
+            }
+        }
+    } else {
+        e.spec = body.trim_matches(['"', '\'']).to_string();
+        (e.host, e.container, e.proto) = parse_short_port(body);
+    }
+    e
+}
+
+/// The `ports:` entries of `service` in a compose file's text. A line scanner, not a YAML parser: a parser drops the
+/// comments, which hold the `# sq-firewall-exception` marker.
+pub fn compose_ports(text: &str, file: &str, service: &str) -> Vec<ComposePort> {
+    let lines: Vec<&str> = text.lines().collect();
+    let code = |i: usize| split_comment(lines[i]).0;
+    let blank = |i: usize| code(i).trim().is_empty();
+    // (index, indent) of the lines with content (a comment-only line has none)
+    let content: Vec<(usize, usize)> = (0..lines.len()).filter(|&i| !blank(i)).map(|i| (i, indent_of(lines[i]))).collect();
+    let after = |start: usize| content.iter().copied().filter(move |&(i, _)| i > start);
+
+    // `services:` at the top level, then the service one level in
+    let Some(&(top, _)) = content.iter().find(|&&(i, ind)| ind == 0 && yaml_key(code(i)).is_some_and(|(k, _)| k == "services")) else {
+        return Vec::new();
+    };
+    let mut level = None;
+    let mut svc = None;
+    for (i, ind) in after(top) {
+        if ind == 0 {
+            break;
+        }
+        if ind == *level.get_or_insert(ind) && yaml_key(code(i)).is_some_and(|(k, _)| k == service) {
+            svc = Some(i);
+            break;
+        }
+    }
+    let (Some(svc), Some(level)) = (svc, level) else {
+        return Vec::new();
+    };
+
+    // its `ports:` key
+    let mut child = None;
+    let mut ports = None;
+    for (i, ind) in after(svc) {
+        if ind <= level {
+            break;
+        }
+        if ind == *child.get_or_insert(ind)
+            && let Some(("ports", value)) = yaml_key(code(i))
+        {
+            ports = Some((i, value.to_string()));
+            break;
+        }
+    }
+    let Some((pline, value)) = ports else {
+        return Vec::new();
+    };
+
+    if let Some(list) = value.strip_prefix('[') {
+        return list
+            .trim_end_matches(']')
+            .split(',')
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| {
+                let (host, container, proto) = parse_short_port(v);
+                ComposePort {
+                    file: file.to_string(),
+                    line: pline + 1,
+                    text: lines[pline].trim().to_string(),
+                    spec: v.trim().trim_matches(['"', '\'']).to_string(),
+                    host,
+                    container,
+                    proto,
+                    flow: true,
+                    exception: split_comment(lines[pline]).1.contains(EXCEPTION),
+                    ..Default::default()
+                }
+            })
+            .collect();
+    }
+
+    // block list: an entry starts with `-`; deeper lines continue it (long syntax)
+    let pind = indent_of(lines[pline]);
+    let mut items: Vec<Vec<usize>> = Vec::new();
+    let mut item_indent = None;
+    for (i, ind) in after(pline) {
+        let t = code(i).trim_start();
+        let starts = t == "-" || t.starts_with("- ");
+        match item_indent {
+            None if starts && ind >= pind => {
+                item_indent = Some(ind);
+                items.push(vec![i]);
+            }
+            Some(ii) if starts && ind == ii => items.push(vec![i]),
+            Some(ii) if ind > ii => items.last_mut().into_iter().for_each(|it| it.push(i)),
+            _ => break,
+        }
+    }
+    items.iter().map(|idx| compose_entry(&lines, idx, file)).collect()
+}
+
+fn find_entry<'a>(entries: &'a [ComposePort], p: &PortBinding) -> Option<&'a ComposePort> {
+    let within = |r: Option<(u16, u16)>, v: u16| r.is_some_and(|(a, b)| a <= v && v <= b);
+    let same_proto = |e: &&ComposePort| if e.proto.is_empty() { p.proto == "tcp" } else { e.proto == p.proto };
+    entries
+        .iter()
+        .filter(same_proto)
+        .find(|e| within(e.host, p.host_port))
+        .or_else(|| entries.iter().filter(same_proto).find(|e| e.host.is_none() && within(e.container, p.container_port)))
+}
+
+/// The `sq-firewall-exception` label covers this host port: `5244`, `5244,8080`, `5244/tcp`, `all`.
+fn label_covers(label: &str, host_port: u16) -> bool {
+    let port = host_port.to_string();
+    label.split([',', ' ']).map(str::trim).filter(|x| !x.is_empty()).any(|x| x == "all" || x.split('/').next() == Some(port.as_str()))
 }
 
 /// Parse `docker inspect <id…>` (full JSON).
@@ -385,6 +713,8 @@ pub fn parse_inspect(out: &str) -> Vec<Container> {
                 host_pid: text(hc.get("PidMode")) == "host",
                 docker_sock: c["Mounts"].as_array().into_iter().flatten().any(|m| text(m.get("Source")).ends_with("docker.sock")),
                 compose: (!compose_file.is_empty()).then(|| (compose_file, text(labels.get("com.docker.compose.service")))),
+                exception_label: labels.get(EXCEPTION).and_then(Value::as_str).map(String::from),
+                compose_ports: Vec::new(),
             }
         })
         .collect()
@@ -403,13 +733,42 @@ pub fn inspect_container(id: &str) -> Option<Container> {
     parse_inspect(&docker_out(&format!("inspect {}", util::shell_single_quote(id)))?).into_iter().next()
 }
 
-fn read_containers() -> Option<Vec<Container>> {
+/// Every container (`docker inspect`), with the compose `ports:` entries of those that publish ports to everyone.
+pub fn inspect_containers() -> Option<Vec<Container>> {
     let ids = docker_out("ps -aq")?;
     let ids: Vec<&str> = ids.split_whitespace().collect();
     if ids.is_empty() {
         return Some(Vec::new());
     }
     let mut list = parse_inspect(&docker_out(&format!("inspect {}", ids.join(" ")))?);
+    for c in list.iter_mut().filter(|c| c.running && !c.exposed().is_empty()) {
+        let Some((files, service)) = c.compose.clone() else {
+            continue;
+        };
+        for file in files.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+            if let Some(text) = sys::read_file_maybe_root(file) {
+                c.compose_ports.extend(compose_ports(&text, file, &service));
+            }
+        }
+    }
+    Some(list)
+}
+
+/// DOCKER-USER rules besides the default (`None`: iptables needs root).
+pub fn docker_user_rules() -> Option<usize> {
+    sys::exec_root_noninteractive("iptables -S DOCKER-USER").map(|o| count_docker_user_rules(&o))
+}
+
+/// daemon.json `"ip"` is a loopback address: ports published without one stay on this host.
+pub fn local_default_bind() -> bool {
+    sys::read_file_maybe_root(DAEMON_JSON)
+        .and_then(|c| serde_json::from_str::<Value>(&c).ok())
+        .and_then(|v| v.get("ip").and_then(Value::as_str).map(|ip| reach(ip) == Reach::Local))
+        .unwrap_or(false)
+}
+
+fn read_containers() -> Option<Vec<Container>> {
+    let mut list = inspect_containers()?;
     let paths: Vec<String> = list.iter().filter(|c| !c.path.is_empty()).map(|c| util::shell_single_quote(&c.path)).collect();
     // `; exit 0`: one missing log file (deleted by hand) must not hide the sizes of all the others.
     let script = format!("stat -c '%s %n' {} 2>/dev/null; exit 0", paths.join(" "));
@@ -508,7 +867,7 @@ pub fn load_state() -> DockerState {
     }
     s.api_tcp = api;
     if s.running {
-        s.docker_user_rules = sys::exec_root_noninteractive("iptables -S DOCKER-USER").map(|o| count_docker_user_rules(&o));
+        s.docker_user_rules = docker_user_rules();
     }
     s
 }
@@ -596,63 +955,138 @@ fn port_list(ports: &[&PortBinding]) -> String {
         .join(" ")
 }
 
+/// A compose line with the `# sq-firewall-exception` marker; a comment already there becomes its reason:
+/// `- "5245:80"   # admin` → `- "5245:80"  # sq-firewall-exception: admin`.
+fn marked(line: &str) -> String {
+    match split_comment(line) {
+        (code, comment) if !comment.trim().is_empty() => format!("{}  # {}: {}", code.trim_end(), EXCEPTION, comment.trim()),
+        (code, _) => format!("{} # {}", code.trim_end(), EXCEPTION),
+    }
+}
+
+/// One finding for a container's public ports that aren't meant to be public: where each is set, how to keep it on
+/// this host, and how to mark it public on purpose (which silences the warning).
+fn container_exposure(c: &Container, ports: &[ExposedPort], filtered: bool, offer_bind: bool) -> Finding {
+    let what: Vec<String> = ports
+        .iter()
+        .map(|e| match e.service {
+            Some(svc) => format!("{}/{} ({})", e.binding.host_port, e.binding.proto, svc),
+            None => format!("{}/{}", e.binding.host_port, e.binding.proto),
+        })
+        .collect();
+    let msg = format!("container {} publishes {} to everyone (Docker's ports aren't filtered by ufw)", c.name, what.join(", "));
+    let g = |t: &str| color::gray(t);
+    const LOCAL: &str = "keep it on this server →";
+    const PUBLIC: &str = "public on purpose? silence this warning →";
+    const UP: &str = "then: docker compose up -d";
+    let mut details = Vec::new();
+    let mut shown: Vec<(String, usize, String)> = Vec::new();
+    let mut run: Vec<&PortBinding> = Vec::new();
+    for e in ports {
+        let b = &e.binding;
+        match (&e.entry, &c.compose) {
+            (Some(entry), _) => {
+                let key = (entry.file.clone(), entry.line, entry.spec.clone());
+                if shown.contains(&key) {
+                    continue;
+                }
+                let first_on_line = !shown.iter().any(|(f, l, _)| *f == entry.file && *l == entry.line);
+                shown.push(key);
+                if first_on_line {
+                    details.push(format!("{} {}", g(&format!("{} line {}:", entry.file, entry.line)), entry.text));
+                }
+                let fixed = match (entry.long, entry.flow) {
+                    (true, _) => format!("add  host_ip: 127.0.0.1  to this entry  {}", g(UP)),
+                    (false, true) => format!("\"{}\" in this list  {}", local_spec(&entry.spec), g(UP)),
+                    (false, false) => format!("- \"{}\"  {}", local_spec(&entry.spec), g(UP)),
+                };
+                details.push(format!("{} {}", g(LOCAL), fixed));
+                if first_on_line {
+                    let whole = if entry.flow { g("  (covers the whole list)") } else { String::new() };
+                    details.push(format!("{} {}{}", g(PUBLIC), marked(&entry.text), whole));
+                }
+            }
+            (None, Some((file, svc))) if !file.is_empty() => {
+                details.push(g(&format!("{} (service {}): no ports entry found for {}", file, svc, b.host_port)));
+                details.push(format!("{} \"127.0.0.1:{}:{}\"  {}", g(LOCAL), b.host_port, b.container_port, g(UP)));
+                details.push(format!("{} end its ports line with # {}", g(PUBLIC), EXCEPTION));
+            }
+            _ => run.push(b),
+        }
+    }
+    if !run.is_empty() {
+        let ports = run.iter().map(|b| format!("{}/{}", b.host_port, b.proto)).collect::<Vec<_>>().join(", ");
+        let local = run
+            .iter()
+            .map(|b| {
+                let proto = if b.proto == "tcp" { String::new() } else { format!("/{}", b.proto) };
+                format!("-p 127.0.0.1:{}:{}{}", b.host_port, b.container_port, proto)
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let label = run.iter().map(|b| b.host_port.to_string()).collect::<Vec<_>>().join(",");
+        details.push(g(&format!("started with docker run (no compose file): {}", ports)));
+        details.push(format!("{} recreate it with {}", g(LOCAL), local));
+        details.push(format!("{} recreate it with --label {}={}", g(PUBLIC), EXCEPTION, label));
+    }
+    let finding = if ports.iter().any(|e| e.service.is_some()) && !filtered { sys::fail(msg) } else { sys::warn(msg) };
+    let finding = finding.with_details(details);
+    if offer_bind && ports.iter().any(|e| c.default_bound.contains(&e.binding.host_port)) { finding.with_fix(FIX_BIND) } else { finding }
+}
+
+/// Findings for the ports running containers publish to everyone, shared by `sq linux docker review` and
+/// `sq linux firewall review`: one warning per container (with the compose line to change, or how to mark it public
+/// on purpose), and notes for web ports and ports public on purpose. `local_default`: daemon.json `"ip"` is loopback.
+pub fn exposure_findings(containers: &[Container], docker_user_rules: Option<usize>, local_default: bool) -> Vec<Finding> {
+    let filtered = docker_user_rules.filter(|n| *n > 0);
+    let running: Vec<&Container> = containers.iter().filter(|c| c.running).collect();
+    let mut f = Vec::new();
+    // `--bind local` would also take web ports and ports public on purpose off the internet: offered only without them
+    let bind_safe = !local_default
+        && running
+            .iter()
+            .all(|c| c.exposure().iter().all(|e| !(e.exception || e.web()) || !c.default_bound.contains(&e.binding.host_port)));
+    let (mut web, mut on_purpose) = (Vec::new(), Vec::new());
+    for c in &running {
+        let all = c.exposure();
+        let flagged: Vec<ExposedPort> = all.iter().filter(|e| !e.exception && !e.web()).cloned().collect();
+        let list = |keep: &dyn Fn(&ExposedPort) -> bool| {
+            all.iter().filter(|e| keep(e)).map(|e| port_list(&[&e.binding])).collect::<Vec<_>>().join(" ")
+        };
+        let w = list(&|e| !e.exception && e.web());
+        if !w.is_empty() {
+            web.push(format!("{} {}", c.name, w));
+        }
+        let p = list(&|e| e.exception);
+        if !p.is_empty() {
+            on_purpose.push(format!("{} {}", c.name, p));
+        }
+        if !flagged.is_empty() {
+            f.push(container_exposure(c, &flagged, filtered.is_some(), bind_safe));
+        }
+    }
+    if !web.is_empty() {
+        f.push(sys::info(format!("web ports open to everyone: {}", web.join(", "))));
+    }
+    if !on_purpose.is_empty() {
+        f.push(sys::info(format!("public on purpose ({}): {}", EXCEPTION, on_purpose.join(", "))));
+    }
+    if !running.is_empty() && running.iter().all(|c| c.exposed().is_empty()) {
+        f.push(sys::ok("no container publishes a port on all interfaces"));
+    }
+    if let Some(n) = filtered
+        && running.iter().any(|c| !c.exposed().is_empty())
+    {
+        f.push(sys::info(format!("DOCKER-USER has {} rule(s): check they block the ports above (sq can't evaluate them)", n)));
+    }
+    f
+}
+
 fn review_exposure(s: &DockerState, f: &mut Vec<Finding>) {
-    let filtered = s.docker_user_rules.filter(|n| *n > 0);
     let local_default = s.default_bind().is_some_and(|ip| reach(&ip) == Reach::Local);
     if let Some(list) = &s.containers {
+        f.extend(exposure_findings(list, s.docker_user_rules, local_default));
         let running: Vec<&Container> = list.iter().filter(|c| c.running).collect();
-        let (mut others, mut web, mut others_default) = (Vec::new(), Vec::new(), false);
-        for c in &running {
-            let exposed = c.exposed();
-            let follows_default = exposed.iter().any(|p| c.default_bound.contains(&p.host_port));
-            let (internal, rest): (Vec<&PortBinding>, Vec<&PortBinding>) =
-                exposed.into_iter().partition(|p| internal_service(p.container_port, p.host_port).is_some());
-            if let Some(first) = internal.first() {
-                let what = internal
-                    .iter()
-                    .map(|p| format!("{} ({})", p.host_port, internal_service(p.container_port, p.host_port).unwrap_or("")))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let msg = format!(
-                    "{} publishes {} on all interfaces: Docker bypasses ufw, only a cloud firewall can still block it; \
-                     publish as 127.0.0.1:{}:{}{}",
-                    c.name,
-                    what,
-                    first.host_port,
-                    first.container_port,
-                    c.compose_hint()
-                );
-                let finding = if filtered.is_some() { sys::warn(msg) } else { sys::fail(msg) };
-                f.push(if follows_default && !local_default { finding.with_fix(FIX_BIND) } else { finding });
-            }
-            let (w, o): (Vec<&PortBinding>, Vec<&PortBinding>) = rest.into_iter().partition(|p| WEB_PORTS.contains(&p.host_port));
-            if !w.is_empty() {
-                web.push(format!("{} {}", c.name, port_list(&w)));
-            }
-            if !o.is_empty() {
-                others.push(format!("{} {}", c.name, port_list(&o)));
-                others_default |= o.iter().any(|p| c.default_bound.contains(&p.host_port));
-            }
-        }
-        if !others.is_empty() {
-            let msg = format!(
-                "published on all interfaces, past ufw: {}: publish on 127.0.0.1 what only this host or a reverse proxy uses",
-                others.join(", ")
-            );
-            f.push(if others_default && !local_default { sys::warn(msg).with_fix(FIX_BIND) } else { sys::warn(msg) });
-        }
-        if !web.is_empty() {
-            f.push(sys::info(format!("web ports open to everyone: {}", web.join(", "))));
-        }
-        if !running.is_empty() && running.iter().all(|c| c.exposed().is_empty()) {
-            f.push(sys::ok("no container publishes a port on all interfaces"));
-        }
-        if let Some(n) = filtered
-            && running.iter().any(|c| !c.exposed().is_empty())
-        {
-            f.push(sys::info(format!("DOCKER-USER has {} rule(s): check they block the ports above (sq can't evaluate them)", n)));
-        }
-
         let names = |pred: &dyn Fn(&Container) -> bool| running.iter().filter(|c| pred(c)).map(|c| c.name.clone()).collect::<Vec<_>>();
         let privileged: Vec<String> = running
             .iter()
@@ -1039,6 +1473,26 @@ fn run_update(args: &[String]) {
         } else {
             println!("{} when they restart, these ports become reachable from this host only: {}", color::yellow("⚠"), affected.join(", "));
             println!("  {}", color::gray("publish the ones the internet needs with an address first, e.g. ports: [\"0.0.0.0:443:443\"]"));
+            let keep: Vec<String> = state
+                .containers
+                .iter()
+                .flatten()
+                .filter(|c| c.running)
+                .flat_map(|c| {
+                    c.exposure()
+                        .into_iter()
+                        .filter(|e| (e.exception || e.web()) && c.default_bound.contains(&e.binding.host_port))
+                        .map(|e| format!("{} {}", c.name, e.binding.host_port))
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            if !keep.is_empty() {
+                println!(
+                    "  {} {}",
+                    color::yellow("public on purpose (sq-firewall-exception) or web: publish them as 0.0.0.0:<port>:<port> first:"),
+                    keep.join(", ")
+                );
+            }
         }
     }
     println!();
@@ -1345,16 +1799,14 @@ mod tests {
         s.docker_group = vec!["andy".into(), "bob".into()];
         s.sudo_users = vec!["andy".into()];
         let f = review(&s);
-        let db = f.iter().find(|x| x.message.starts_with("db publishes")).expect("db finding");
+        let db = f.iter().find(|x| x.message.starts_with("container db publishes")).expect("db finding");
         assert_eq!(db.level, sys::Level::Fail);
-        assert!(db.message.contains("5432 (postgres)") && db.message.contains("127.0.0.1:5432:5432"), "{}", db.message);
-        assert!(db.message.contains("compose: /srv/app/compose.yml, service postgres"));
-        assert_eq!(db.fix.as_deref(), Some(FIX_BIND));
-        let fixes = sys::render_findings(&f).join("\n");
-        assert!(!fixes.contains("sq linux docker update &&"), "one update command, not two: {}", fixes);
-
-        let no_limits = review(&state(None, Some(parse_inspect(INSPECT))));
-        assert!(no_limits.iter().all(|x| x.fix.as_deref() != Some(FIX_UPDATE)), "the bind fix covers the log limits too");
+        assert_eq!(db.message, "container db publishes 5432/tcp (postgres) to everyone (Docker's ports aren't filtered by ufw)");
+        let details = db.details.join("\n");
+        assert!(details.contains("/srv/app/compose.yml (service postgres): no ports entry found for 5432"), "{}", details);
+        assert!(details.contains("\"127.0.0.1:5432:5432\"") && details.contains("# sq-firewall-exception"), "{}", details);
+        // caddy's 80 also follows the default address: `--bind local` would take the website offline, so it isn't offered
+        assert_eq!(db.fix, None);
         assert!(f.iter().any(|x| x.level == sys::Level::Info && x.message == "web ports open to everyone: caddy 80 443"));
         assert!(
             f.iter().any(|x| x.level == sys::Level::Info && x.message.starts_with("Docker socket mounted (root on the host): portainer"))
@@ -1364,10 +1816,21 @@ mod tests {
         let group = f.iter().find(|x| x.message.starts_with("docker group members without sudo")).expect("group finding");
         assert!(group.message.ends_with("bob") && group.fix.as_deref().unwrap_or("").contains("gpasswd -d bob docker"));
 
+        // without caddy: the bind fix is offered, and covers the log limits too
+        let no_caddy: Vec<Container> = parse_inspect(INSPECT).into_iter().filter(|c| c.name != "caddy").collect();
+        let f = review(&state(Some(doc.clone()), Some(no_caddy.clone())));
+        let db = f.iter().find(|x| x.message.starts_with("container db publishes")).unwrap();
+        assert_eq!(db.fix.as_deref(), Some(FIX_BIND));
+        let fixes = sys::render_findings(&f).join("\n");
+        assert!(!fixes.contains("sq linux docker update &&"), "one update command, not two: {}", fixes);
+        let no_limits = review(&state(None, Some(no_caddy)));
+        assert!(no_limits.iter().all(|x| x.fix.as_deref() != Some(FIX_UPDATE)), "the bind fix covers the log limits too");
+
         // DOCKER-USER rules: sq can't evaluate them, so a database port is a warning, not a failure
         s.docker_user_rules = Some(2);
         let f = review(&s);
-        assert_eq!(f.iter().find(|x| x.message.starts_with("db publishes")).map(|x| x.level), Some(sys::Level::Warn));
+        assert_eq!(f.iter().find(|x| x.message.starts_with("container db publishes")).map(|x| x.level), Some(sys::Level::Warn));
+        assert!(f.iter().any(|x| x.message.starts_with("DOCKER-USER has 2 rule(s)")));
 
         // daemon.json "ip": 127.0.0.1 → the bind fix is no longer offered
         let mut local = doc.clone();
@@ -1391,6 +1854,114 @@ mod tests {
         let show = render_show(&state(None, Some(parse_inspect(INSPECT))));
         assert!(show.contains("5432 → 5432/tcp") && show.contains("0.0.0.0, ::") && show.contains("(postgres)"));
         assert!(show.contains("all interfaces") && show.contains("portainer (cap_add CAP_SYS_ADMIN, docker socket)"));
+    }
+
+    const COMPOSE: &str = r#"name: app
+services:
+  alist:
+    image: xhofe/alist
+    ports:
+      - 5244:5244 # sq-firewall-exception
+      - "127.0.0.1:5245:5245"
+      - '${WEB_PORT:-8080}:80'   # web ui
+      - "[::]:9000-9001:9000-9001/udp"
+
+      - 53
+      - target: 3000
+        published: "3001"
+        host_ip: 0.0.0.0
+        protocol: tcp  # sq-firewall-exception
+    environment:
+      - A=1:2
+  "db":
+    image: postgres
+    ports: ["5432:5432", "6379:6379"]   # cache too
+  other:
+    image: x
+    command: ["ports:", "- 1:1"]
+volumes:
+  data:
+"#;
+
+    #[test]
+    fn test_compose_ports() {
+        let file = "/srv/app/compose.yml";
+        let e = compose_ports(COMPOSE, file, "alist");
+        let hosts: Vec<Option<(u16, u16)>> = e.iter().map(|p| p.host).collect();
+        assert_eq!(hosts, vec![Some((5244, 5244)), Some((5245, 5245)), Some((8080, 8080)), Some((9000, 9001)), None, Some((3001, 3001))]);
+        assert_eq!((e[0].line, e[0].text.as_str(), e[0].exception), (6, "- 5244:5244 # sq-firewall-exception", true));
+        assert_eq!((e[1].spec.as_str(), e[1].exception), ("127.0.0.1:5245:5245", false));
+        assert_eq!((e[2].spec.as_str(), e[2].container, e[2].line), ("${WEB_PORT:-8080}:80", Some((80, 80)), 8));
+        assert_eq!(e[3].proto, "udp");
+        assert_eq!((e[4].container, e[4].line), (Some((53, 53)), 11));
+        assert!(e[5].long && e[5].exception && e[5].container == Some((3000, 3000)) && e[5].line == 12, "{:?}", e[5]);
+        assert!(e.iter().all(|p| p.file == file));
+
+        let db = compose_ports(COMPOSE, file, "db");
+        assert_eq!(db.len(), 2);
+        assert!(db.iter().all(|p| p.flow && p.line == 20 && !p.exception));
+        assert_eq!((db[1].spec.as_str(), db[1].host), ("6379:6379", Some((6379, 6379))));
+        assert!(compose_ports(COMPOSE, file, "other").is_empty());
+        assert!(compose_ports(COMPOSE, file, "missing").is_empty());
+        assert!(compose_ports("version: '3'\n", file, "alist").is_empty());
+
+        assert_eq!(local_spec("5244:5244"), "127.0.0.1:5244:5244");
+        assert_eq!(local_spec("\"0.0.0.0:80:80/udp\""), "127.0.0.1:80:80/udp");
+        assert_eq!(local_spec("[::]:80:80"), "127.0.0.1:80:80");
+        assert_eq!(local_spec("80"), "127.0.0.1::80");
+        assert_eq!(local_spec("${WEB_PORT:-8080}:80"), "127.0.0.1:${WEB_PORT:-8080}:80");
+        assert_eq!(local_spec("${IP:-0.0.0.0}:${P:-1}:80"), "127.0.0.1:${P:-1}:80");
+        assert_eq!(split_comment(r#"- "a#b" # c"#), (r#"- "a#b" "#, " c"));
+        assert_eq!(split_comment("- 80:80#x"), ("- 80:80#x", ""));
+        assert!(label_covers("5244, 8080", 8080) && label_covers("all", 1) && label_covers("5244/tcp", 5244));
+        assert!(!label_covers("52440", 5244) && !label_covers("", 5244));
+    }
+
+    #[test]
+    fn test_exposure_exceptions() {
+        let bind = |port: u16| PortBinding { host_ip: "0.0.0.0".into(), host_port: port, container_port: port, proto: "tcp".into() };
+        let mut alist = Container {
+            name: "alist".into(),
+            running: true,
+            ports: vec![bind(5244), bind(5245), bind(8080), bind(3001)],
+            default_bound: vec![5244, 5245, 8080, 3001],
+            compose: Some(("/srv/app/compose.yml".into(), "alist".into())),
+            compose_ports: compose_ports(COMPOSE, "/srv/app/compose.yml", "alist"),
+            ..Default::default()
+        };
+        let f = exposure_findings(std::slice::from_ref(&alist), None, false);
+        let w = f.iter().find(|x| x.level == sys::Level::Warn).expect("warning");
+        assert_eq!(w.message, "container alist publishes 5245/tcp, 8080/tcp to everyone (Docker's ports aren't filtered by ufw)");
+        let d = w.details.join("\n");
+        assert!(d.contains("/srv/app/compose.yml line 7:") && d.contains("- \"127.0.0.1:5245:5245\""), "{}", d);
+        assert!(d.contains("line 8:") && d.contains("- \"127.0.0.1:${WEB_PORT:-8080}:80\""), "{}", d);
+        assert!(d.contains("- '${WEB_PORT:-8080}:80'  # sq-firewall-exception: web ui"), "{}", d);
+        assert_eq!(w.fix, None, "--bind local would also close 5244 and 3001, which are public on purpose");
+        assert!(f.iter().any(|x| x.level == sys::Level::Info && x.message == "public on purpose (sq-firewall-exception): alist 5244 3001"));
+
+        // a long-syntax entry, a port without a compose entry
+        alist.compose_ports[5].exception = false;
+        alist.ports.push(bind(7000));
+        let f = exposure_findings(std::slice::from_ref(&alist), None, false);
+        let d = f.iter().find(|x| x.level == sys::Level::Warn).unwrap().details.join("\n");
+        assert!(d.contains("line 12:") && d.contains("add  host_ip: 127.0.0.1  to this entry"), "{}", d);
+        assert!(d.contains("no ports entry found for 7000"), "{}", d);
+
+        // docker run: the label, no compose file
+        let mut web = Container { name: "web".into(), running: true, ports: vec![bind(9000), bind(9001)], ..Default::default() };
+        let f = exposure_findings(std::slice::from_ref(&web), None, false);
+        let w = f.iter().find(|x| x.level == sys::Level::Warn).unwrap();
+        assert_eq!(w.fix.as_deref(), None, "-p with an address: the default bind doesn't apply");
+        let d = w.details.join("\n");
+        assert!(d.contains("started with docker run (no compose file): 9000/tcp, 9001/tcp"), "{}", d);
+        assert!(d.contains("recreate it with -p 127.0.0.1:9000:9000 -p 127.0.0.1:9001:9001"), "{}", d);
+        assert!(d.contains("--label sq-firewall-exception=9000,9001"), "{}", d);
+        web.exception_label = Some("9000,9001".into());
+        let f = exposure_findings(std::slice::from_ref(&web), None, false);
+        assert!(f.iter().all(|x| x.level < sys::Level::Warn), "{:?}", f);
+        web.exception_label = Some("9000".into());
+        let f = exposure_findings(&[web], None, false);
+        assert!(f.iter().any(|x| x.message.starts_with("container web publishes 9001/tcp to")));
     }
 
     #[test]

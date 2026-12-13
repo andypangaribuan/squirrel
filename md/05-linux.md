@@ -16,7 +16,7 @@ Implemented in `src/cli/linux/`. `sq linux` shows, reviews, and updates the conf
 | `memory.rs` | `memory`: RAM, swap, OOM kills, memory pressure; swapfile and `vm.swappiness` (drop-in `sysctl.d/90-sq-memory.conf`) |
 | `disk.rs` | `disk`: filesystem & inode usage, space users, guided cleanup |
 | `journal.rs` | `journal`: systemd-journald disk usage, size limit, cleanup |
-| `docker.rs` | `docker`: container log limits in `/etc/docker/daemon.json`, log truncation, and exposure: ports published past ufw, privileged containers, Docker socket mounts, Docker API on TCP, docker group, default bind address |
+| `docker.rs` | `docker`: container log limits in `/etc/docker/daemon.json`, log truncation, and exposure: ports published past ufw (matched to their compose `ports:` line; `# sq-firewall-exception`), privileged containers, Docker socket mounts, Docker API on TCP, docker group, default bind address |
 
 ---
 
@@ -43,9 +43,9 @@ sq linux <topic> clean           # one-off cleanup (prompts for each step)
 | maintenance | `memory` | show · review · update | RAM available, swap, `vm.swappiness`, OOM kills, memory pressure, largest processes; adds a swapfile |
 | maintenance | `disk` | show · review · clean | Filesystem & inode usage, space users (journal, apt cache, unused packages, logs, core dumps, Docker) |
 | maintenance | `journal` | show · review · update · clean | journald disk usage, `SystemMaxUse`, optional `MaxRetentionSec`, vacuum |
-| maintenance | `docker` | show · review · update · clean | json-file log limits (`max-size` / `max-file`), containers still unlimited, truncating big logs; ports published on all interfaces (they bypass ufw), privileged containers, Docker socket mounts, Docker API on TCP, docker group, default bind (`--bind local`) |
+| maintenance | `docker` | show · review · update · clean | json-file log limits (`max-size` / `max-file`), containers still unlimited, truncating big logs; ports published on all interfaces (they bypass ufw), with the compose line to change or `# sq-firewall-exception` to mark one public on purpose, privileged containers, Docker socket mounts, Docker API on TCP, docker group, default bind (`--bind local`) |
 
-`sq linux review` prints every topic's findings and ends with `summary: 11 topics · 5 ok · 6 need attention (ssh, firewall, …)`. A topic needs attention when it has a `⚠` or `✗`. Topics that don't apply (e.g. Docker not installed) report one `·` line and count as ok.
+`sq linux review` prints every topic's findings and ends with `summary: 11 topics · 5 ok · 6 need attention (ssh, firewall, …)`. A topic needs attention when it has a `⚠` or `✗`. Topics that don't apply (e.g. Docker not installed) report one `·` line and count as ok. A finding that two topics share (Docker's public ports, reviewed by both `firewall` and `docker`) is printed under the first one only. The later topic shows `· 2 more shown under firewall above` and doesn't count them toward its own attention.
 
 ### OS Behavior
 
@@ -183,7 +183,13 @@ Port 2222                            # only when not 22
 - **`ufw show added`** (rules while ufw is inactive): only plain shapes are mapped to `ufw status` form: `allow|limit|deny|reject [in] [on <iface>] [from <addr>|any] [to any] [port <port>|app <name>] [proto P]`, plus the short form `ufw allow 22/tcp`. A source address goes to the From column (`from 10.0.0.0/8 to any port 5432` → `5432` from `10.0.0.0/8`). Anything else (a specific destination address, a source port, `out` rules, …) is kept as raw text and is never counted as open.
 - **Restricted rules** (`… on wg0`, or from a specific address) don't make a port open to everyone. They are shown and reviewed separately.
 
-**`show`:** backend and default policies, ufw rules (with comments), and a table of public listening ports with `allowed` / `allowed on <iface> only` / `blocked` / `exposed`, plus the SSH port and Docker presence.
+**`show`:** backend and default policies, ufw rules (with comments), and a table of public listening ports with `allowed` / `allowed on <iface> only` / `blocked` / `exposed`, plus the SSH port and Docker.
+
+- A port whose process is `docker-proxy` is a port Docker publishes (`-p 5244:5244`). With ufw it shows as `open (Docker, not filtered by ufw)`, never `blocked`.
+  - Docker forwards that traffic to the container with its own iptables rules (nat `PREROUTING` DNAT, then the `FORWARD` chain). ufw's rules sit in `INPUT`, so they never see it, whatever ufw's default policy or rules say.
+  - Only a cloud firewall in front of the server, or rules in the `DOCKER-USER` chain, can still block it.
+- The process column names the container (`docker-proxy (alist)`). A port marked public on purpose (`# sq-firewall-exception`, see [§13](#13-topic-docker-container-logs--exposure)) shows as `open on purpose (# sq-firewall-exception)` in gray.
+- The `docker` row lists those ports: `installed · 5241/tcp, 5244/tcp published to everyone, past ufw (details: …) · open on purpose: 8080/tcp`, or `installed (no ports published to everyone; …)`.
 
 **`review`:**
 - `✗` no host firewall (the note mentions that a cloud firewall may still filter).
@@ -192,8 +198,11 @@ Port 2222                            # only when not 22
 - `·` SSH port allowed only through rules of its own that are restricted, e.g. `from 203.0.113.5` (an admin IP) or `on interface wg0` (a VPN): logins from anywhere else are blocked. That's usually deliberate, so sq only reports it.
 - `⚠` SSH port without any rule of its own, reachable only through a whole-interface rule (`ufw allow in on tailscale0`, `lxdbr0`, `docker0`): every other interface blocks new logins. It may be a VPN-only setup on purpose, or an accidental lockout through a bridge interface.
 - `⚠` ports reachable from the internet when there's no firewall.
-- `·` lines for what's open to everyone and what's `open only on specific interfaces`, `✓` for listeners blocked by ufw, `·` for allowed ports nothing listens on.
-- `⚠` when Docker publishes ports (they bypass ufw through Docker's own iptables rules; `·` when Docker is installed but publishes nothing). The per-container list is in `sq linux docker review`.
+- `·` lines for what's open to everyone and what's `open only on specific interfaces`, `✓` for listeners blocked by ufw, `·` for allowed ports nothing listens on. Docker's ports are left out of these three lines: ufw's rules don't decide them.
+- Ports Docker publishes on all interfaces get the same per-container findings as `sq linux docker review` (see [§13](#13-topic-docker-container-logs--exposure)): `⚠ container alist publishes 5244/tcp to everyone (Docker's ports aren't filtered by ufw)`, with the compose file and line to change, or how to mark the port public on purpose. A `·` line `why ufw doesn't apply to Docker's ports` follows, explaining the iptables path.
+  - When `docker inspect` isn't available (no docker group, no sudo), the review falls back to the `docker-proxy` listeners: `⚠ open to everyone through Docker, past ufw: 5241/tcp, 5244/tcp`, with the general options (publish on `127.0.0.1`, `sq linux docker update --bind local`, `DOCKER-USER` or the cloud firewall, the `# sq-firewall-exception` marker).
+
+  `·` when Docker is installed but publishes nothing on all interfaces.
 
 **`update [--allow <ports>|-] [--ssh allow|limit] [--no-revert] [-y] [--dry-run]`** (ufw only):
 - Refuses when firewalld or an nftables ruleset is already filtering.
@@ -520,9 +529,11 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
   - `⚠` container logs over 1G in total (fix: `sq linux docker clean`), otherwise `·` with the largest log.
   - `·` log sizes sq couldn't read: either `need root` (no sudo without a password prompt), or `log size unknown (file missing?)` with the container names. An unreadable log never counts as 0 B, so the review doesn't report a false all-clear.
   - Exposure (running containers only; a stopped container exposes nothing):
-    - `✗` a database or internal-service port published on all interfaces (`0.0.0.0` / `::`): postgres 5432, mysql 3306, redis 6379, mongodb 27017, elasticsearch 9200, rabbitmq, kafka, etcd, nfs 2049, rpcbind 111, the Docker API 2375, … The container port is checked first, so `15432:5432` is still postgres. The message gives the fix (`publish as 127.0.0.1:5432:5432`) and, from the compose labels, the compose file and service. It's `⚠` instead when the `DOCKER-USER` chain has rules, which sq can't evaluate.
-    - `⚠` other ports on all interfaces, one line: `published on all interfaces, past ufw: api 8081, minio 9000 9001`. `·` web ports 80 / 443. `✓` when no running container publishes on all interfaces.
-    - Fix `sq linux docker update --bind local` when the exposed ports were published without an address (they follow the default bind). That update also asks for the log limits, so the fix line names one command.
+    - One finding per container that publishes ports on all interfaces (`0.0.0.0` / `::`), e.g. `⚠ container alist publishes 5244/tcp to everyone (Docker's ports aren't filtered by ufw)`. Indented lines say where each port is set and what to do (see [Keeping a port private, or public on purpose](#keeping-a-docker-port-private-or-public-on-purpose)).
+      - `✗` when one of its ports is a database or internal service: postgres 5432, mysql 3306, redis 6379, mongodb 27017, elasticsearch 9200, rabbitmq, kafka, etcd, nfs 2049, rpcbind 111, the Docker API 2375, … The container port is checked first, so `15432:5432` is still postgres. It's `⚠` instead when the `DOCKER-USER` chain has rules, which sq can't evaluate (a `·` line then says how many).
+      - `⚠` for any other port.
+    - `·` web ports 80 / 443 (`web ports open to everyone: caddy 80 443`) and ports public on purpose (`public on purpose (sq-firewall-exception): alist 5244`). `✓` when no running container publishes on all interfaces.
+    - Fix `sq linux docker update --bind local` when the flagged ports were published without an address (they follow the default bind). It isn't offered when a web port or a port public on purpose also follows the default bind, because `--bind local` would take it off the internet. That update also asks for the log limits, so the fix line names one command.
     - `⚠` privileged containers, or `cap_add` ALL / SYS_ADMIN.
     - `⚠` the Docker socket mounted in a container that is reachable from the internet (a flaw in it means root on the host); `·` when that container isn't published.
     - `·` host network (its ports follow the host firewall), host PID namespace.
@@ -531,7 +542,7 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
 - **`update [--max-size <size>] [--max-file 1-100] [--bind all|local] [--restart yes|no]`:**
   1. Merges `log-opts.max-size` (written lowercase, e.g. `10m`) and `max-file` (as strings, as dockerd requires) into `daemon.json`. Other keys are kept and the previous file is saved as `daemon.json.sq-bak`.
      - `--bind local` sets `"ip": "127.0.0.1"`; `all` removes it (Docker's default: every interface). Default: the current setting. Ports published without an address then bind to loopback when a container (re)starts: after `systemctl restart docker`, `docker start` rebinds `-p 5432:80` to `127.0.0.1:5432`. Ports published with an address (`"0.0.0.0:443:443"`, `"127.0.0.1:5432:5432"`) keep it.
-     - Before writing, sq lists the running containers whose ports would become reachable from this host only, so you can publish the public ones explicitly first.
+     - Before writing, sq lists the running containers whose ports would become reachable from this host only, so you can publish the public ones explicitly first. Web ports and ports public on purpose among them get their own line: publish them as `0.0.0.0:<port>:<port>` first.
      - A non-loopback address already in `"ip"` was set on purpose: it's kept and not asked.
   2. Validates with `dockerd --validate` (Docker ≥ 23; skipped on older versions). If validation fails, the previous file is restored.
   3. Restarts docker only if you say so (default `no`). Without live-restore, running containers restart with it.
@@ -539,6 +550,42 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
 - **`clean [--larger-than <size>]`:** `truncate -s 0` on every container log bigger than the threshold (default `100M`), then reports the space freed. Logs whose size can't be read are listed as `skipped`; when that's because root reads are unavailable, `clean` stops with an error instead.
 
 ---
+
+
+### Keeping a Docker port private, or public on purpose
+
+Publishing a port on all interfaces (`- 5244:5244`, `-p 5244:5244`) opens it to the internet, past ufw. sq matches each such port to its entry in the compose file (from the `com.docker.compose.project.config_files` and `com.docker.compose.service` labels; root-only files are read with `sudo -n`) and prints the line with both ways out:
+
+```text
+⚠ container alist publishes 5244/tcp to everyone (Docker's ports aren't filtered by ufw)
+    /srv/alist/compose.yml line 6: - 5244:5244
+    keep it on this server → - "127.0.0.1:5244:5244"  then: docker compose up -d
+    public on purpose? silence this warning → - 5244:5244 # sq-firewall-exception
+```
+
+- **Only used on this server** (behind a reverse proxy, or through an SSH tunnel): put `127.0.0.1:` in front, then `docker compose up -d`.
+
+  ```yaml
+  services:
+    alist:
+      ports:
+        - "127.0.0.1:5244:5244"
+  ```
+
+  Long syntax: add `host_ip: 127.0.0.1` to the entry. `docker run`: `-p 127.0.0.1:5244:5244`.
+- **Public on purpose:** end the line with the marker. The warning becomes a `·` note (`public on purpose (sq-firewall-exception): alist 5244`), so it stays visible, and the reason lives next to the port in the repository.
+
+  ```yaml
+      ports:
+        - 5244:5244 # sq-firewall-exception
+        - "8443:443"  # sq-firewall-exception: client API
+  ```
+
+  - A comment already on the line can stay: sq suggests `# sq-firewall-exception: <your comment>`.
+  - Long syntax: the marker can be on any line of the entry. A flow list (`ports: ["80:80", "443:443"]`): the marker on that line covers the whole list.
+  - Containers started with `docker run` have no compose line, so they take a label instead: `--label sq-firewall-exception=5244` (host ports separated by commas, or `all`). A compose service can use the same label under `labels:`.
+- The compose file is scanned line by line, not parsed as YAML, because a YAML parser drops the comments. The scanner finds `services:` → the service → `ports:`, then the block-list entries (with long-syntax continuation lines) or a flow list. It understands `[ip:]host:container[/proto]`, IPv6 `[::]:…`, ranges, and `${VAR:-default}`. A port is matched by host port and protocol (ranges included), or by container port when the entry has no host port. When no entry matches (the file moved, a variable without a default, an override file sq can't read), the details name the compose file and service and give the generic `"127.0.0.1:<port>:<port>"` form.
+- Ports 80 and 443 stay a `·` note without the marker: a public reverse proxy is the usual case.
 
 ## 14. Adding a New Topic
 
@@ -559,7 +606,7 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
 ## 15. Testing
 
 - **Unit tests (any OS):**
-  - **Parsers:** sshd config (first-value-wins, includes, ports, Match), `sshd -T`, `ss`, `ufw status` / `ufw show added`, shadow / passwd / group / sudoers (`%group`, user lists, `google-sudoers`), sysctl files, `apt-get -s` simulations, `apt-config dump`, `df`, `docker system df` (incl. `-v` unique image sizes) / full `docker inspect` JSON / `iptables -S DOCKER-USER`, the journal `cat-config` / disk usage, sshd / sudo journal lines, `who`, `timedatectl` / `chronyc tracking` / `timesync-status`, `/proc/meminfo` / `swaps` / `vmstat` / `pressure`, OOM kill reports (kernel 6.x lines captured from real container and service OOMs, plus a server-wide one) and cgroup paths, and `ps`.
+  - **Parsers:** sshd config (first-value-wins, includes, ports, Match), `sshd -T`, `ss`, `ufw status` / `ufw show added`, shadow / passwd / group / sudoers (`%group`, user lists, `google-sudoers`), sysctl files, `apt-get -s` simulations, `apt-config dump`, `df`, `docker system df` (incl. `-v` unique image sizes) / full `docker inspect` JSON / `iptables -S DOCKER-USER` / compose `ports:` entries (short & long syntax, flow lists, IPv6, ranges, `${VAR:-default}`, the `# sq-firewall-exception` marker), the journal `cat-config` / disk usage, sshd / sudo journal lines, `who`, `timedatectl` / `chronyc tracking` / `timesync-status`, `/proc/meminfo` / `swaps` / `vmstat` / `pressure`, OOM kill reports (kernel 6.x lines captured from real container and service OOMs, plus a server-wide one) and cgroup paths, and `ps`.
   - **Review logic:** findings and fixes for every topic.
   - **Guards and planning:** lockout guards, the port plan, ufw command planning, and Debian release support dates.
   - **Output:** drop-in rendering, `daemon.json` merging (log limits, default bind), the swapfile plan and `/etc/fstab` line, value validation (incl. timezones), dates, and the revert backup scripts.
