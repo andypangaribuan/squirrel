@@ -35,7 +35,7 @@ squirrel/
 │   └── cli/            # Subcommand implementations
 │       ├── mod.rs      # Subcommand module exports
 │       ├── choose.rs   # `sq choose` — fzf selector with `# title` group headers & separators (for .taskfile menus)
-│       ├── menu.rs     # grouped fzf menu engine shared by `sq -i` and `sq choose` (headers, separators, live search)
+│       ├── menu.rs     # grouped fzf menu engine shared by `sq -i` and `sq choose` (headers, separators, live search); `HEIGHT` (~90%) used by every fzf menu
 │       ├── docker.rs   # `sq docker` — formatted `ps` and `images`
 │       ├── git.rs        # `sq git` — interactive picker & workflow shortcuts (`-z`, `-d`, `-s`, `-p`, `-r`, `-b`, `-l`)
 │       ├── git_account.rs # `sq git account`, `sq git clone`, `sq git edit`, `sq git resolve` — encrypted PAT manager & repo auth
@@ -48,7 +48,7 @@ squirrel/
 │       ├── update.rs     # `sq update` — self-update from the latest GitHub release (SHA-256 checked, atomic swap)
 │       ├── y_secret.rs # `sq y-secret` — recursive unencrypted `.secret.yml` scanner & encryptor
 │       ├── kube/       # `sq kube` — pods viewer, YAML template renderer, apply/diff/delete, secret crypto
-│       ├── linux/      # `sq linux` — Linux host / VPS topics: ssh, firewall, users, sysctl, updates, disk, journal, docker
+│       ├── linux/      # `sq linux` — Linux host / VPS topics: ssh, firewall, users, logins, sysctl, updates, time, memory, disk, journal, docker
 │       └── tunnel/     # `sq tunnel` — TUI & background daemon for SSH, GCloud IAP, and Cloud SQL Proxy tunnels
 └── template/           # Default Kubernetes YAML manifest templates (root + `v2r/` Gateway API templates)
 ```
@@ -89,7 +89,7 @@ All build and test commands use the global Devbox `rust-1.100` toolchain (`~/.de
 4. **[04-docker-choose-taskfile.md](./04-docker-choose-taskfile.md)**
    - Reference for `sq docker` (`ps` with compact mode & port deduplication, `images` with `--contains`), `sq choose` (`fzf` selector with `# title` group headers, separators, live search that keeps headers, and direct mode), `sq taskfile` (`#: ` comment parser, `#: space`, `»` secondary notes, `--file`, `--execute`), `sq ls` (tree directory listing with `--d<N>` and `--size`), `sq ssh` (`fzf` grouped SSH host selector), and `sq prereq` (OS-specific prerequisite installer guide).
 5. **[05-linux.md](./05-linux.md)**
-   - Complete specification of `sq linux`: topic-based review & configuration of a Linux host / VPS (Debian / Ubuntu), the overall `sq linux review` summary, prompts with hints and validation, `-y` / `--dry-run` / `--no-sudo` / `--no-revert` flags, sudo handling (one password prompt up front), macOS behavior, the drop-in files sq writes, the **auto-revert timer** that undoes ssh / firewall changes unless a fresh login is confirmed (one update at a time, race-free keep-or-revert), and every topic: `ssh` (sshd drop-in `10-sq.conf`, Include parsing, lockout guards), `firewall` (ufw vs. public listening ports, interface rules, SSH always kept open, Docker bypass), `users` (UID 0, empty passwords, sudo / NOPASSWD, SSH keys), `sysctl` (hardening drop-in), `updates` (security updates, reboot needed, unattended-upgrades, Debian release support, upgrade / clean), `disk` (usage, inodes, space users, guided cleanup), `journal` (journald size limit drop-in, vacuum), and `docker` (json-file log limits in `daemon.json`, log truncation).
+   - Complete specification of `sq linux`: topic-based review & configuration of a Linux host / VPS (Debian / Ubuntu), the overall `sq linux review` summary, prompts with hints and validation, `-y` / `--dry-run` / `--no-sudo` / `--no-revert` flags, sudo handling (one password prompt up front), macOS behavior, the drop-in files sq writes, the **auto-revert timer** that undoes ssh / firewall changes unless a fresh login is confirmed (one update at a time, race-free keep-or-revert), and every topic: `ssh` (sshd drop-in `10-sq.conf`, Include parsing, lockout guards), `firewall` (ufw vs. public listening ports, interface rules, SSH always kept open, Docker bypass), `users` (UID 0, empty passwords, sudo via groups and `%group` rules, Google Cloud's `google-sudoers` not flagged, NOPASSWD, SSH keys), `logins` (SSH logins, failed attempts per connection, sudo use and refusals from the journal; sq's own `SQ_READ=1` reads excluded), `sysctl` (hardening drop-in), `updates` (security updates, reboot needed, unattended-upgrades, Debian release support, upgrade / clean), `time` (chrony / timesyncd sync, timezone, containers), `memory` (RAM, swap, OOM kills, pressure; swapfile and `vm.swappiness` drop-in), `disk` (usage, inodes, space users, guided cleanup), `journal` (journald size limit drop-in, vacuum), and `docker` (json-file log limits in `daemon.json`, log truncation, and exposure: ports published past ufw, privileged containers, Docker socket mounts, Docker API on TCP, docker group, `--bind local`).
 
 ---
 

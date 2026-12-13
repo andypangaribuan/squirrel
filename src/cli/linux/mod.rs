@@ -16,9 +16,12 @@ mod disk;
 mod docker;
 mod firewall;
 mod journal;
+mod logins;
+mod memory;
 mod ssh;
 mod sys;
 mod sysctl;
+mod time;
 mod updates;
 mod users;
 
@@ -60,6 +63,14 @@ const TOPICS: &[Topic] = &[
         run: users::run,
     },
     Topic {
+        name: "logins",
+        group: "security",
+        actions: "show review",
+        about: "SSH logins, failed SSH attempts per address, sudo use & refusals (review only)",
+        review: logins::collect_review,
+        run: logins::run,
+    },
+    Topic {
         name: "sysctl",
         group: "security",
         actions: "show review update",
@@ -74,6 +85,22 @@ const TOPICS: &[Topic] = &[
         about: "pending & security updates, reboot needed, unattended-upgrades",
         review: updates::collect_review,
         run: updates::run,
+    },
+    Topic {
+        name: "time",
+        group: "maintenance",
+        actions: "show review update",
+        about: "clock sync (chrony / timesyncd) & timezone",
+        review: time::collect_review,
+        run: time::run,
+    },
+    Topic {
+        name: "memory",
+        group: "maintenance",
+        actions: "show review update",
+        about: "RAM, swap, OOM kills & pressure; swapfile & vm.swappiness",
+        review: memory::collect_review,
+        run: memory::run,
     },
     Topic {
         name: "disk",
@@ -95,7 +122,7 @@ const TOPICS: &[Topic] = &[
         name: "docker",
         group: "maintenance",
         actions: "show review update clean",
-        about: "container log size limits (daemon.json) & log cleanup",
+        about: "container log limits & cleanup; published ports past ufw, privileged, socket",
         review: docker::collect_review,
         run: docker::run,
     },
@@ -220,6 +247,8 @@ usage: sq linux review [topic ...] [--no-sudo]
   sq linux ssh update
   sq linux firewall update --allow 80/tcp,443/tcp
   sq linux updates upgrade
+  sq linux docker review
+  sq linux memory update --swap 2G
   sq linux disk clean
 
 {options}
@@ -254,7 +283,7 @@ mod tests {
     #[test]
     fn test_topics_registry() {
         let names: Vec<&str> = TOPICS.iter().map(|t| t.name).collect();
-        assert_eq!(names, vec!["ssh", "firewall", "users", "sysctl", "updates", "disk", "journal", "docker"]);
+        assert_eq!(names, vec!["ssh", "firewall", "users", "logins", "sysctl", "updates", "time", "memory", "disk", "journal", "docker"]);
         assert!(TOPICS.iter().all(|t| t.group == "security" || t.group == "maintenance"));
         assert!(TOPICS.iter().all(|t| t.actions.starts_with("show review")));
     }

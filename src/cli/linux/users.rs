@@ -15,7 +15,12 @@ use crate::{color, util};
 use std::collections::BTreeMap;
 
 const CMD: &str = "sq linux users";
-const SUDO_GROUPS: &[&str] = &["sudo", "admin", "wheel"];
+/// Groups that grant sudo on Debian / Ubuntu / RHEL, plus Google Cloud's: the guest agent adds every account
+/// created from project or instance SSH keys to `google-sudoers` and writes `%google-sudoers ALL=(ALL:ALL)
+/// NOPASSWD:ALL` to /etc/sudoers.d/google_sudoers. Counted even when sudoers can't be read (needs root).
+const SUDO_GROUPS: &[&str] = &["sudo", "admin", "wheel", GCP_SUDO_GROUP];
+/// Google Cloud's guest agent manages this group and its NOPASSWD rule: editing it by hand is undone.
+pub const GCP_SUDO_GROUP: &str = "google-sudoers";
 const DEFAULT_AUTHORIZED_KEYS: &str = ".ssh/authorized_keys .ssh/authorized_keys2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,26 +65,28 @@ pub fn parse_shadow(content: &str) -> BTreeMap<String, PwStatus> {
         .collect()
 }
 
-/// Members of the sudo-capable groups (`sudo`, `admin`, `wheel`).
-pub fn parse_sudo_groups(group_content: &str) -> Vec<String> {
-    let mut members = Vec::new();
-    for line in group_content.lines() {
-        let f: Vec<&str> = line.split(':').collect();
-        if f.len() >= 4 && SUDO_GROUPS.contains(&f[0]) {
-            for m in f[3].split(',').map(str::trim).filter(|m| !m.is_empty()) {
-                if !members.iter().any(|x: &String| x == m) {
-                    members.push(m.to_string());
-                }
+/// user → the group that gives it sudo: members (supplementary or primary) of `SUDO_GROUPS` and of the groups
+/// named in sudoers rules (`%group`, `%#gid`). The first matching group wins.
+pub fn sudo_group_members(groups: &[sys::GroupEntry], passwd: &[sys::PasswdEntry], sudoers_groups: &[String]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for g in groups {
+        let named = SUDO_GROUPS.contains(&g.name.as_str())
+            || sudoers_groups.iter().any(|sg| *sg == g.name || sg.strip_prefix('#').is_some_and(|id| id == g.gid.to_string()));
+        if named {
+            for m in g.all_members(passwd) {
+                map.entry(m).or_insert_with(|| g.name.clone());
             }
         }
     }
-    members
+    map
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Sudoers {
     /// Users named directly in a sudoers rule.
     pub users: Vec<String>,
+    /// Groups named in a sudoers rule (`%sudo` → `sudo`, `%#1001` → `#1001`).
+    pub groups: Vec<String>,
     /// (principal, file) of rules with NOPASSWD.
     pub nopasswd: Vec<(String, String)>,
 }
@@ -101,11 +108,20 @@ pub fn parse_sudoers(text: &str) -> Sudoers {
         if first.starts_with("Defaults") || first.ends_with("_Alias") {
             continue;
         }
-        if !first.starts_with('%') && !s.users.iter().any(|u| u == first) {
-            s.users.push(first.to_string());
-        }
-        if t.contains("NOPASSWD") {
-            s.nopasswd.push((first.to_string(), file.clone()));
+        // `User_List Host_List = Cmnd_Spec`: the user list is comma separated (`andy, %ops ALL=…`)
+        let head = t.split('=').next().unwrap_or("").replace(", ", ",").replace(" ,", ",");
+        let principals = head.split_whitespace().next().unwrap_or("");
+        for p in principals.split(',').filter(|p| !p.is_empty() && !p.starts_with('!')) {
+            if let Some(g) = p.strip_prefix('%') {
+                if !s.groups.iter().any(|x| x == g) {
+                    s.groups.push(g.to_string());
+                }
+            } else if !s.users.iter().any(|u| u == p) {
+                s.users.push(p.to_string());
+            }
+            if t.contains("NOPASSWD") {
+                s.nopasswd.push((p.to_string(), file.clone()));
+            }
         }
     }
     s
@@ -117,11 +133,26 @@ fn read_sudoers() -> Option<Sudoers> {
     sys::exec_root_noninteractive(&format!("sh -c {}", util::shell_single_quote(script))).map(|o| parse_sudoers(&o))
 }
 
+/// Non-root accounts with sudo: named in sudoers (when readable) or members of a sudo group.
+pub fn sudo_users() -> Vec<String> {
+    let sudoers = read_sudoers();
+    let passwd = sys::read_passwd();
+    let groups = sudoers.as_ref().map(|s| s.groups.clone()).unwrap_or_default();
+    let mut list: Vec<String> = sudo_group_members(&sys::read_group(), &passwd, &groups).into_keys().collect();
+    for u in sudoers.map(|s| s.users).unwrap_or_default() {
+        if u != "root" && !list.contains(&u) {
+            list.push(u);
+        }
+    }
+    list
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     pub entry: PasswdEntry,
     pub password: PwStatus,
-    pub sudo: bool,
+    /// Where sudo comes from: `root`, `sudoers` (named in a rule) or the group (`sudo`, `google-sudoers`).
+    pub sudo: Option<String>,
     pub keys: Option<usize>,
 }
 
@@ -137,20 +168,27 @@ pub struct UsersState {
 
 pub fn load_state() -> UsersState {
     let shadow = sys::read_file_maybe_root("/etc/shadow").map(|c| parse_shadow(&c));
-    let groups = std::fs::read_to_string("/etc/group").map(|c| parse_sudo_groups(&c)).unwrap_or_default();
     let sudoers = read_sudoers();
+    let passwd = sys::read_passwd();
+    let groups = sudo_group_members(&sys::read_group(), &passwd, &sudoers.as_ref().map(|s| s.groups.clone()).unwrap_or_default());
     let ssh_state = std::path::Path::new("/etc/ssh/sshd_config").exists().then(ssh::load_state);
     let akf = ssh_state.as_ref().map(|s| s.value("authorizedkeysfile")).unwrap_or_else(|| DEFAULT_AUTHORIZED_KEYS.to_string());
     let ssh_root_password_login = ssh_state
         .as_ref()
         .is_some_and(|s| s.installed && s.value("permitrootlogin") == "yes" && s.value("passwordauthentication") == "yes");
 
-    let accounts = sys::read_passwd()
+    let accounts = passwd
         .into_iter()
         .filter(|e| e.has_login_shell() || e.uid == 0)
         .map(|entry| {
             let password = shadow.as_ref().and_then(|m| m.get(&entry.name).copied()).unwrap_or(PwStatus::Unknown);
-            let sudo = entry.uid == 0 || groups.contains(&entry.name) || sudoers.as_ref().is_some_and(|s| s.users.contains(&entry.name));
+            let sudo = if entry.uid == 0 {
+                Some("root".to_string())
+            } else if sudoers.as_ref().is_some_and(|s| s.users.contains(&entry.name)) {
+                Some("sudoers".to_string())
+            } else {
+                groups.get(&entry.name).cloned()
+            };
             let keys = ssh::authorized_keys_count(&entry, &akf);
             Account { entry, password, sudo, keys }
         })
@@ -171,7 +209,11 @@ pub fn render_show(s: &UsersState) -> String {
             vec![
                 a.entry.name.clone(),
                 a.entry.uid.to_string(),
-                if a.sudo { color::cyan("yes") } else { color::gray("-") },
+                match &a.sudo {
+                    Some(via) if via == "root" => color::cyan("yes"),
+                    Some(via) => format!("{} {}", color::cyan("yes"), color::gray(&format!("({})", via))),
+                    None => color::gray("-"),
+                },
                 a.password.label(),
                 a.keys.map(|k| k.to_string()).unwrap_or_else(|| color::gray("?")),
                 color::gray(&a.entry.shell),
@@ -184,7 +226,11 @@ pub fn render_show(s: &UsersState) -> String {
         Some(su) if su.nopasswd.is_empty() => lines.push(sys::row("NOPASSWD sudo", color::gray("none"))),
         Some(su) => {
             for (i, (who, file)) in su.nopasswd.iter().enumerate() {
-                lines.push(sys::row(if i == 0 { "NOPASSWD sudo" } else { "" }, format!("{} {}", who, color::gray(&format!("({})", file)))));
+                let managed = if gcp_managed(who) { color::gray(" managed by Google's guest agent") } else { String::new() };
+                lines.push(sys::row(
+                    if i == 0 { "NOPASSWD sudo" } else { "" },
+                    format!("{} {}{}", who, color::gray(&format!("({})", file)), managed),
+                ));
             }
         }
         None => lines.push(sys::row("NOPASSWD sudo", color::gray("unknown (sudoers needs root)"))),
@@ -193,6 +239,11 @@ pub fn render_show(s: &UsersState) -> String {
         lines.push(sys::row("passwords", color::gray("unknown (/etc/shadow needs root)")));
     }
     lines.join("\n")
+}
+
+/// `%google-sudoers`: Google Cloud's guest agent owns this rule (and rewrites it), so review doesn't flag it.
+fn gcp_managed(principal: &str) -> bool {
+    principal.strip_prefix('%') == Some(GCP_SUDO_GROUP)
 }
 
 pub fn review(s: &UsersState) -> Vec<Finding> {
@@ -226,7 +277,7 @@ pub fn review(s: &UsersState) -> Vec<Finding> {
         _ => {}
     }
 
-    let admins = names(&|a| a.sudo && a.entry.uid != 0);
+    let admins = names(&|a| a.sudo.is_some() && a.entry.uid != 0);
     if admins.is_empty() {
         f.push(
             sys::warn("no non-root sudo user: you administer this server as root")
@@ -238,7 +289,16 @@ pub fn review(s: &UsersState) -> Vec<Finding> {
 
     match &s.sudoers {
         Some(su) => {
-            for (who, file) in &su.nopasswd {
+            let (google, others): (Vec<_>, Vec<_>) = su.nopasswd.iter().partition(|(who, _)| gcp_managed(who));
+            if let Some((who, file)) = google.first() {
+                let members = names(&|a| a.sudo.as_deref() == Some(GCP_SUDO_GROUP));
+                let members = if members.is_empty() { String::new() } else { format!(" ({})", members.join(", ")) };
+                f.push(sys::info(format!(
+                    "NOPASSWD sudo for {}{} comes from Google Cloud's guest agent ({}): not flagged",
+                    who, members, file
+                )));
+            }
+            for (who, file) in others {
                 f.push(
                     sys::warn(format!(
                         "NOPASSWD sudo for {} ({}): whoever holds this account's SSH key gets root without a password",
@@ -310,9 +370,14 @@ info : show & review login accounts, passwords, sudo rights and SSH keys (review
 usage: sq linux users [show|review] [options]
 
 {actions}
-  show      (default) accounts with a login shell: uid, sudo, password state, SSH key count; NOPASSWD rules
+  show      (default) accounts with a login shell: uid, sudo (and the group giving it), password state,
+            SSH key count; NOPASSWD rules
   review    extra UID 0 accounts, empty passwords, root password vs sshd, missing non-root sudo user,
             NOPASSWD sudo rules
+
+note: sudo comes from the sudo / admin / wheel groups, any group named in sudoers (%group), or a rule naming
+      the user. Google Cloud's google-sudoers group and its NOPASSWD rule (/etc/sudoers.d/google_sudoers)
+      are managed by the guest agent: they count as sudo but are not flagged.
 
 {options}
   --no-sudo     never ask for the sudo password (/etc/shadow and sudoers checks are skipped)
@@ -328,11 +393,11 @@ usage: sq linux users [show|review] [options]
 mod tests {
     use super::*;
 
-    fn account(name: &str, uid: u32, password: PwStatus, sudo: bool, keys: Option<usize>) -> Account {
+    fn account(name: &str, uid: u32, password: PwStatus, sudo: Option<&str>, keys: Option<usize>) -> Account {
         Account {
-            entry: PasswdEntry { name: name.into(), uid, home: format!("/home/{}", name), shell: "/bin/bash".into() },
+            entry: PasswdEntry { name: name.into(), uid, gid: uid, home: format!("/home/{}", name), shell: "/bin/bash".into() },
             password,
-            sudo,
+            sudo: sudo.map(String::from),
             keys,
         }
     }
@@ -352,25 +417,66 @@ mod tests {
 
     #[test]
     fn test_parse_sudo_groups_and_sudoers() {
-        assert_eq!(parse_sudo_groups("root:x:0:\nsudo:x:27:andy,bob\nwheel:x:10:andy\nusers:x:100:carl\n"), vec!["andy", "bob"]);
+        let groups = sys::parse_group("root:x:0:\nsudo:x:27:andy,bob\nwheel:x:10:andy\nusers:x:100:carl\nops:x:1500:dave\n");
+        let m = sudo_group_members(&groups, &[], &[]);
+        assert_eq!(m.keys().collect::<Vec<_>>(), vec!["andy", "bob"]);
+        assert_eq!(m["andy"], "sudo");
+        // a group named in sudoers (by name or by gid) grants sudo too
+        assert!(sudo_group_members(&groups, &[], &["ops".into()]).contains_key("dave"));
+        assert!(sudo_group_members(&groups, &[], &["#1500".into()]).contains_key("dave"));
         let su = parse_sudoers(
             "### FILE /etc/sudoers\nDefaults env_reset\nroot ALL=(ALL:ALL) ALL\n%sudo ALL=(ALL:ALL) ALL\n@includedir /etc/sudoers.d\n\
              ### FILE /etc/sudoers.d/90-cloud-init-users\n# Created by cloud-init\ndebian ALL=(ALL) NOPASSWD:ALL\n",
         );
         assert_eq!(su.users, vec!["root", "debian"]);
+        assert_eq!(su.groups, vec!["sudo"]);
         assert_eq!(su.nopasswd, vec![("debian".to_string(), "/etc/sudoers.d/90-cloud-init-users".to_string())]);
+
+        let su = parse_sudoers("### FILE /etc/sudoers.d/ops\nandy, %ops ALL=(ALL) NOPASSWD: ALL\n!bob,carl ALL=(ALL) ALL\n");
+        assert_eq!((su.users.clone(), su.groups.clone()), (vec!["andy".to_string(), "carl".to_string()], vec!["ops".to_string()]));
+        assert_eq!(su.nopasswd.len(), 2);
+    }
+
+    #[test]
+    fn test_google_cloud_sudoers_group() {
+        // GCE: the guest agent puts SSH-key accounts in google-sudoers (no `sudo` group) with a NOPASSWD rule
+        let groups = sys::parse_group("sudo:x:27:\ndocker:x:998:apangaribuan\ngoogle-sudoers:x:1001:apangaribuan\n");
+        let su = parse_sudoers(
+            "### FILE /etc/sudoers\n%sudo ALL=(ALL:ALL) ALL\n### FILE /etc/sudoers.d/google_sudoers\n%google-sudoers ALL=(ALL:ALL) NOPASSWD:ALL\n",
+        );
+        let m = sudo_group_members(&groups, &[], &su.groups);
+        assert_eq!(m.get("apangaribuan").map(String::as_str), Some(GCP_SUDO_GROUP));
+        // google-sudoers counts even when sudoers can't be read (no root)
+        assert!(sudo_group_members(&groups, &[], &[]).contains_key("apangaribuan"));
+
+        let s = UsersState {
+            accounts: vec![
+                account("root", 0, PwStatus::Locked, Some("root"), Some(0)),
+                account("apangaribuan", 1000, PwStatus::Locked, Some(GCP_SUDO_GROUP), Some(2)),
+            ],
+            shadow_readable: true,
+            sudoers: Some(su),
+            ssh_root_password_login: false,
+        };
+        let f = review(&s);
+        assert_eq!(sys::worst_level(&f), sys::Level::Info, "{:?}", f);
+        assert!(f.iter().any(|x| x.message == "sudo users: apangaribuan"));
+        assert!(f.iter().any(|x| x.level == sys::Level::Info && x.message.contains("%google-sudoers (apangaribuan) comes from Google")));
+        assert!(!sys::render_findings(&f).join("\n").contains("visudo"));
+        let show = render_show(&s);
+        assert!(show.contains("google-sudoers") && show.contains("managed by Google"));
     }
 
     #[test]
     fn test_review_findings() {
         let s = UsersState {
             accounts: vec![
-                account("root", 0, PwStatus::Usable, true, Some(1)),
-                account("toor", 0, PwStatus::Locked, true, Some(0)),
-                account("bob", 1001, PwStatus::Empty, false, Some(0)),
+                account("root", 0, PwStatus::Usable, Some("root"), Some(1)),
+                account("toor", 0, PwStatus::Locked, Some("root"), Some(0)),
+                account("bob", 1001, PwStatus::Empty, None, Some(0)),
             ],
             shadow_readable: true,
-            sudoers: Some(Sudoers { users: vec![], nopasswd: vec![("debian".into(), "/etc/sudoers.d/90-cloud-init-users".into())] }),
+            sudoers: Some(Sudoers { nopasswd: vec![("debian".into(), "/etc/sudoers.d/90-cloud-init-users".into())], ..Default::default() }),
             ssh_root_password_login: true,
         };
         let f = review(&s);
@@ -386,7 +492,10 @@ mod tests {
     #[test]
     fn test_review_clean_host() {
         let s = UsersState {
-            accounts: vec![account("root", 0, PwStatus::Locked, true, Some(0)), account("andy", 1000, PwStatus::Usable, true, Some(2))],
+            accounts: vec![
+                account("root", 0, PwStatus::Locked, Some("root"), Some(0)),
+                account("andy", 1000, PwStatus::Usable, Some("sudo"), Some(2)),
+            ],
             shadow_readable: true,
             sudoers: Some(Sudoers::default()),
             ssh_root_password_login: false,

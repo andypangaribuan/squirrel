@@ -692,8 +692,8 @@ pub fn review(s: &FwState) -> Vec<Finding> {
     }
 
     if s.docker {
-        let msg =
-            "Docker publishes ports (-p) through its own iptables rules, bypassing ufw: publish on 127.0.0.1 or filter in DOCKER-USER";
+        let msg = "Docker publishes ports (-p) through its own iptables rules, bypassing ufw: publish on 127.0.0.1 or filter in \
+                   DOCKER-USER (per container: sq linux docker review)";
         if s.docker_published() { f.push(sys::warn(msg)) } else { f.push(sys::info(format!("Docker installed: {}", msg))) }
     }
     f

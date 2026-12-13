@@ -11,7 +11,7 @@ mod cli;
 mod color;
 mod util;
 
-const VERSION: &str = "2.1.23";
+const VERSION: &str = "2.1.24";
 
 const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ("git", &[("git", "interactive git workflow (-z/-d/-s/-p/-r/-b/-l) & encrypted PAT manager")]),

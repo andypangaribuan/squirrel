@@ -78,7 +78,7 @@ pub fn select_ssh_host(prompt: &str) -> Option<String> {
         .arg("--disabled")
         .arg("--no-sort")
         .arg("--layout=reverse")
-        .arg("--height=~80%")
+        .arg(format!("--height={}", crate::cli::menu::HEIGHT))
         .arg("--highlight-line")
         .arg(format!("--prompt={}", prompt))
         .arg("--delimiter=\t")

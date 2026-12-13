@@ -5,15 +5,18 @@ Implemented in `src/cli/linux/`. `sq linux` shows, reviews, and updates the conf
 | Module | Responsibility |
 | :--- | :--- |
 | `mod.rs` | Argument routing, help text, the topic registry (`TOPICS`: name, group, actions, description, review collector, runner), and the overall `sq linux review` summary |
-| `sys.rs` | Shared host helpers: `/etc/os-release` detection, binary lookup incl. `/usr/sbin` (not in a normal user's PATH on Debian), `sudo` execution, read-only root access for show/review (`--no-sudo`), root-owned file writes, file backups, the **auto-revert timer** (`guarded_apply`), action-flag parsing, prompts with hints, value validation (size, timespan, choice, number, port, `HH:MM`, port lists, key lists), dates, and review findings (`✓` / `·` / `⚠` / `✗`) |
+| `sys.rs` | Shared host helpers: `/etc/os-release` detection, binary lookup incl. `/usr/sbin` (not in a normal user's PATH on Debian), `/etc/passwd` / `/etc/group` parsing, `sudo` execution, read-only root access for show/review (`--no-sudo`, tagged `sudo -n env SQ_READ=1`), journal reading (`read_journal`), root-owned file writes, file backups, the **auto-revert timer** (`guarded_apply`), action-flag parsing, prompts with hints, value validation (size, timespan, choice, number, port, `HH:MM`, port lists, key lists, timezone), dates, and review findings (`✓` / `·` / `⚠` / `✗`) |
 | `ssh.rs` | `ssh`: sshd login settings (drop-in `sshd_config.d/10-sq.conf`) |
 | `firewall.rs` | `firewall`: ufw rules vs. public listening ports |
-| `users.rs` | `users`: accounts, passwords, sudo rights, SSH keys (review only) |
+| `users.rs` | `users`: accounts, passwords, sudo rights (incl. `%group` rules and Google Cloud's `google-sudoers`), SSH keys (review only) |
+| `logins.rs` | `logins`: SSH logins, failed SSH attempts per address, sudo use and refusals, from the journal (review only) |
 | `sysctl.rs` | `sysctl`: kernel / network hardening (drop-in `sysctl.d/90-sq-hardening.conf`) |
 | `updates.rs` | `updates`: pending & security updates, reboot needed, unattended-upgrades, apt cleanup |
+| `time.rs` | `time`: clock sync (chrony / systemd-timesyncd) and timezone |
+| `memory.rs` | `memory`: RAM, swap, OOM kills, memory pressure; swapfile and `vm.swappiness` (drop-in `sysctl.d/90-sq-memory.conf`) |
 | `disk.rs` | `disk`: filesystem & inode usage, space users, guided cleanup |
 | `journal.rs` | `journal`: systemd-journald disk usage, size limit, cleanup |
-| `docker.rs` | `docker`: container log limits in `/etc/docker/daemon.json`, log truncation |
+| `docker.rs` | `docker`: container log limits in `/etc/docker/daemon.json`, log truncation, and exposure: ports published past ufw, privileged containers, Docker socket mounts, Docker API on TCP, docker group, default bind address |
 
 ---
 
@@ -32,14 +35,17 @@ sq linux <topic> clean           # one-off cleanup (prompts for each step)
 | :--- | :--- | :--- | :--- |
 | security | `ssh` | show · review · update | Password & root login, keyboard-interactive, MaxAuthTries, X11, port. Auto-revert. |
 | security | `firewall` | show · review · update | ufw: default deny incoming, SSH always open, the ports you list. Auto-revert. |
-| security | `users` | show · review | Extra UID 0 accounts, empty passwords, root password vs. sshd, no non-root sudo user, NOPASSWD rules |
+| security | `users` | show · review | Extra UID 0 accounts, empty passwords, root password vs. sshd, no non-root sudo user, NOPASSWD rules (Google Cloud's `google-sudoers` rule is not flagged) |
+| security | `logins` | show · review | SSH logins per user and address, password logins, failed SSH attempts per address, sudo use and refusals, who is logged in |
 | security | `sysctl` | show · review · update | 19 kernel / network hardening settings (never `ip_forward` / `rp_filter`) |
 | maintenance | `updates` | show · review · update · upgrade · clean | Pending security updates, stale package lists, reboot needed, unattended-upgrades, Debian release support |
+| maintenance | `time` | show · review · update | Clock sync service and server, synchronized, several services at once, hardware clock in local time, timezone |
+| maintenance | `memory` | show · review · update | RAM available, swap, `vm.swappiness`, OOM kills, memory pressure, largest processes; adds a swapfile |
 | maintenance | `disk` | show · review · clean | Filesystem & inode usage, space users (journal, apt cache, unused packages, logs, core dumps, Docker) |
 | maintenance | `journal` | show · review · update · clean | journald disk usage, `SystemMaxUse`, optional `MaxRetentionSec`, vacuum |
-| maintenance | `docker` | show · review · update · clean | json-file log limits (`max-size` / `max-file`), containers still unlimited, truncating big logs |
+| maintenance | `docker` | show · review · update · clean | json-file log limits (`max-size` / `max-file`), containers still unlimited, truncating big logs; ports published on all interfaces (they bypass ufw), privileged containers, Docker socket mounts, Docker API on TCP, docker group, default bind (`--bind local`) |
 
-`sq linux review` prints every topic's findings and ends with `summary: 8 topics · 3 ok · 5 need attention (ssh, firewall, …)`. A topic needs attention when it has a `⚠` or `✗`. Topics that don't apply (e.g. Docker not installed) report one `·` line and count as ok.
+`sq linux review` prints every topic's findings and ends with `summary: 11 topics · 5 ok · 6 need attention (ssh, firewall, …)`. A topic needs attention when it has a `⚠` or `✗`. Topics that don't apply (e.g. Docker not installed) report one `·` line and count as ok.
 
 ### OS Behavior
 
@@ -47,7 +53,7 @@ sq linux <topic> clean           # one-off cleanup (prompts for each step)
 - **macOS / other OSes:** `show`, `review`, and `sq linux review` exit with `this command manages a Linux host`. `update` and `clean` accept `--dry-run`, which skips host detection and previews the prompts and the file/commands with default values.
 - **Privileges:** `sq` runs as your normal user and calls `sudo` only for the commands that need it (no prefix when already root).
   - `update` / `clean` run `sudo -v` once before making changes, so the password prompt never appears in the middle of the output.
-  - `show` / `review`: several checks need root (`sshd -T`, `ufw status`, `/etc/shadow`, sudoers, other users' `authorized_keys`, `docker` without the docker group). When sudo needs a password and stdin is a terminal, they ask for it **once** up front, then use `sudo -n`. `--no-sudo` never calls sudo; root-only checks are then reported as skipped (`·`), and the summary header says `without root: some checks skipped`. Without a terminal (cron), they never prompt.
+  - `show` / `review`: several checks need root (`sshd -T`, `ufw status`, `/etc/shadow`, sudoers, other users' `authorized_keys`, `docker` without the docker group). The journal (for `logins` and OOM kills) needs root too, or membership in `adm` / `systemd-journal`. When sudo needs a password and stdin is a terminal, they ask for it **once** up front, then use `sudo -n`. These read-only commands run as `sudo -n env SQ_READ=1 <cmd>`: sudo logs that prefix, so an audit trail (and `sq linux logins`) can tell sq's own checks from commands people ran. `--no-sudo` never calls sudo; root-only checks are then reported as skipped (`·`), and the summary header says `without root: some checks skipped`. Without a terminal (cron), they never prompt.
 
 ---
 
@@ -66,6 +72,7 @@ PasswordAuthentication: allow logging in with a password (no = SSH keys only)
   - **Times** need a number plus a systemd unit (`s`, `min`, `h`, `d`, `w`, `month`, `y`; `1w 2d` works); a bare `7` would mean 7 seconds.
   - **Choices** (`yes`/`no`, `prohibit-password`/`no`/…) are case-insensitive. **Numbers** have a range (MaxAuthTries 1–10). **Ports** are 1–65535. **Clock times** are `HH:MM` (`4:00` → `04:00`).
   - **Port lists** are comma-separated `port/proto` (`22/tcp, 80/tcp, 51820/udp`; ranges need a protocol: `6000:6007/tcp`). **Key lists** must name known keys.
+  - **Timezones** must name a zone file under `/usr/share/zoneinfo` (`UTC`, `Asia/Jakarta`); `..` and absolute paths are refused.
 - **Defaults:** recommended values, or the value sq's own drop-in already sets, so re-running `update` keeps your earlier choices.
 - **`-`** means "leave unset / none" for optional values, or "skip this step".
 - **Ctrl+D** cancels with `cancelled: nothing changed`.
@@ -89,7 +96,9 @@ sq never edits a distribution's main config file when a drop-in directory exists
 | `sysctl` | `/etc/sysctl.d/90-sq-hardening.conf` | Later files win; a later file that overrides it is reported |
 | `updates` | `/etc/apt/apt.conf.d/52sq-auto-upgrades` | Read after `20auto-upgrades` and `50unattended-upgrades` |
 | `journal` | `/etc/systemd/journald.conf.d/90-sq.conf` | |
-| `docker` | `/etc/docker/daemon.json` (merged) | No drop-in dir exists: other keys are kept, the old file is copied to `daemon.json.sq-bak` |
+| `docker` | `/etc/docker/daemon.json` (merged: `log-opts`, `ip`) | No drop-in dir exists: other keys are kept, the old file is copied to `daemon.json.sq-bak` |
+| `memory` | `/etc/sysctl.d/90-sq-memory.conf` (`vm.swappiness`); `/swapfile` and its `/etc/fstab` line | `/etc/fstab` is copied to `fstab.sq-bak` before the line is appended |
+| `time` | none (`timedatectl`, `systemctl`) | |
 | `firewall` | ufw's own rule files (via `ufw` commands) | Backed up for the auto-revert |
 
 ### Lockout safety: the auto-revert timer (`ssh`, `firewall`)
@@ -184,7 +193,7 @@ Port 2222                            # only when not 22
 - `⚠` SSH port without any rule of its own, reachable only through a whole-interface rule (`ufw allow in on tailscale0`, `lxdbr0`, `docker0`): every other interface blocks new logins. It may be a VPN-only setup on purpose, or an accidental lockout through a bridge interface.
 - `⚠` ports reachable from the internet when there's no firewall.
 - `·` lines for what's open to everyone and what's `open only on specific interfaces`, `✓` for listeners blocked by ufw, `·` for allowed ports nothing listens on.
-- `⚠` when Docker publishes ports (they bypass ufw through Docker's own iptables rules; `·` when Docker is installed but publishes nothing).
+- `⚠` when Docker publishes ports (they bypass ufw through Docker's own iptables rules; `·` when Docker is installed but publishes nothing). The per-container list is in `sq linux docker review`.
 
 **`update [--allow <ports>|-] [--ssh allow|limit] [--no-revert] [-y] [--dry-run]`** (ufw only):
 - Refuses when firewalld or an nftables ruleset is already filtering.
@@ -207,20 +216,55 @@ Port 2222                            # only when not 22
 
 ## 5. Topic: `users` (review only)
 
-Accounts with a login shell (plus every UID 0 account). For each: uid, sudo rights (member of `sudo` / `admin` / `wheel`, or named in sudoers), password state from `/etc/shadow` (`set`, `locked` for `!`/`*`, `EMPTY`), and authorized key count. sudoers are read from `/etc/sudoers` and `/etc/sudoers.d/*`, skipping names that sudo itself ignores (containing `.` or ending in `~`).
+Accounts with a login shell (plus every UID 0 account). For each: uid, sudo rights and where they come from, password state from `/etc/shadow` (`set`, `locked` for `!`/`*`, `EMPTY`), and authorized key count. sudoers are read from `/etc/sudoers` and `/etc/sudoers.d/*`, skipping names that sudo itself ignores (containing `.` or ending in `~`).
+
+**Who has sudo.** The `sudo` column shows the source, e.g. `yes (sudo)`, `yes (google-sudoers)`, `yes (sudoers)`:
+- members of `sudo`, `admin`, `wheel`, or `google-sudoers`: supplementary members from `/etc/group`, plus the users whose primary group it is;
+- members of any group named in a sudoers rule (`%ops ALL=…`, or by gid `%#1500 ALL=…`);
+- users named in a rule (`sudoers`). The user list is comma separated (`andy, %ops ALL=…`); negations (`!bob`) are skipped.
+
+Without root, sudoers can't be read and only the four groups count.
+
+**Google Cloud.** The guest agent creates an account for every SSH key in the project or instance metadata, adds it to `google-sudoers`, and writes `%google-sudoers ALL=(ALL:ALL) NOPASSWD:ALL` to `/etc/sudoers.d/google_sudoers`. It rewrites that file, so editing it by hand is pointless. sq counts those accounts as sudo users and reports the rule as `·` (`NOPASSWD sudo for %google-sudoers (<members>) comes from Google Cloud's guest agent: not flagged`) instead of a NOPASSWD warning; `show` marks it `managed by Google's guest agent`.
 
 | Check | Result |
 | :--- | :--- |
 | Other accounts with UID 0 | `✗` |
 | Empty password | `✗`, fix: `sudo passwd -l <user>` |
 | Root has a password and sshd allows root password login | `✗`, fix: `sq linux ssh update` (`·` if sshd doesn't allow it; `✓` when locked) |
-| No non-root sudo user | `⚠`, fix: `sudo adduser NAME && sudo usermod -aG sudo NAME` |
-| NOPASSWD sudo rule (common on cloud images: `90-cloud-init-users`) | `⚠` (whoever holds that account's SSH key gets root), fix: `sudo visudo -f <file>` |
+| No non-root sudo user | `⚠`, fix: `sudo adduser NAME && sudo usermod -aG sudo NAME` (`✓ sudo users: …` otherwise) |
+| NOPASSWD sudo rule (common on cloud images: `90-cloud-init-users`) | `⚠` (whoever holds that account's SSH key gets root), fix: `sudo visudo -f <file>`. `%google-sudoers` is `·` |
 | Login shell but no password and no key | `·` |
 
 ---
 
-## 6. Topic: `sysctl` (kernel & network hardening)
+## 6. Topic: `logins` (review only)
+
+Reads the journal: `journalctl -o short-iso --since=-<days>d -t sshd -t sshd-session -t sudo` (OpenSSH 9.8+ logs connections as `sshd-session`). Root gives the full view. Without root (or with `--no-sudo`), members of `adm` / `systemd-journal` still see everything; anyone else gets a partial view, which the review notes. `--days <1-365>` sets the window (default 7).
+
+- **SSH logins:** `Accepted <method> for <user> from <address> port <port>`, grouped by user, address, and method, with a count and the last time.
+- **Failed attempts:** one attempt is one connection (address + source port) with an authentication failure that never logged in: `Failed …`, `Invalid user …`, `Connection closed by authenticating|invalid user …`, `Disconnected from …`, `maximum authentication attempts exceeded`. OpenSSH logs several lines per connection, so counting lines would inflate the numbers. A mistyped password followed by a login on the same connection isn't a failure.
+- **sudo:** commands per user (`user : TTY=… ; COMMAND=…`) and refusals: `incorrect password`, `not in sudoers`, `command not allowed`. `a password is required` (`sudo -n` without cached credentials) isn't a refusal, and sq's own read-only checks (`COMMAND=/usr/bin/env SQ_READ=1 …`) aren't counted as use. `pam_unix` lines are ignored.
+- **Logged in now:** `who`.
+
+**`show`:** logged in now; a table of SSH logins (user, from, method, count, last); failed attempts per address (the 10 busiest, with the accounts tried and the last time); sudo per user (commands, refusals, last).
+
+**`review`:**
+
+| Check | Result |
+| :--- | :--- |
+| SSH logins per user (count, addresses, last) | `·` (`no SSH logins in the last 7d` when none) |
+| Password or keyboard-interactive login accepted | `⚠`, fix: `sq linux ssh update` |
+| root logged in over SSH | `·` |
+| No failed attempts | `✓` (`· … visible` in a partial view) |
+| Failed attempts with key-only login | `·` with the top 3 addresses: harmless |
+| Failed attempts while sshd accepts passwords | `⚠` (password guessing), fix: `sq linux ssh update` |
+| sudo refused: not in sudoers / command not allowed | `⚠` |
+| sudo wrong password, sudo use per user, logged in now | `·` |
+
+---
+
+## 7. Topic: `sysctl` (kernel & network hardening)
 
 Recommended set (19 keys):
 - `tcp_syncookies=1`
@@ -238,7 +282,7 @@ Recommended set (19 keys):
 
 ---
 
-## 7. Topic: `updates`
+## 8. Topic: `updates`
 
 - **`show`:**
   - Pending updates: `apt-get -s upgrade --with-new-pkgs` on the cached lists, no root needed. A package is "security" when its origin contains `-security`. Packages kept back are listed too.
@@ -266,7 +310,54 @@ Recommended set (19 keys):
 
 ---
 
-## 8. Topic: `disk`
+## 9. Topic: `time` (clock sync & timezone)
+
+TLS certificates, TOTP codes, log timestamps, and cron depend on a correct clock. Debian runs systemd-timesyncd (most images) or chrony (cloud images; Google Cloud syncs from the metadata server).
+
+- **`show`:** local time, timezone, and hardware clock from `timedatectl show`; the running sync service (chrony, systemd-timesyncd, ntpsec, ntp, openntpd); its server and offset (`chronyc -n tracking` or `timedatectl timesync-status`); synchronized (`NTPSynchronized`).
+- **`review`:**
+  - `✗` no sync service runs, fix: `sq linux time update`.
+  - `✓` `clock synchronized by <service> from <server>`, or `⚠` a service runs but the clock isn't synchronized (outgoing UDP 123 blocked, or just booted).
+  - `⚠` several sync services at once, fix: `sudo systemctl disable --now <the others>` (chrony is kept first).
+  - `⚠` hardware clock in local time, fix: `sudo timedatectl set-local-rtc 0`.
+  - `·` the timezone.
+  - **Containers** (`systemd-detect-virt --container`: docker, lxc, openvz): the host keeps the clock and sync services don't run there, so a missing sync service is `·` and `update` leaves sync alone.
+- **`update [--timezone <tz>] [--sync yes|no]`:**
+  - `timedatectl set-timezone <tz>` when it changes (default: the current timezone).
+  - When no sync service runs (`--sync`, default `yes`): `systemctl enable --now chrony` if chrony is installed, otherwise `timedatectl set-ntp true` with systemd-timesyncd, which is installed first when missing.
+  - `timedatectl set-local-rtc 0` when the hardware clock is in local time.
+  - A running chrony / timesyncd is kept as it is.
+
+---
+
+## 10. Topic: `memory` (RAM, swap & OOM kills)
+
+Without swap, a server that runs out of memory has the kernel kill a process at once, often the database. A small swapfile with a low `vm.swappiness` is a safety net: idle pages move out, and a spike slows things down instead of killing a process.
+
+- **`show`:** RAM total and available (`/proc/meminfo`), swap devices (`/proc/swaps`), `vm.swappiness`, OOM kills since boot (`/proc/vmstat` `oom_kill`) and in the last 7 days (kernel journal: `Killed process N (name)`, which includes containers hitting their Docker memory limit), memory pressure (`/proc/pressure/memory`, `some avg300`), and the 5 largest processes by resident memory, summed per name.
+- **`review`:**
+
+  | Check | Result |
+  | :--- | :--- |
+  | Available memory under 10% | `⚠` (`✓ memory: … available` otherwise) |
+  | No swap, RAM up to 8G | `⚠`, fix: `sq linux memory update` (`·` with more RAM) |
+  | Swap more than half used | `⚠` |
+  | `vm.swappiness` (with swap) | `·`, suggesting 10 when it's above 30 |
+  | OOM kills in 7 days (since boot without the journal) | `⚠` with the process names and the last time; `✓` none |
+  | Memory pressure | `⚠` from 10% of the last 5 minutes, `·` from 1% |
+
+- **`update [--swap <size>|-] [--swappiness 0-100]`:**
+  - **Swapfile,** only when no swap is on (default `2G`; `-` skips):
+    1. `fallocate` on ext4, `dd` on other filesystems (XFS and older kernels reject fallocated swapfiles).
+    2. `chmod 600`, `mkswap`, `swapon`.
+    3. `/swapfile none swap sw 0 0` appended to `/etc/fstab` (copy: `fstab.sq-bak`) unless the line is there.
+
+    An existing `/swapfile` that isn't in use is only enabled. Refused on btrfs / zfs (a swapfile there needs special setup) and when it would leave less than 1G free on `/`.
+  - **`vm.swappiness`,** asked when swap is or will be on (default 10, or the drop-in's value): written to `/etc/sysctl.d/90-sq-memory.conf` and applied with `sysctl -w`.
+
+---
+
+## 11. Topic: `disk`
 
 - **`show`:**
   - Real filesystems from `df -PTk` / `df -Pi`, with size, used, free, use%, and inode use%.
@@ -293,7 +384,7 @@ Recommended set (19 keys):
 
 ---
 
-## 9. Topic: `journal` (systemd-journald)
+## 12. Topic: `journal` (systemd-journald)
 
 The journal can grow to 10% of the filesystem (capped at 4G) by default. This topic replaces the manual workflow (`sudo journalctl --disk-usage`, `--rotate`, `--vacuum-size`, `--vacuum-time`, and editing `/etc/systemd/journald.conf` with `nano`).
 
@@ -360,11 +451,14 @@ Fixes are deduplicated and joined into one line, e.g. `fix: sq linux journal upd
 
 ---
 
-## 10. Topic: `docker` (container logs)
+## 13. Topic: `docker` (container logs & exposure)
 
-Docker's default `json-file` driver keeps every log line forever, which is a classic way to fill a VPS disk.
+Docker's default `json-file` driver keeps every log line forever, which is a classic way to fill a VPS disk. Docker also publishes ports (`-p 5432:5432`) through its own iptables rules, ahead of ufw: a port published on all interfaces is open to the internet whatever ufw says, unless a cloud firewall blocks it.
 
-- **`show`:** service state, `daemon.json` path (or defaults), log driver, `max-size`, `max-file`, and per container: driver, max-size (from `docker inspect`), and log size. The docker CLI is used directly when you're in the docker group, otherwise via `sudo -n`.
+- **`show`:**
+  - Logs: service state, `daemon.json` path (or defaults), log driver, `max-size`, `max-file`, and per container: driver, max-size, and log size.
+  - Exposure: the default bind (daemon.json `"ip"`; unset = all interfaces), the Docker API (unix socket, or its TCP addresses), docker group members, the number of `DOCKER-USER` rules, a table of published ports per running container (`host → container/proto`, addresses, reachable by `everyone` / `this host` / `this address`, with the service for database ports), and host access (privileged, `cap_add`, Docker socket, host network / PID).
+  - Container details come from `docker inspect` (full JSON). The docker CLI is used directly when you're in the docker group, otherwise via `sudo -n`.
 - **`review`:**
   - Log driver and limits:
     - `✗` json-file without `max-size`, fix: `sq linux docker update`.
@@ -373,8 +467,20 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
   - `⚠` containers created **before** the limit still log without one. Recreate them, e.g. `docker compose up -d --force-recreate`.
   - `⚠` container logs over 1G in total (fix: `sq linux docker clean`), otherwise `·` with the largest log.
   - `·` log sizes sq couldn't read: either `need root` (no sudo without a password prompt), or `log size unknown (file missing?)` with the container names. An unreadable log never counts as 0 B, so the review doesn't report a false all-clear.
-- **`update [--max-size <size>] [--max-file 1-100] [--restart yes|no]`:**
+  - Exposure (running containers only; a stopped container exposes nothing):
+    - `✗` a database or internal-service port published on all interfaces (`0.0.0.0` / `::`): postgres 5432, mysql 3306, redis 6379, mongodb 27017, elasticsearch 9200, rabbitmq, kafka, etcd, nfs 2049, rpcbind 111, the Docker API 2375, … The container port is checked first, so `15432:5432` is still postgres. The message gives the fix (`publish as 127.0.0.1:5432:5432`) and, from the compose labels, the compose file and service. It's `⚠` instead when the `DOCKER-USER` chain has rules, which sq can't evaluate.
+    - `⚠` other ports on all interfaces, one line: `published on all interfaces, past ufw: api 8081, minio 9000 9001`. `·` web ports 80 / 443. `✓` when no running container publishes on all interfaces.
+    - Fix `sq linux docker update --bind local` when the exposed ports were published without an address (they follow the default bind). That update also asks for the log limits, so the fix line names one command.
+    - `⚠` privileged containers, or `cap_add` ALL / SYS_ADMIN.
+    - `⚠` the Docker socket mounted in a container that is reachable from the internet (a flaw in it means root on the host); `·` when that container isn't published.
+    - `·` host network (its ports follow the host firewall), host PID namespace.
+    - `✗` Docker API on TCP without TLS (daemon.json `hosts` with `tcp://…`, or a `dockerd` TCP listener); `⚠` with `tlsverify`; `·` on loopback.
+    - `·` docker group members (root without a password); `⚠` members who aren't sudo users, fix: `sudo gpasswd -d <user> docker`.
+- **`update [--max-size <size>] [--max-file 1-100] [--bind all|local] [--restart yes|no]`:**
   1. Merges `log-opts.max-size` (written lowercase, e.g. `10m`) and `max-file` (as strings, as dockerd requires) into `daemon.json`. Other keys are kept and the previous file is saved as `daemon.json.sq-bak`.
+     - `--bind local` sets `"ip": "127.0.0.1"`; `all` removes it (Docker's default: every interface). Default: the current setting. Ports published without an address then bind to loopback when a container (re)starts: after `systemctl restart docker`, `docker start` rebinds `-p 5432:80` to `127.0.0.1:5432`. Ports published with an address (`"0.0.0.0:443:443"`, `"127.0.0.1:5432:5432"`) keep it.
+     - Before writing, sq lists the running containers whose ports would become reachable from this host only, so you can publish the public ones explicitly first.
+     - A non-loopback address already in `"ip"` was set on purpose: it's kept and not asked.
   2. Validates with `dockerd --validate` (Docker ≥ 23; skipped on older versions). If validation fails, the previous file is restored.
   3. Restarts docker only if you say so (default `no`). Without live-restore, running containers restart with it.
   - Refused for drivers other than json-file / local.
@@ -382,12 +488,13 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
 
 ---
 
-## 11. Adding a New Topic
+## 14. Adding a New Topic
 
 1. Create `src/cli/linux/<topic>.rs` with `run(args)` (routing `show` / `review` / `update` / `clean` via `sys::unknown_action` for the rest), a pure `review(&State) -> Vec<Finding>`, a `render_show(&State)`, and `collect_review() -> Vec<Finding>`. `collect_review` must **never exit**: a topic that doesn't apply returns one `sys::info("… (skipped)")`.
 2. Register it in `TOPICS` in `src/cli/linux/mod.rs` (name, group, actions, description, review collector, runner).
 3. Reuse the `sys.rs` helpers:
-   - Host and privileges: `require_linux`, `find_bin` / `command_exists`, `prepare_root_reads` / `exec_root_noninteractive` / `read_file_maybe_root`, `sudo` / `sudo_validate`.
+   - Host and privileges: `require_linux`, `find_bin` / `command_exists`, `prepare_root_reads` / `exec_root_noninteractive` / `read_file_maybe_root`, `sudo` / `sudo_validate`, `read_passwd` / `read_group` / `group_members`.
+   - Journal: `read_journal` (root, else the user with a `complete` flag; use `-t` / `-u` filters, since `--grep` exits 1 when nothing matches) and `parse_journal_line` for `-o short-iso`.
    - Writes: `write_root_file`, `FileBackup`, and `guarded_apply` when a change can lock you out.
    - Flags and prompts: `parse_or_exit`, `resolve_value` + `PromptSpec` + `ValueKind`, `confirm_apply`.
    - Output: `ok` / `info` / `warn` / `fail`, `print_review`, `row` / `table`.
@@ -397,11 +504,11 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
 
 ---
 
-## 12. Testing
+## 15. Testing
 
 - **Unit tests (any OS):**
-  - **Parsers:** sshd config (first-value-wins, includes, ports, Match), `sshd -T`, `ss`, `ufw status` / `ufw show added`, shadow / group / sudoers, sysctl files, `apt-get -s` simulations, `apt-config dump`, `df`, `docker system df` (incl. `-v` unique image sizes) / `inspect`, and the journal `cat-config` / disk usage.
+  - **Parsers:** sshd config (first-value-wins, includes, ports, Match), `sshd -T`, `ss`, `ufw status` / `ufw show added`, shadow / passwd / group / sudoers (`%group`, user lists, `google-sudoers`), sysctl files, `apt-get -s` simulations, `apt-config dump`, `df`, `docker system df` (incl. `-v` unique image sizes) / full `docker inspect` JSON / `iptables -S DOCKER-USER`, the journal `cat-config` / disk usage, sshd / sudo journal lines, `who`, `timedatectl` / `chronyc tracking` / `timesync-status`, `/proc/meminfo` / `swaps` / `vmstat` / `pressure`, OOM kernel lines, and `ps`.
   - **Review logic:** findings and fixes for every topic.
   - **Guards and planning:** lockout guards, the port plan, ufw command planning, and Debian release support dates.
-  - **Output:** drop-in rendering, `daemon.json` merging, value validation, dates, and the revert backup scripts.
+  - **Output:** drop-in rendering, `daemon.json` merging (log limits, default bind), the swapfile plan and `/etc/fstab` line, value validation (incl. timezones), dates, and the revert backup scripts.
 - **On a real host:** build with `./.taskfile release-linux` (x86_64 and aarch64 musl, or pass `x86_64` / `aarch64`), copy `.releases/sq-linux-<arch>` to the server, and run `sq linux review`. For a local end-to-end check on an Apple Silicon Mac, compile in a `rust:1-bookworm` container and run the binary in a disposable Debian container booted with systemd (`--privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock`, `CMD /lib/systemd/systemd`, plus `openssh-server` and `iproute2`). Note that global `kernel.*` / `fs.*` sysctls in a privileged container change the Docker VM's kernel, so exclude them there.

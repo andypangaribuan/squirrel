@@ -241,6 +241,8 @@ pub fn apt_install(pkgs: &[&str]) -> bool {
 pub struct PasswdEntry {
     pub name: String,
     pub uid: u32,
+    /// Primary group id.
+    pub gid: u32,
     pub home: String,
     pub shell: String,
 }
@@ -260,13 +262,64 @@ pub fn parse_passwd(content: &str) -> Vec<PasswdEntry> {
             if f.len() < 7 || f[0].is_empty() {
                 return None;
             }
-            Some(PasswdEntry { name: f[0].to_string(), uid: f[2].parse().ok()?, home: f[5].to_string(), shell: f[6].to_string() })
+            Some(PasswdEntry {
+                name: f[0].to_string(),
+                uid: f[2].parse().ok()?,
+                gid: f[3].parse().unwrap_or(u32::MAX),
+                home: f[5].to_string(),
+                shell: f[6].to_string(),
+            })
         })
         .collect()
 }
 
 pub fn read_passwd() -> Vec<PasswdEntry> {
     std::fs::read_to_string("/etc/passwd").map(|c| parse_passwd(&c)).unwrap_or_default()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupEntry {
+    pub name: String,
+    pub gid: u32,
+    /// Supplementary members (the 4th field); users with this primary group are not listed there.
+    pub members: Vec<String>,
+}
+
+impl GroupEntry {
+    /// Supplementary members plus the users whose primary group this is.
+    pub fn all_members(&self, passwd: &[PasswdEntry]) -> Vec<String> {
+        let mut list = self.members.clone();
+        for p in passwd.iter().filter(|p| p.gid == self.gid) {
+            if !list.contains(&p.name) {
+                list.push(p.name.clone());
+            }
+        }
+        list
+    }
+}
+
+pub fn parse_group(content: &str) -> Vec<GroupEntry> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split(':').collect();
+            if f.len() < 4 || f[0].is_empty() {
+                return None;
+            }
+            let members = f[3].split(',').map(str::trim).filter(|m| !m.is_empty()).map(String::from).collect();
+            Some(GroupEntry { name: f[0].to_string(), gid: f[2].parse().ok()?, members })
+        })
+        .collect()
+}
+
+pub fn read_group() -> Vec<GroupEntry> {
+    std::fs::read_to_string("/etc/group").map(|c| parse_group(&c)).unwrap_or_default()
+}
+
+/// Every member of the named group (supplementary + primary); empty when the group doesn't exist.
+pub fn group_members(name: &str) -> Vec<String> {
+    let passwd = read_passwd();
+    read_group().iter().find(|g| g.name == name).map(|g| g.all_members(&passwd)).unwrap_or_default()
 }
 
 /// The person behind this session: `SUDO_USER` when run via sudo, otherwise the current user.
@@ -340,8 +393,12 @@ pub fn sudo_validate() -> bool {
 
 static NO_SUDO: AtomicBool = AtomicBool::new(false);
 
+/// Prefix of sq's read-only root commands (`sudo -n env SQ_READ=1 cat /etc/shadow`): sudo logs it, so audit logs
+/// and `sq linux logins` can tell sq's own checks from commands people ran.
+pub const SUDO_READ_TAG: &str = "env SQ_READ=1";
+
 fn sudo_ready() -> bool {
-    !util::exec("sudo -n true >/dev/null 2>&1", false, false).0
+    !util::exec(&format!("sudo -n {} true >/dev/null 2>&1", SUDO_READ_TAG), false, false).0
 }
 
 /// Prepare read-only root access for `show` / `review`: several checks (`sshd -T`, `ufw status`, `/etc/shadow`)
@@ -375,7 +432,7 @@ pub fn exec_root_noninteractive(cmd: &str) -> Option<String> {
     if !is_root() && NO_SUDO.load(Ordering::Relaxed) {
         return None;
     }
-    let full = if is_root() { cmd.to_string() } else { format!("sudo -n {}", cmd) };
+    let full = if is_root() { cmd.to_string() } else { format!("sudo -n {} {}", SUDO_READ_TAG, cmd) };
     let (is_err, out) = util::exec(&format!("{} 2>/dev/null", full), false, false);
     if is_err { None } else { Some(out) }
 }
@@ -389,6 +446,42 @@ pub fn read_file_maybe_root(path: &str) -> Option<String> {
         }
         Err(_) => None,
     }
+}
+
+/// Read the journal: `journalctl -q --no-pager <args>` as root when sudo needs no password, otherwise as the user.
+/// Returns `(output, complete)`; a user only sees every entry as a member of `adm` or `systemd-journal`.
+/// `None` without journalctl or when the journal can't be read at all. Use `-t`/`-u` filters, not `-g`:
+/// `--grep` exits 1 when nothing matches.
+pub fn read_journal(args: &str) -> Option<(String, bool)> {
+    if !command_exists("journalctl") {
+        return None;
+    }
+    let cmd = format!("journalctl -q --no-pager {}", args);
+    if let Some(out) = exec_root_noninteractive(&cmd) {
+        return Some((out, true));
+    }
+    let (is_err, out) = util::exec(&format!("{} 2>/dev/null", cmd), false, false);
+    if is_err {
+        return None;
+    }
+    let groups = util::exec("id -Gn 2>/dev/null", false, false).1;
+    let complete = groups.split_whitespace().any(|g| g == "adm" || g == "systemd-journal");
+    Some((out, complete))
+}
+
+/// Split a `journalctl -o short-iso` line (`2026-12-13T09:58:01+0000 host sshd[42]: message`) into
+/// `(timestamp, identifier, message)`. The identifier drops its `[pid]`.
+pub fn parse_journal_line(line: &str) -> Option<(&str, &str, &str)> {
+    let (ts, rest) = line.split_once(' ')?;
+    let (_host, rest) = rest.split_once(' ')?;
+    let (ident, msg) = rest.split_once(": ")?;
+    let ident = ident.split('[').next().unwrap_or(ident);
+    (ts.len() >= 19 && ts.as_bytes()[4] == b'-').then_some((ts, ident, msg))
+}
+
+/// `2026-12-13T09:58:01+0000` → `2026-12-13 09:58`.
+pub fn short_time(ts: &str) -> String {
+    ts.get(..16).map(|s| s.replacen('T', " ", 1)).unwrap_or_else(|| ts.to_string())
 }
 
 /// Run a command (sudo-prefixed by the caller) and capture its output. Requires a prior `sudo_validate`.
@@ -926,6 +1019,8 @@ pub enum ValueKind {
     Ports,
     /// comma-separated subset of the listed words
     Subset(&'static [&'static str]),
+    /// a timezone in /usr/share/zoneinfo, e.g. `UTC`, `Asia/Jakarta`
+    Timezone,
 }
 
 /// What to ask for when a value flag is missing.
@@ -954,6 +1049,23 @@ pub fn validate_value(kind: ValueKind, optional: bool, raw: &str) -> Result<Stri
         ValueKind::Clock => normalize_clock(trimmed),
         ValueKind::Ports => normalize_ports(trimmed),
         ValueKind::Subset(options) => normalize_subset(trimmed, options),
+        ValueKind::Timezone => normalize_timezone(trimmed, ZONEINFO),
+    }
+}
+
+pub const ZONEINFO: &str = "/usr/share/zoneinfo";
+
+/// A timezone name with a zone file under `zoneinfo` (`UTC`, `Asia/Jakarta`); no `..`, no absolute path.
+pub fn normalize_timezone(raw: &str, zoneinfo: &str) -> Result<String, String> {
+    let tz = raw.trim();
+    let safe = !tz.is_empty()
+        && !tz.starts_with('/')
+        && tz.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
+        && tz.chars().all(|c| c.is_ascii_alphanumeric() || "/_+-".contains(c));
+    if safe && Path::new(zoneinfo).join(tz).is_file() {
+        Ok(tz.to_string())
+    } else {
+        Err(format!("unknown timezone '{}': use a name from {}, e.g. UTC, Asia/Jakarta, Europe/Berlin", tz, zoneinfo))
     }
 }
 
@@ -1490,6 +1602,29 @@ mod tests {
         assert_eq!(users.len(), 3);
         assert_eq!((users[2].name.as_str(), users[2].uid, users[2].home.as_str()), ("andy", 1000, "/home/andy"));
         assert!(users[0].has_login_shell() && !users[1].has_login_shell() && users[2].has_login_shell());
+        assert_eq!(users[2].gid, 1000);
+    }
+
+    #[test]
+    fn test_parse_group_and_members() {
+        let groups = parse_group("root:x:0:\nsudo:x:27:andy, bob\ngoogle-sudoers:x:1001:\nbroken\n");
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[1].members, vec!["andy", "bob"]);
+        let passwd = parse_passwd("carl:x:1002:1001::/home/carl:/bin/bash\nandy:x:1000:1000::/home/andy:/bin/bash\n");
+        // carl's primary group is google-sudoers: not in the member field, still a member
+        assert_eq!(groups[2].all_members(&passwd), vec!["carl"]);
+        assert_eq!(groups[1].all_members(&passwd), vec!["andy", "bob"]);
+    }
+
+    #[test]
+    fn test_parse_journal_line() {
+        let l = "2026-12-13T09:58:01+0000 gce-sg sshd[4242]: Accepted publickey for andy from 203.0.113.5 port 51234 ssh2: ED25519";
+        assert_eq!(
+            parse_journal_line(l),
+            Some(("2026-12-13T09:58:01+0000", "sshd", "Accepted publickey for andy from 203.0.113.5 port 51234 ssh2: ED25519"))
+        );
+        assert_eq!(parse_journal_line("-- Boot 1234 --"), None);
+        assert_eq!(short_time("2026-12-13T09:58:01+0000"), "2026-12-13 09:58");
     }
 
     #[test]

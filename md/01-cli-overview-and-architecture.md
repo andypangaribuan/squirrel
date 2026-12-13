@@ -10,7 +10,7 @@
 | `sq docker` | Clean, aligned `docker ps`, `docker images` (`-gze` encrypted export/import), `docker compose` (`ps`/`-c`), and single-use authenticated `docker push` (e.g. `ghcr.io` via `sq git account`) | `docker`, `gzip` |
 | `sq git` | Interactive `fzf` git workflow menu (`-z` status, `-d` diff, `-s` save/push, `-p` pull, `-r` reset, `-b` branch, `-l` log) & encrypted PAT manager (`account`, `clone`, `edit`, `resolve`) | `git`, `fzf`, built-in (`aes-gcm`) |
 | `sq kube` | Kubernetes pod dashboards, YAML templating, secret encryption/diffing, and pod operations | `kubectl`, `stern`, `watch`, `unbuffer` (`expect`), optional `docker` (`--cloud-sdk-container`) |
-| `sq linux` | Reviews & updates a Linux host / VPS (Debian / Ubuntu) by topic — security: `ssh`, `firewall` (ufw), `users`, `sysctl`; maintenance: `updates`, `disk`, `journal`, `docker`. `sq linux review` checks all topics; ssh / firewall changes auto-revert unless a fresh login is confirmed | `systemd` (`systemctl`, `systemd-run`, `journalctl`), `sudo`, `apt`, `sshd`, `ss`; `ufw`, `unattended-upgrades` (installed on demand), `docker` (optional) |
+| `sq linux` | Reviews & updates a Linux host / VPS (Debian / Ubuntu) by topic — security: `ssh`, `firewall` (ufw), `users`, `logins`, `sysctl`; maintenance: `updates`, `time`, `memory`, `disk`, `journal`, `docker` (log limits and exposure). `sq linux review` checks all topics; ssh / firewall changes auto-revert unless a fresh login is confirmed | `systemd` (`systemctl`, `systemd-run`, `journalctl`), `sudo`, `apt`, `sshd`, `ss`; `ufw`, `unattended-upgrades` (installed on demand), `docker` (optional) |
 | `sq ls` | Colorized tree-formatted directory and file listing with configurable depth (`--d<N>`) and recursive size calculation (`--size`) | Built-in |
 | `sq prereq` | Shows third-party CLI prerequisite status and install instructions for the current OS (macOS or Debian Linux) | Built-in |
 | `sq ssh` | Interactive `fzf` SSH host selector grouped by `~/.ssh/config` and `~/.ssh/config.d/*` with direct connect support | `ssh`, `fzf` |
@@ -23,6 +23,8 @@
 | `sq version` | Prints the current CLI version (`2.1.24`) — aliases: `--version`, `-v` | Built-in |
 | `sq -i` | Opens an interactive `fzf` grouped command launcher (`--interactive`) with section headers, blank separators, and live search, up to 90% of the terminal height. Shares its menu engine (`src/cli/menu.rs`) with `sq choose` | `fzf` (≥ 0.52) |
 | `sq help` | Prints categorized top-level command usage — aliases: `--help`, `-h` | Built-in |
+
+**Menu height:** every `fzf` menu (`sq -i`, `sq choose`, `sq git`, `sq git account`, `sq ssh`, `sq ssh-tunnel`, `sq tmux ls`) opens below the prompt and takes up to 90% of the terminal height (`--height=~90%`, `menu::HEIGHT` in `src/cli/menu.rs`); a short list takes less.
 
 ---
 

@@ -284,7 +284,7 @@ fn run_interactive_ls(control_mode: bool) {
         .arg("--ansi")
         .arg("--no-sort")
         .arg("--layout=reverse")
-        .arg("--height=~50%")
+        .arg(format!("--height={}", crate::cli::menu::HEIGHT))
         .arg("--highlight-line")
         .arg("--prompt=tmux: ")
         .arg("--delimiter=\t")
