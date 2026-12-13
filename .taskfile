@@ -8,20 +8,23 @@
 
 
 function main {
+  # "# title" starts a group with a header (headers and separators can't be selected)
   local options=(
+    "# develop"
     "check          check the code with cargo check, build, clippy and fmt"
     "test           run tests"
     "spell          run cspell to check the project words"
     "clean          clean the project"
     "rmd            remove unused directories"
     "udeps          show unused dependencies"
-    ""
+    "# build & install"
     "release        build the release version of sq cli"
     "release-linux  build the release version of sq cli for linux os   [opt]: x86_64 | aarch64 (default: both)"
     "debug          build the debug version of sq cli"
     "cp-release     copy the sq release version into local machine"
     "cp-debug       copy sq debug version into local machine"
-    ""
+    "upload         publish a GitHub release: pick the version, build, commit, push, upload   [opt]: --dry-run"
+    "# environment"
     "shell          open devbox shell        [opt]: --fresh (delete .cargo and .rustup directories first)"
   )
 
@@ -82,10 +85,260 @@ function main {
       sudo codesign -s - -f /usr/local/bin/sq
       ;;
 
+    upload) __upload "$2" ;;
+
     shell) __shell "$2" ;;
 
     *) echo "unknown option: $selected" ;;
   esac
+}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# task upload: publish .releases/* as a GitHub release (bash 3.2 compatible: this runs with macOS's /bin/bash)
+# ---------------------------------------------------------------------------------------------------------------------
+
+UPLOAD_REPO="andypangaribuan/squirrel"
+UPLOAD_ASSETS=(sq-darwin-arm64 sq-linux-x86_64 sq-linux-aarch64)
+
+# curl with the GitHub token. The token goes in on stdin (-K -), so it never appears in the process list.
+function __gh {
+  printf 'header = "Authorization: Bearer %s"\n' "$__GH_TOKEN" | curl -sS -K - \
+    -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "$@"
+}
+
+# __gh_call METHOD URL [curl args...] → $__GH_STATUS (HTTP code) and $__GH_BODY
+function __gh_call {
+  local method="$1" url="$2" out
+  shift 2
+  if ! out=$(__gh -X "$method" -w $'\n%{http_code}' "$@" "$url"); then
+    __GH_STATUS="000"
+    __GH_BODY="$out"
+    return 1
+  fi
+  __GH_STATUS="${out##*$'\n'}"
+  __GH_BODY="${out%$'\n'*}"
+}
+
+# a value from the last response: __json tag_name
+function __json {
+  plutil -extract "$1" raw -o - - 2>/dev/null <<< "$__GH_BODY"
+}
+
+# 0 when version $1 > $2 (X.Y.Z, compared as numbers)
+function __ver_gt {
+  local IFS=.
+  local a=($1) b=($2) i
+  for i in 0 1 2; do
+    (( 10#${a[i]:-0} > 10#${b[i]:-0} )) && return 0
+    (( 10#${a[i]:-0} < 10#${b[i]:-0} )) && return 1
+  done
+  return 1
+}
+
+# why the binaries in .releases can't be published as version $1 (empty: they can)
+function __release_stale_reason {
+  local version="$1" newest asset file
+  newest=$(git ls-files -z src Cargo.toml Cargo.lock build.rs | xargs -0 stat -f %m | sort -n | tail -1)
+  for asset in "${UPLOAD_ASSETS[@]}"; do
+    file=".releases/$asset"
+    if [[ ! -f "$file" ]]; then echo "$asset is missing"; return; fi
+    if (( $(stat -f %m "$file") < newest )); then echo "$asset is older than the source"; return; fi
+    if ! LC_ALL=C grep -a -q -F "$version" "$file"; then echo "$asset was built for another version"; return; fi
+  done
+  if [[ "$(./.releases/sq-darwin-arm64 version 2>/dev/null)" != "$version" ]]; then
+    echo "sq-darwin-arm64 reports version $(./.releases/sq-darwin-arm64 version 2>/dev/null)"
+  fi
+}
+
+function __upload {
+  local dry_run=""
+  [[ "$1" == "--dry-run" ]] && dry_run=1
+  local api="${GITHUB_API_URL:-https://api.github.com}/repos/${UPLOAD_REPO}"
+
+  if [[ "$(uname -s)" != "Darwin" ]]; then
+    echo "❌ task upload builds the macOS binary too: run it on the Mac"
+    return 1
+  fi
+  local tool
+  for tool in git curl plutil shasum; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "❌ $tool not found"; return 1; }
+  done
+
+  # 1. git: the release is built from a pushed commit, so nothing may be uncommitted or waiting to be pulled
+  git fetch -q origin || { echo "❌ git fetch failed"; return 1; }
+  local branch upstream counts behind ahead
+  branch=$(git rev-parse --abbrev-ref HEAD)
+  if [[ -n "$(git status --porcelain)" ]]; then
+    echo "❌ commit and push your changes first (sq git -s): the release is built from the committed code"
+    git status --short | sed 's/^/   /'
+    return 1
+  fi
+  upstream=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) \
+    || { echo "❌ $branch has no upstream branch: push it first"; return 1; }
+  counts=$(git rev-list --left-right --count "${upstream}...HEAD")
+  behind=${counts%%[[:space:]]*}
+  ahead=${counts##*[[:space:]]}
+  if (( behind > 0 )); then
+    echo "❌ $branch is $behind commit(s) behind $upstream: pull first"
+    return 1
+  fi
+
+  # 2. token: $GITHUB_TOKEN, or the one git push uses (credential helper: macOS keychain, sq git, …)
+  __GH_TOKEN="${GITHUB_TOKEN:-}"
+  if [[ -z "$__GH_TOKEN" ]]; then
+    __GH_TOKEN=$(printf 'protocol=https\nhost=github.com\npath=%s.git\n\n' "$UPLOAD_REPO" \
+      | GIT_TERMINAL_PROMPT=0 git credential fill 2>/dev/null | sed -n 's/^password=//p')
+  fi
+  if [[ -z "$__GH_TOKEN" ]]; then
+    echo "❌ no GitHub token: set GITHUB_TOKEN, or push once so git's credential helper stores yours"
+    return 1
+  fi
+  __gh_call GET "$api"
+  if [[ "$__GH_STATUS" != 200 ]]; then
+    echo "❌ GitHub refused the token (HTTP $__GH_STATUS): $(__json message)"
+    return 1
+  fi
+
+  # 3. versions: the latest release, VERSION in src/main.rs, and the recommendation
+  local latest="" current recommended major minor patch version
+  __gh_call GET "$api/releases/latest"
+  case "$__GH_STATUS" in
+    200) latest=$(__json tag_name); latest="${latest#v}" ;;
+    404) latest="" ;;
+    *) echo "❌ cannot read the latest release (HTTP $__GH_STATUS): $(__json message)"; return 1 ;;
+  esac
+  current=$(sed -nE 's/^const VERSION: &str = "([^"]+)";.*/\1/p' src/main.rs)
+  [[ -n "$current" ]] || { echo "❌ const VERSION not found in src/main.rs"; return 1; }
+  if [[ -z "$latest" ]] || __ver_gt "$current" "$latest"; then
+    recommended="$current"
+  else
+    IFS=. read -r major minor patch <<< "$latest"
+    recommended="${major}.${minor}.$(( 10#${patch:-0} + 1 ))"
+  fi
+  echo
+  echo "  latest on github   ${latest:+v}${latest:-(no release yet)}"
+  echo "  src/main.rs        $current"
+  echo "  recommended        $recommended"
+  echo
+  read -r -p "version [$recommended]: " version
+  version="${version:-$recommended}"
+  version="${version#v}"
+  if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "❌ $version is not a version like 2.1.24"
+    return 1
+  fi
+  if [[ -n "$latest" ]] && ! __ver_gt "$version" "$latest"; then
+    echo "❌ $version must be newer than the latest release v$latest"
+    return 1
+  fi
+  __gh_call GET "$api/git/ref/tags/v$version"
+  if [[ "$__GH_STATUS" != 404 ]]; then
+    echo "❌ tag v$version already exists on GitHub"
+    return 1
+  fi
+
+  # 4. the plan, confirmed once
+  local bump="" build="" reason="" push="" n=1
+  [[ "$version" != "$current" ]] && bump=1
+  if [[ -n "$bump" ]]; then
+    build=1
+    reason="VERSION changes"
+  else
+    reason=$(__release_stale_reason "$version")
+    [[ -n "$reason" ]] && build=1
+  fi
+  [[ -n "$bump" ]] || (( ahead > 0 )) && push=1
+  echo
+  echo "plan for v$version:"
+  [[ -n "$bump" ]] && { echo "  $n. set VERSION in src/main.rs: $current → $version"; n=$((n + 1)); }
+  if [[ -n "$build" ]]; then
+    echo "  $n. build ${UPLOAD_ASSETS[*]} ($reason)"
+  else
+    echo "  $n. use the binaries already in .releases (built for $version, newer than the source)"
+  fi
+  n=$((n + 1))
+  [[ -n "$bump" ]] && { echo "  $n. commit \"release v$version\" (src/main.rs)"; n=$((n + 1)); }
+  [[ -n "$push" ]] && { echo "  $n. push $branch to ${upstream%%/*}"; n=$((n + 1)); }
+  echo "  $n. create the GitHub release v$version as a draft, upload the ${#UPLOAD_ASSETS[@]} binaries, check their sha256, publish it"
+  echo
+  if [[ -n "$dry_run" ]]; then
+    echo "dry run: nothing changed"
+    return 0
+  fi
+  local answer
+  read -r -p "publish v$version? [y/N] " answer
+  [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "cancelled: nothing changed"; return 0; }
+
+  # 5. bump & build (a failed build leaves the bump uncommitted)
+  if [[ -n "$bump" ]]; then
+    sed -i '' -E "s/^const VERSION: &str = \"[^\"]+\";/const VERSION: \\&str = \"$version\";/" src/main.rs
+    if [[ "$(sed -nE 's/^const VERSION: &str = "([^"]+)";.*/\1/p' src/main.rs)" != "$version" ]]; then
+      echo "❌ could not set VERSION in src/main.rs"
+      return 1
+    fi
+    echo "✅ VERSION = $version (src/main.rs)"
+  fi
+  if [[ -n "$build" ]]; then
+    if ! ( main release ) || ! ( main release-linux ); then
+      echo "❌ build failed: nothing was committed, pushed or released"
+      [[ -n "$bump" ]] && echo "   to undo the VERSION change: git checkout src/main.rs"
+      return 1
+    fi
+    reason=$(__release_stale_reason "$version")
+    if [[ -n "$reason" ]]; then
+      echo "❌ after the build, $reason: nothing was committed, pushed or released"
+      return 1
+    fi
+  fi
+
+  # 6. commit & push
+  if [[ -n "$bump" ]]; then
+    git commit -q -m "release v$version" -- src/main.rs || { echo "❌ git commit failed"; return 1; }
+    echo "✅ committed \"release v$version\""
+  fi
+  if [[ -n "$push" ]]; then
+    git push -q || { echo "❌ git push failed: the release was not created (run task upload again after fixing it)"; return 1; }
+    echo "✅ pushed $branch"
+  fi
+  local sha
+  sha=$(git rev-parse HEAD)
+
+  # 7. draft release → upload & verify every binary → publish. Until it is published, `releases/latest` (and so
+  #    `sq update`) keeps pointing at the previous release; on any failure the draft is deleted.
+  __gh_call POST "$api/releases" -H 'Content-Type: application/json' \
+    -d "{\"tag_name\":\"v$version\",\"target_commitish\":\"$sha\",\"name\":\"v$version\",\"draft\":true,\"generate_release_notes\":true}"
+  if [[ "$__GH_STATUS" != 201 ]]; then
+    echo "❌ could not create the release (HTTP $__GH_STATUS): $(__json message)"
+    return 1
+  fi
+  local release_id upload_url asset file want got
+  release_id=$(__json id)
+  upload_url=$(__json upload_url)
+  upload_url="${upload_url%%\{*}"
+  for asset in "${UPLOAD_ASSETS[@]}"; do
+    file=".releases/$asset"
+    want="sha256:$(shasum -a 256 "$file" | cut -d' ' -f1)"
+    __gh_call POST "${upload_url}?name=${asset}" -H 'Content-Type: application/octet-stream' --data-binary "@$file"
+    got=$(__json digest)
+    if [[ "$__GH_STATUS" != 201 || ( -n "$got" && "$got" != "$want" ) ]]; then
+      echo "❌ upload of $asset failed (HTTP $__GH_STATUS${got:+, $got}): $(__json message)"
+      __gh_call DELETE "$api/releases/$release_id"
+      echo "   the draft release was deleted (HTTP $__GH_STATUS); run task upload again"
+      return 1
+    fi
+    echo "✅ uploaded $asset (${want#sha256:})"
+  done
+  __gh_call PATCH "$api/releases/$release_id" -H 'Content-Type: application/json' -d '{"draft":false,"make_latest":"true"}'
+  if [[ "$__GH_STATUS" != 200 ]]; then
+    echo "❌ could not publish the draft (HTTP $__GH_STATUS): $(__json message)"
+    echo "   publish it on GitHub: https://github.com/${UPLOAD_REPO}/releases"
+    return 1
+  fi
+  git fetch -q --tags origin
+  echo
+  echo "🎉 published v$version: $(__json html_url)"
+  echo "   update a machine with: sq update"
 }
 
 

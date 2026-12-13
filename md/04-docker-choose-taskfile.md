@@ -55,7 +55,7 @@ sq docker push <image> [-a|--account <name>] [-c|--choose] [-r|--registry <host>
 
 ## 2. `sq choose`
 
-Interactive fuzzy selector powered by `fzf`, designed for `.taskfile` menus and shell scripts.
+Interactive selector powered by `fzf`, designed for `.taskfile` menus and shell scripts. It looks and behaves like `sq -i`: group headers with an item count, blank separators, and live search. Both use the same menu engine (`src/cli/menu.rs`).
 
 ### Usage
 
@@ -63,24 +63,63 @@ Interactive fuzzy selector powered by `fzf`, designed for `.taskfile` menus and 
 sq choose <direct> <prompt> [items...]
 ```
 
-- **`<direct>`:** If non-empty, prints `<direct>` immediately to stdout and exits without invoking `fzf` (allows scripts to support both interactive mode when `$1` is empty and direct CLI invocation when `$1` is provided).
+- **`<direct>`:** If non-empty, prints `<direct>` immediately to stdout and exits without invoking `fzf`. Scripts can then support both interactive mode (when `$1` is empty) and direct CLI invocation (when `$1` is provided).
 - **`<prompt>`:** Prompt label passed to `fzf --prompt=<prompt>`.
-- **`[items...]`:** Menu entries where the **first whitespace-delimited token** is the returned key and the full line is displayed in `fzf`:
-  - Blank/whitespace-only items are rendered as visual dividers (`__SEP__`) that cannot be accepted on Enter.
-  - Invokes `fzf` with `--no-sort --layout=reverse --exact --delimiter=\t --with-nth=2..`.
-  - Prints the selected key to stdout (empty output if cancelled with Esc/Ctrl+C).
+- **`[items...]`:** Menu entries, one per argument:
+
+  | Item | Meaning |
+  | :--- | :--- |
+  | `"key  description"` | Selectable. The **first word** is printed to stdout when chosen; the whole line is shown (key in bright white, the rest in gray, its spacing kept) |
+  | `"# title"` | **Group header** (`#`, a space, the title). Shown in bold cyan with the number of items in the group, e.g. `build & install (5)`. Items under a header are indented by 2 |
+  | `""` (blank) | **Separator** (a blank line). A separator is added automatically before every header, so `""` is only needed for a gap without a title |
+
+  - Headers and separators **can't be selected**: ↑/↓ (and `Ctrl+P`/`Ctrl+N`, `Ctrl+K`/`Ctrl+J`) jump over them, moving up from the first item stays on it, and Enter / double-click on them do nothing.
+  - Leading, trailing, and doubled separators are dropped, and so is a header with no items.
+  - `#` without a space (`"#tag  …"`) is an ordinary item key. CR/LF are removed from items and tabs become spaces.
+- **Search:** typing filters the list while the **headers stay visible**. Every word you type must appear (case-insensitive) in the item line or in its group title, so typing a group title shows the whole group. Header counts follow the filter, and the matched text is highlighted in bold green.
+- **Output:** the selected key on stdout; nothing when cancelled (Esc / Ctrl+C) or when the menu has no items.
+
+### fzf invocation
+
+`fzf --ansi --disabled --no-sort --layout=reverse --highlight-line --height=~90% --prompt=<prompt> --delimiter=\t --with-nth=5..` (the menu opens below the prompt and takes up to 90% of the terminal, less for a short list).
+
+Each input line is `kind \t down \t up \t key \t display`:
+- `kind`: `I` item, `H` header, or `S` separator.
+- `down` / `up` (headers and separators only): the fzf actions that move the cursor off that line after moving down / up onto it (e.g. `down+down` over a separator and the next header). The `down`, `up`, `ctrl-n/j/p/k`, and `load` bindings run `transform:[ {1} = I ] || echo {2}` (or `{3}`), so any layout works.
+- `enter` / `double-click` accept only `I` lines.
+- fzf's own search is disabled (`--disabled`). `change:reload:"$SQ_BIN" _choose-filter {q}` re-renders the list for each query. The hidden `sq _choose-filter` reads the items from the `SQ_CHOOSE_ITEMS` environment variable, so no temp files are needed.
 
 ### Example (from `.taskfile`)
 
 ```bash
 local options=(
-  "check   run cargo check, clippy, and fmt"
-  "test    run unit tests"
-  ""
-  "shell   open devbox shell"
+  "# develop"
+  "check          check the code with cargo check, build, clippy and fmt"
+  "test           run tests"
+  "# build & install"
+  "release        build the release version of sq cli"
+  "cp-release     copy the sq release version into local machine"
+  "# environment"
+  "shell          open devbox shell"
 )
 selected=$(sq choose "$1" "options: " "${options[@]}")
 ```
+
+```text
+options:
+  develop (2)
+▌   check          check the code with cargo check, build, clippy and fmt
+    test           run tests
+
+  build & install (2)
+    release        build the release version of sq cli
+    cp-release     copy the sq release version into local machine
+
+  environment (1)
+    shell          open devbox shell
+```
+
+Menus written for older versions (no headers, `""` separators) keep working unchanged.
 
 ---
 

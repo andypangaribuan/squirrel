@@ -6,7 +6,7 @@
 
 | Command | Description | Primary Dependencies / External Tools |
 | :--- | :--- | :--- |
-| `sq choose` | Interactive fuzzy item selector for shell scripts & `.taskfile` menus | `fzf` |
+| `sq choose` | Interactive item selector for shell scripts & `.taskfile` menus, like `sq -i`: `"# title"` group headers with item counts, `""` separators, live search that keeps headers (headers and separators can't be selected) | `fzf` (≥ 0.52) |
 | `sq docker` | Clean, aligned `docker ps`, `docker images` (`-gze` encrypted export/import), `docker compose` (`ps`/`-c`), and single-use authenticated `docker push` (e.g. `ghcr.io` via `sq git account`) | `docker`, `gzip` |
 | `sq git` | Interactive `fzf` git workflow menu (`-z` status, `-d` diff, `-s` save/push, `-p` pull, `-r` reset, `-b` branch, `-l` log) & encrypted PAT manager (`account`, `clone`, `edit`, `resolve`) | `git`, `fzf`, built-in (`aes-gcm`) |
 | `sq kube` | Kubernetes pod dashboards, YAML templating, secret encryption/diffing, and pod operations | `kubectl`, `stern`, `watch`, `unbuffer` (`expect`), optional `docker` (`--cloud-sdk-container`) |
@@ -21,7 +21,7 @@
 | `sq update` | Updates `sq` itself to the latest GitHub release: `--check` only compares versions, `--force` reinstalls even when the installed `sq` is the same or newer | `curl`, built-in (`sha2`, `serde_json`) |
 | `sq y-secret` | Recursively scans directories for unencrypted `.secret.yml`/`.secret.yaml` files and optionally encrypts them | Built-in (`aes-gcm`, `pbkdf2`, `sha2`) |
 | `sq version` | Prints the current CLI version (`2.1.24`) — aliases: `--version`, `-v` | Built-in |
-| `sq -i` | Opens an interactive `fzf` grouped command launcher (`--interactive`) with section headers, blank separators, and live search | `fzf` |
+| `sq -i` | Opens an interactive `fzf` grouped command launcher (`--interactive`) with section headers, blank separators, and live search, up to 90% of the terminal height. Shares its menu engine (`src/cli/menu.rs`) with `sq choose` | `fzf` (≥ 0.52) |
 | `sq help` | Prints categorized top-level command usage — aliases: `--help`, `-h` | Built-in |
 
 ---
@@ -120,6 +120,7 @@ DEVBOX_PROJECT_CWD="${root_dir}" devbox run --config ~/.devbox/global/rust-1.100
 | `./.taskfile release` | Builds portable macOS release binary (using native `/usr/bin/cc` + Apple SDK, `MACOSX_DEPLOYMENT_TARGET=11.0`, `-Wl,-dead_strip_dylibs`), verifies system-only dylibs via `otool -L`, moves to `.releases/sq-darwin-arm64`, ad-hoc signs with `codesign`, cleans `target/` |
 | `./.taskfile release-linux [x86_64\|aarch64]` | Cross-compiles static musl binaries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`; both by default) to `.releases/sq-linux-<arch>` via `cross` |
 | `./.taskfile cp-release` | Copies `.releases/sq-darwin-arm64` to `/usr/local/bin/sq` and codesigns |
+| `./.taskfile upload [--dry-run]` | Publishes a GitHub release (macOS, bash 3.2 compatible). Shows the latest release, `VERSION`, and a recommended version (`VERSION` if newer, else next patch) and prompts for the version. After one confirmation it sets `VERSION` + commits `release vX.Y.Z` when the version differs, rebuilds the 3 binaries when needed (`VERSION` changed; or missing, older than the tracked source, or built for another version), and pushes. It then creates a **draft** release at the pushed commit (`generate_release_notes`), uploads `sq-darwin-arm64`, `sq-linux-x86_64`, `sq-linux-aarch64` checking each returned `digest` against the local SHA-256, and publishes it as latest. A failed upload deletes the draft. It refuses on uncommitted/untracked files, a branch behind its upstream, a version not newer than the latest, or an existing tag. Token: `$GITHUB_TOKEN` or `git credential fill` (curl reads it from stdin, `-K -`). `GITHUB_API_URL` overrides the API base |
 | `./.taskfile cp-debug` | Copies `target/debug/sq` to `/usr/local/bin/sq` and codesigns |
 | `./.taskfile clean` | Runs `cargo clean` via Devbox `rust-1.100` |
 | `./.taskfile rmd` | Removes local `.cargo`, `.devbox`, `.rustup`, `debug`, `target`, `test-debug` |

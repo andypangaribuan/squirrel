@@ -11,9 +11,6 @@ mod cli;
 mod color;
 mod util;
 
-use std::io::Write;
-use std::process::{Command, Stdio};
-
 const VERSION: &str = "2.1.23";
 
 const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
@@ -62,6 +59,7 @@ fn main() {
             let query = args.get(1..).map(|s| s.join(" ")).unwrap_or_default();
             print!("{}", render_interactive_commands(&query));
         }
+        "_choose-filter" => cli::choose::filter_cmd(&args[1..]),
         cmd => dispatch_command(cmd, &args[1..]),
     }
 }
@@ -91,82 +89,10 @@ fn dispatch_command(cmd: &str, args: &[String]) {
 }
 
 fn run_interactive() {
-    let initial_output = render_interactive_commands("");
-    let exe_path = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("sq"));
-
-    let mut cmd = Command::new("fzf");
-    cmd.env("SHELL", "/bin/sh")
-        .env("SQ_BIN", &exe_path)
-        .arg("--ansi")
-        .arg("--disabled")
-        .arg("--no-sort")
-        .arg("--layout=reverse")
-        .arg("--height=~80%")
-        .arg("--highlight-line")
-        .arg("--prompt=sq: ")
-        .arg("--delimiter=\t")
-        .arg("--with-nth=2")
-        .arg("--bind")
-        .arg("change:reload:\"$SQ_BIN\" _filter-cmd {q}")
-        .arg("--bind")
-        .arg("load:pos(2)")
-        .arg("--bind")
-        .arg("down:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
-        .arg("--bind")
-        .arg("ctrl-n:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
-        .arg("--bind")
-        .arg("ctrl-j:down+transform:case {1} in S) echo down+down ;; H) echo down ;; esac")
-        .arg("--bind")
-        .arg("up:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
-        .arg("--bind")
-        .arg("ctrl-p:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
-        .arg("--bind")
-        .arg("ctrl-k:up+transform:case {1} in H) [ \"${FZF_POS:-0}\" -eq 1 ] && echo down || echo up+up ;; S) echo up ;; esac")
-        .arg("--bind")
-        .arg("enter:transform:[ {1} = I ] && echo accept")
-        .arg("--bind")
-        .arg("double-click:transform:[ {1} = I ] && echo accept")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("{}", color::bold_red("Error: fzf is not installed. Run 'sq prereq' for install instructions."));
-            std::process::exit(1);
-        }
-        Err(e) => {
-            eprintln!("{}", color::bold_red(&format!("Error spawning fzf: {}", e)));
-            std::process::exit(1);
-        }
-    };
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(initial_output.as_bytes());
-    }
-
-    let output = match child.wait_with_output() {
-        Ok(out) => out,
-        Err(e) => {
-            eprintln!("{}", color::bold_red(&format!("Error running fzf: {}", e)));
-            std::process::exit(1);
-        }
-    };
-
-    if !output.status.success() {
-        return;
-    }
-
-    let stdout_str = String::from_utf8_lossy(&output.stdout);
-    let selected_line = stdout_str.trim_end_matches(['\r', '\n']);
-    let mut parts = selected_line.split('\t');
-    let kind = parts.next().unwrap_or("");
-    let _display = parts.next();
-    let selected_cmd = parts.next().unwrap_or("").trim();
-
-    if kind == "I" && !selected_cmd.is_empty() {
-        dispatch_command(selected_cmd, &[]);
+    let exe_path = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "sq".to_string());
+    let selected = cli::menu::select(&render_interactive_commands(""), "sq: ", "\"$SQ_BIN\" _filter-cmd {q}", &[("SQ_BIN", exe_path)]);
+    if let Some(cmd) = selected {
+        dispatch_command(&cmd, &[]);
     }
 }
 
@@ -188,37 +114,26 @@ fn render_interactive_commands(query: &str) -> String {
     let terms: Vec<&str> = q_lower.split_whitespace().collect();
     let max_len = COMMAND_GROUPS.iter().flat_map(|(_, cmds)| cmds.iter()).map(|(name, _)| name.len()).max().unwrap_or(10);
 
-    let mut out = String::new();
-    let mut has_prev_group = false;
-
-    for (title, cmds) in COMMAND_GROUPS {
-        let matched: Vec<(&str, &str)> = cmds
-            .iter()
-            .copied()
-            .filter(|(name, desc)| {
-                let title_name = format!("{} {}", title, name).to_lowercase();
-                let desc_lower = desc.to_lowercase();
-                terms.iter().all(|t| fuzzy_match(&title_name, t) || desc_lower.contains(t))
-            })
-            .collect();
-
-        if matched.is_empty() {
-            continue;
-        }
-
-        if has_prev_group {
-            out.push_str("S\t \t\n");
-        }
-        has_prev_group = true;
-
-        out.push_str(&format!("H\t\x1b[1;96m{}\x1b[0m \x1b[90m({})\x1b[0m\t\n", title, matched.len()));
-        for (name, desc) in matched {
-            let pad = " ".repeat(max_len - name.len() + 3);
-            out.push_str(&format!("I\t  \x1b[97m{}\x1b[0m{}\x1b[37m{}\x1b[0m\t{}\n", name, pad, desc, name));
-        }
-    }
-
-    out
+    let groups: Vec<cli::menu::Group> = COMMAND_GROUPS
+        .iter()
+        .map(|(title, cmds)| cli::menu::Group {
+            title: Some(title.to_string()),
+            blocks: vec![
+                cmds.iter()
+                    .map(|(name, desc)| cli::menu::Item {
+                        key: name.to_string(),
+                        rest: format!("{}{}", " ".repeat(max_len - name.len() + 3), desc),
+                    })
+                    .collect(),
+            ],
+        })
+        .collect();
+    let keep = |title: Option<&str>, item: &cli::menu::Item| {
+        let title_name = format!("{} {}", title.unwrap_or(""), item.key).to_lowercase();
+        let desc_lower = item.rest.trim().to_lowercase();
+        terms.iter().all(|t| fuzzy_match(&title_name, t) || desc_lower.contains(t))
+    };
+    cli::menu::render(&groups, &keep, &[])
 }
 
 fn print_help() {
@@ -262,6 +177,10 @@ fn print_help() {
 mod tests {
     use super::*;
 
+    fn key_of(line: &str) -> &str {
+        line.split('\t').nth(3).unwrap_or("")
+    }
+
     #[test]
     fn test_render_interactive_commands_groups_and_separators() {
         let full = render_interactive_commands("");
@@ -269,8 +188,9 @@ mod tests {
         // 4 headers + 3 separators + 14 commands = 21 lines
         assert_eq!(lines.len(), 21);
         assert!(lines[0].starts_with("H\t") && lines[0].contains("git"));
-        assert!(lines[1].starts_with("I\t") && lines[1].ends_with("\tgit"));
-        assert_eq!(lines[2], "S\t \t");
+        assert!(lines[1].starts_with("I\t") && key_of(lines[1]) == "git");
+        // separator: moving down skips it and the next header, moving up returns to the item above
+        assert_eq!(lines[2], "S\tdown+down\tup\t\t ");
         assert!(lines[3].starts_with("H\t") && lines[3].contains("ssh & tunnels"));
     }
 
@@ -279,9 +199,9 @@ mod tests {
         let filtered = render_interactive_commands("tunnel");
         let lines: Vec<&str> = filtered.lines().collect();
         assert!(lines[0].starts_with("H\t") && lines[0].contains("ssh & tunnels"));
-        assert!(lines.iter().any(|l| l.ends_with("\tssh-tunnel")));
-        assert!(lines.iter().any(|l| l.ends_with("\ttunnel")));
-        assert!(!lines.iter().any(|l| l.ends_with("\tgit")));
-        assert!(!lines.iter().any(|l| l.ends_with("\tkube")));
+        assert!(lines.iter().any(|l| key_of(l) == "ssh-tunnel"));
+        assert!(lines.iter().any(|l| key_of(l) == "tunnel"));
+        assert!(!lines.iter().any(|l| key_of(l) == "git"));
+        assert!(!lines.iter().any(|l| key_of(l) == "kube"));
     }
 }

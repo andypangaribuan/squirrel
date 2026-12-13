@@ -40,7 +40,7 @@ sq --version
 
 | Command | Description |
 | :--- | :--- |
-| `sq choose` | Interactive fuzzy item selector with `fzf` |
+| `sq choose` | Interactive `fzf` selector for scripts and `.taskfile` menus, like `sq -i`: `"# title"` group headers, `""` separators, live search (headers and separators can't be selected) |
 | `sq docker` | Formatted `docker ps` (`-c`), `docker images` (`-c`, `-gze`), `docker compose` (`ps`/`-c`), and single-use `docker push` via `sq git account` |
 | `sq git` | Interactive `fzf` git menu: `-z` status, `-d` diff, `-s` save/push, `-p` pull, `-r` reset, `-b` branch, `-l` log, `account` (interactive `ls`/`add`/`edit`/`rm`/`lock`), `clone`, `edit`, `resolve` |
 | `sq kube` | Kubernetes pod viewer, YAML template renderer, `apply`/`diff`/`delete`/`conf`/`secret`, and pod ops |
@@ -79,11 +79,23 @@ This project uses Rust `1.100.0` via global Devbox (`~/.devbox/global/rust-1.100
 ./.taskfile release     # Build release binary (.releases/sq-darwin-arm64)
 ./.taskfile release-linux [x86_64|aarch64]  # Static musl binaries via cross (.releases/sq-linux-<arch>, both by default)
 ./.taskfile cp-release  # Install release binary to /usr/local/bin/sq
+./.taskfile upload [--dry-run]  # Publish a GitHub release (version prompt, build, commit, push, upload)
 ```
 
 ## Versioning
 
 We use [SemVer](http://semver.org/) for versioning. For the versions available, see the [tags on this repository](https://github.com/andypangaribuan/squirrel/tags).
+
+### Publishing a release (`./.taskfile upload`, macOS)
+
+1. Shows the latest release on GitHub, `VERSION` in `src/main.rs`, and a recommended version (`VERSION` when it is newer than the latest release, otherwise the next patch), then asks `version [2.1.24]:`.
+2. Shows the plan and asks `publish v2.1.24? [y/N]`:
+   - When the version differs from `VERSION`, it is set in `src/main.rs` and committed as `release v2.1.24`.
+   - The 3 binaries (`sq-darwin-arm64`, `sq-linux-x86_64`, `sq-linux-aarch64`) are rebuilt when `VERSION` changes or `.releases` is missing a binary, holds one older than the source, or holds one built for another version.
+   - The branch is pushed if needed.
+3. Creates the release as a **draft**, uploads the binaries, checks each SHA-256 against what GitHub stored, then publishes it as the latest release. If an upload fails, the draft is deleted, so `sq update` never sees a release with a missing binary.
+
+It refuses before changing anything when there are uncommitted or untracked files, the branch is behind its upstream, the version isn't newer than the latest release, or the tag already exists. The GitHub token is `$GITHUB_TOKEN` or the one `git push` uses (`git credential fill`, e.g. the macOS keychain or `sq git`), and it is passed to curl on stdin, never on the command line. `--dry-run` stops after the plan.
 
 ## Contributions
 
