@@ -122,6 +122,30 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
+/// Environment for every command `sq linux` runs (through `util::exec`):
+/// - the sbin dirs join PATH: root logged in with a plain `su` has none of them on Debian, and `ufw`, `sysctl`,
+///   `mkswap`, `sshd`, `dockerd` live there (under sudo, `secure_path` already covers it);
+/// - output that sq reads is the untranslated C text, whatever `LANG` the admin's terminal forwarded over SSH:
+///   `ufw status`, `apt-get -s`, `timedatectl` and `systemctl` all translate their output (`LANGUAGE` too, which
+///   Python's gettext, and so ufw, reads before `LC_ALL`). Commands shown on the terminal keep the admin's locale.
+pub fn init_env() {
+    let path = child_path(&std::env::var("PATH").unwrap_or_default());
+    let captured =
+        vec![("PATH".to_string(), path.clone()), ("LC_ALL".to_string(), "C".to_string()), ("LANGUAGE".to_string(), "C".to_string())];
+    util::set_child_env(captured, vec![("PATH".to_string(), path)]);
+}
+
+/// `path` with the sbin dirs it lacks appended.
+pub fn child_path(path: &str) -> String {
+    let mut dirs: Vec<&str> = path.split(':').filter(|d| !d.is_empty()).collect();
+    for d in SBIN_DIRS {
+        if !dirs.contains(d) {
+            dirs.push(d);
+        }
+    }
+    dirs.join(":")
+}
+
 /// Full path of `name` from PATH or the sbin dirs.
 pub fn find_bin(name: &str) -> Option<String> {
     let path_dirs = std::env::var("PATH").unwrap_or_default();
@@ -208,6 +232,31 @@ pub fn command_exists(bin: &str) -> bool {
     find_bin(bin).is_some()
 }
 
+/// The container this system runs in (`docker`, `lxc`, `podman`, …); `None` on a virtual machine or real hardware.
+/// A container shares its host's kernel: the clock, swap and the global kernel settings are the host's to set.
+pub fn container_guest() -> Option<String> {
+    let detected = util::exec("systemd-detect-virt --container 2>/dev/null", false, false).1;
+    let pid1 = std::fs::read("/proc/1/environ").map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+    container_kind(detected.trim(), Path::new("/.dockerenv").exists(), Path::new("/run/.containerenv").exists(), &pid1)
+}
+
+/// `detected`: what `systemd-detect-virt --container` printed. Where systemd is not installed it prints nothing, and
+/// the marks container runtimes leave decide: the `container=` variable of PID 1 (LXC, systemd-nspawn, Podman; only
+/// root reads it), Docker's and Podman's marker files.
+pub fn container_kind(detected: &str, dockerenv: bool, containerenv: bool, pid1_environ: &str) -> Option<String> {
+    if !detected.is_empty() {
+        return (detected != "none").then(|| detected.to_string());
+    }
+    if let Some(kind) = pid1_environ.split('\0').find_map(|v| v.strip_prefix("container=")).filter(|k| !k.is_empty()) {
+        return Some(kind.to_string());
+    }
+    match (dockerenv, containerenv) {
+        (true, _) => Some("docker".to_string()),
+        (_, true) => Some("podman".to_string()),
+        _ => None,
+    }
+}
+
 pub fn unit_active(unit: &str) -> bool {
     !util::exec(&format!("systemctl is-active --quiet {} 2>/dev/null", util::shell_single_quote(unit)), false, false).0
 }
@@ -249,9 +298,10 @@ pub struct PasswdEntry {
 }
 
 impl PasswdEntry {
+    /// An empty shell field means `/bin/sh` (passwd(5)), so that account can log in.
     pub fn has_login_shell(&self) -> bool {
         let base = self.shell.rsplit('/').next().unwrap_or("");
-        !self.shell.is_empty() && !matches!(base, "nologin" | "false" | "sync" | "halt" | "shutdown")
+        !matches!(base, "nologin" | "false" | "sync" | "halt" | "shutdown")
     }
 }
 
@@ -276,6 +326,34 @@ pub fn parse_passwd(content: &str) -> Vec<PasswdEntry> {
 
 pub fn read_passwd() -> Vec<PasswdEntry> {
     std::fs::read_to_string("/etc/passwd").map(|c| parse_passwd(&c)).unwrap_or_default()
+}
+
+/// `extra` accounts added to `local` when their name isn't there yet (the local file wins).
+pub fn merge_passwd(mut local: Vec<PasswdEntry>, extra: Vec<PasswdEntry>) -> Vec<PasswdEntry> {
+    for e in extra {
+        if !local.iter().any(|l| l.name == e.name) {
+            local.push(e);
+        }
+    }
+    local
+}
+
+/// Local accounts plus the ones other account sources list (`getent passwd`): a cloud login service such as Google
+/// OS Login, or a directory that allows listing. They can log in and hold sudo like local accounts.
+pub fn read_all_passwd() -> Vec<PasswdEntry> {
+    let local = read_passwd();
+    if !command_exists("getent") {
+        return local;
+    }
+    merge_passwd(local, parse_passwd(&util::exec("timeout 5 getent passwd 2>/dev/null", false, false).1))
+}
+
+/// One account by name: the local file first, then every other source (`getent passwd <name>`).
+pub fn passwd_entry(name: &str) -> Option<PasswdEntry> {
+    read_passwd().into_iter().find(|p| p.name == name).or_else(|| {
+        let out = util::exec(&format!("getent passwd {} 2>/dev/null", util::shell_single_quote(name)), false, false).1;
+        parse_passwd(&out).into_iter().find(|p| p.name == name)
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,8 +401,22 @@ pub fn group_members(name: &str) -> Vec<String> {
     read_group().iter().find(|g| g.name == name).map(|g| g.all_members(&passwd)).unwrap_or_default()
 }
 
-/// The person behind this session: `SUDO_USER` when run via sudo, otherwise the current user.
+/// The account named by `/proc/self/loginuid` (`4294967295`: not set, e.g. in a container or a service).
+pub fn loginuid_user(raw: &str, passwd: &[PasswdEntry]) -> Option<String> {
+    let uid: u32 = raw.trim().parse().ok()?;
+    if uid == u32::MAX {
+        return None;
+    }
+    passwd.iter().find(|p| p.uid == uid).map(|p| p.name.clone())
+}
+
+/// The account this session logged in as. The kernel's login uid is set once at login (pam_loginuid) and survives
+/// `su` and `sudo`: after `su -` or `sudo su -` it still names the account SSH logs in as, while `SUDO_USER` is gone
+/// and `USER` says root. Without it: `SUDO_USER` when run via sudo, otherwise the current user.
 pub fn login_user() -> String {
+    if let Some(u) = loginuid_user(&std::fs::read_to_string("/proc/self/loginuid").unwrap_or_default(), &read_passwd()) {
+        return u;
+    }
     if let Ok(u) = std::env::var("SUDO_USER")
         && !u.is_empty()
     {
@@ -348,11 +440,38 @@ pub fn ssh_session_endpoint() -> Option<(String, u16)> {
     Some((parts[2].to_string(), parts[3].parse().ok()?))
 }
 
-/// The `ssh` command to test a fresh login with, e.g. `ssh -p 2222 andy@203.0.113.10`.
+/// The `ssh` command to test a fresh login with, e.g. `ssh -p 2222 andy@203.0.113.10`. An IPv6 address goes in as it
+/// is: ssh reads `user@[2001:db8::1]` as a host name with brackets and fails to resolve it.
 pub fn ssh_test_command(port: u16) -> String {
-    let host = ssh_session_endpoint().map(|(ip, _)| if ip.contains(':') { format!("[{}]", ip) } else { ip }).unwrap_or("<server>".into());
+    ssh_test_command_for(port, &login_user(), ssh_session_endpoint().map(|(ip, _)| ip).as_deref())
+}
+
+pub fn ssh_test_command_for(port: u16, user: &str, server_ip: Option<&str>) -> String {
     let port_arg = if port == 22 { String::new() } else { format!("-p {} ", port) };
-    format!("ssh {}{}@{}", port_arg, login_user(), host)
+    format!("ssh {}{}@{}", port_arg, user, server_ip.unwrap_or("<server>"))
+}
+
+/// An address only reachable inside the server's own network: RFC 1918, carrier NAT (100.64/10), link-local, IPv6
+/// unique-local. A cloud VM behind NAT (EC2, GCE, Azure) sees this as "its" address in `SSH_CONNECTION`.
+pub fn is_private_address(ip: &str) -> bool {
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(a)) => {
+            let o = a.octets();
+            a.is_private() || a.is_link_local() || a.is_loopback() || (o[0] == 100 && (64..128).contains(&o[1]))
+        }
+        Ok(std::net::IpAddr::V6(a)) => {
+            let first = a.segments()[0];
+            a.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
+/// Shown under the login test command when the address in it is the server's internal one.
+pub fn ssh_test_hint() -> Option<String> {
+    let (ip, _) = ssh_session_endpoint()?;
+    is_private_address(&ip)
+        .then(|| format!("{} is this server's internal address: from outside, use the address or host name you normally connect to", ip))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -496,17 +615,26 @@ pub fn run_shown(cmd: &str) -> bool {
     !util::exec(cmd, false, true).0
 }
 
+/// Shell script (run as root, content on stdin) that writes `path` with `mode`, creating its parent directory.
+/// The content goes into a temporary file next to the target, then one rename puts it in place: a full disk or a
+/// dropped session leaves the old file as it was, never an empty or half-written one (`tee` truncates first).
+/// A symlinked target is written through the link. `umask 022` keeps a directory this creates readable whatever
+/// the admin's own umask is (sudo keeps a stricter one).
+pub fn root_write_script(path: &str, mode: &str) -> String {
+    let dir = Path::new(path).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "/".to_string());
+    format!(
+        "umask 022; mkdir -p {d} || exit 1; f=$(readlink -f {p} 2>/dev/null); [ -n \"$f\" ] || f={p}; \
+         t=$(mktemp \"${{f%/*}}/.sq-write.XXXXXX\") || exit 1; \
+         if cat > \"$t\" && chmod {m} \"$t\" && mv -f \"$t\" \"$f\"; then exit 0; fi; rm -f \"$t\"; exit 1",
+        d = util::shell_single_quote(&dir),
+        p = util::shell_single_quote(path),
+        m = mode
+    )
+}
+
 /// Write `content` to a root-owned file with `mode`, creating its parent directory. Requires a prior `sudo_validate`.
 pub fn write_root_file_mode(path: &str, content: &str, mode: &str) -> Result<(), String> {
-    let dir = Path::new(path).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "/".to_string());
-    let qdir = util::shell_single_quote(&dir);
-    let qpath = util::shell_single_quote(path);
-    let cmd = format!(
-        "{} && {} >/dev/null && {}",
-        sudo(&format!("mkdir -p {}", qdir)),
-        sudo(&format!("tee {}", qpath)),
-        sudo(&format!("chmod {} {}", mode, qpath))
-    );
+    let cmd = sudo(&format!("sh -c {}", util::shell_single_quote(&root_write_script(path, mode))));
     let (is_err, out) = util::exec_stdin(&cmd, content, false, false);
     if is_err { Err(format!("failed to write {}: {}", path, out.trim())) } else { Ok(()) }
 }
@@ -848,8 +976,14 @@ pub fn ask_keep(question: &str, timeout_secs: u64) -> KeepAnswer {
 /// `no_revert` skips the timer and the confirmation. Returns `true` when the change was kept.
 pub fn guarded_apply(name: &str, revert_script: &str, test_cmd: &str, no_revert: bool, apply: impl FnOnce() -> Result<(), String>) -> bool {
     if no_revert {
+        // --no-revert skips the timer and the confirmation, not the clean-up of a change that failed half-way
         if let Err(e) = apply() {
             eprintln!("{} {}", color::bold_red("error:"), e);
+            let ok = !util::exec(&sudo(&format!("sh -c {}", util::shell_single_quote(revert_script))), false, false).0;
+            eprintln!(
+                "{}",
+                if ok { color::yellow("↩ reverted: the previous configuration is back") } else { color::red("✗ revert failed") }
+            );
             std::process::exit(1);
         }
         return true;
@@ -886,6 +1020,9 @@ pub fn guarded_apply(name: &str, revert_script: &str, test_cmd: &str, no_revert:
         println!();
         println!("{} keep this session open. In a NEW terminal, check that you can still log in:", color::yellow("⚠"));
         println!("    {}", color::cyan(test_cmd));
+        if let Some(hint) = ssh_test_hint() {
+            println!("  {}", color::gray(&format!("({})", hint)));
+        }
         println!("  {}", color::gray(&format!("no answer within {}s (or this session drops) → sq reverts the change automatically", secs)));
         ask_keep("does the new login work? keep the change?", secs)
     };
@@ -1161,13 +1298,12 @@ pub fn print_answers() {
     }
 }
 
-/// `label  text` lines (label gray, 7 wide), the text wrapped at `width` columns with a hanging indent.
-pub fn labelled(label: &str, text: &str, width: usize, paint: &dyn Fn(&str) -> String) -> Vec<String> {
-    let pad = 8;
+/// `text` wrapped at `width` columns; words are never split.
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut line = String::new();
     for word in text.split_whitespace() {
-        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width.saturating_sub(pad) {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width {
             out.push(std::mem::take(&mut line));
         }
         if !line.is_empty() {
@@ -1176,6 +1312,23 @@ pub fn labelled(label: &str, text: &str, width: usize, paint: &dyn Fn(&str) -> S
         line.push_str(word);
     }
     out.push(line);
+    out
+}
+
+/// `<mark> text` wrapped at 100 columns with the following lines indented under the text: a note in a list.
+pub fn bullet(indent: usize, mark: &str, text: &str) -> Vec<String> {
+    let pad = indent + util::visible_width(mark) + 1;
+    wrap(text, 100usize.saturating_sub(pad))
+        .iter()
+        .enumerate()
+        .map(|(i, l)| if i == 0 { format!("{:indent$}{} {}", "", mark, l) } else { format!("{:pad$}{}", "", l) })
+        .collect()
+}
+
+/// `label  text` lines (label gray, 7 wide), the text wrapped at `width` columns with a hanging indent.
+pub fn labelled(label: &str, text: &str, width: usize, paint: &dyn Fn(&str) -> String) -> Vec<String> {
+    let pad = 8;
+    let out = wrap(text, width.saturating_sub(pad));
     out.iter()
         .enumerate()
         .map(
@@ -1318,8 +1471,13 @@ fn prompt_value(spec: &PromptSpec) -> Option<String> {
     Some(value)
 }
 
-/// `<question> [y/N]:` — only an explicit y/yes confirms.
+/// `<question> [y/N]:` — only an explicit y/yes confirms. Without a terminal there is nobody to ask: exit 1 rather
+/// than read "no" from a pipe or `/dev/null` and report `cancelled` with exit 0, which a script reads as success.
 pub fn confirm(question: &str) -> bool {
+    if !stdin_is_terminal() {
+        eprintln!("{} stdin is not a terminal: add -y to apply without the confirmation", color::bold_red("error:"));
+        std::process::exit(1);
+    }
     print!("{} [y/N]: ", question);
     let _ = io::stdout().flush();
     let mut buf = String::new();
@@ -1643,6 +1801,12 @@ pub fn format_utc_calendar(epoch_secs: u64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC", y, m, d, rem / 3_600, rem % 3_600 / 60, rem % 60)
 }
 
+/// `YYYY-MM-DD` for days since the epoch.
+pub fn format_date(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}", y, m, d)
+}
+
 /// Parse `YYYY-MM-DD` into days since the epoch.
 pub fn parse_date_days(s: &str) -> Option<i64> {
     let mut it = s.split('-');
@@ -1920,6 +2084,75 @@ mod tests {
         assert_eq!((users[2].name.as_str(), users[2].uid, users[2].home.as_str()), ("andy", 1000, "/home/andy"));
         assert!(users[0].has_login_shell() && !users[1].has_login_shell() && users[2].has_login_shell());
         assert_eq!(users[2].gid, 1000);
+    }
+
+    #[test]
+    fn test_accounts_sessions_and_addresses() {
+        // an empty shell field means /bin/sh: that account can log in
+        let users = parse_passwd("svc:x:999:999::/srv/svc:\nandy:x:1000:1000::/home/andy:/bin/bash\n");
+        assert!(users[0].has_login_shell(), "an empty shell is /bin/sh");
+        // accounts from another source (a cloud login service, a directory) are added; a local one of that name wins
+        let extra = parse_passwd("andy:x:2000:2000::/home/other:/bin/sh\nsa_123:x:3000:3000::/home/sa_123:/bin/bash\n");
+        let all = merge_passwd(users.clone(), extra);
+        assert_eq!(all.iter().map(|p| (p.name.as_str(), p.uid)).collect::<Vec<_>>(), vec![("svc", 999), ("andy", 1000), ("sa_123", 3000)]);
+
+        // the kernel's login uid names the account SSH logged in as, also after `su -`; 4294967295 = not set
+        assert_eq!(loginuid_user("1000\n", &users).as_deref(), Some("andy"));
+        assert_eq!(loginuid_user("4294967295", &users), None);
+        assert_eq!(loginuid_user("", &users), None);
+        assert_eq!(loginuid_user("4242", &users), None, "no such account");
+
+        assert_eq!(ssh_test_command_for(22, "andy", Some("203.0.113.5")), "ssh andy@203.0.113.5");
+        assert_eq!(ssh_test_command_for(2222, "andy", None), "ssh -p 2222 andy@<server>");
+        for private in ["10.0.0.5", "172.16.3.4", "192.168.1.9", "100.64.0.1", "169.254.169.254", "127.0.0.1", "fd00::1", "fe80::1", "::1"]
+        {
+            assert!(is_private_address(private), "{}", private);
+        }
+        for public in ["203.0.113.5", "8.8.8.8", "100.128.0.1", "172.32.0.1", "2001:db8::1", "not an address"] {
+            assert!(!is_private_address(public), "{}", public);
+        }
+    }
+
+    #[test]
+    fn test_container_kind() {
+        // systemd-detect-virt has the word where it is installed
+        assert_eq!(container_kind("docker", false, false, ""), Some("docker".to_string()));
+        assert_eq!(container_kind("lxc", true, false, ""), Some("lxc".to_string()));
+        assert_eq!(container_kind("none", true, true, "container=lxc\0"), None, "a VM that happens to hold such a file");
+        // without it (a container image without systemd): the marks the runtimes leave
+        assert_eq!(container_kind("", true, false, ""), Some("docker".to_string()));
+        assert_eq!(container_kind("", false, true, ""), Some("podman".to_string()));
+        assert_eq!(container_kind("", false, false, "PATH=/usr/bin\0container=lxc\0HOME=/root\0"), Some("lxc".to_string()));
+        assert_eq!(container_kind("", true, false, "container=podman\0"), Some("podman".to_string()));
+        assert_eq!(container_kind("", false, false, "PATH=/usr/bin\0container=\0"), None);
+        assert_eq!(container_kind("", false, false, ""), None);
+    }
+
+    #[test]
+    fn test_child_path_root_writes_and_bullets() {
+        // tools like ufw, nft, sysctl and blkid live in sbin, which a login user's PATH often lacks
+        assert_eq!(child_path("/usr/bin:/bin"), "/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin");
+        assert_eq!(child_path("/usr/sbin:/usr/bin::/sbin"), "/usr/sbin:/usr/bin:/sbin:/usr/local/sbin");
+        assert_eq!(child_path(""), "/usr/local/sbin:/usr/sbin:/sbin");
+
+        // a temporary file next to the target, then one rename: never a half-written or empty file
+        let script = root_write_script("/etc/ssh/sshd_config.d/90-sq.conf", "0644");
+        assert!(script.starts_with("umask 022; mkdir -p '/etc/ssh/sshd_config.d' || exit 1;"), "{}", script);
+        assert!(script.contains("mktemp \"${f%/*}/.sq-write.XXXXXX\"") && script.contains("chmod 0644 \"$t\" && mv -f \"$t\" \"$f\""));
+        assert!(script.contains("readlink -f '/etc/ssh/sshd_config.d/90-sq.conf'"), "a symlinked target is written through the link");
+        assert!(script.ends_with("rm -f \"$t\"; exit 1") && !script.contains("tee "));
+
+        let text = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen \
+                    eighteen nineteen twenty twenty-one twenty-two";
+        let lines = bullet(2, "-", text);
+        assert!(lines.len() >= 2 && lines[0].starts_with("  - one two") && lines[1].starts_with("    "), "{:?}", lines);
+        assert!(lines.iter().all(|l| l.chars().count() <= 100), "{:?}", lines);
+        assert_eq!(bullet(0, "*", "short"), vec!["* short"]);
+        assert_eq!(wrap("", 10), vec![""]);
+
+        assert_eq!(format_date(0), "1970-01-01");
+        assert_eq!(format_date(parse_date_days("2026-12-13").unwrap()), "2026-12-13");
+        assert_eq!(format_date(parse_date_days("2028-02-29").unwrap() + 1), "2028-03-01");
     }
 
     #[test]

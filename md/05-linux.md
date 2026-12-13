@@ -5,18 +5,19 @@ Implemented in `src/cli/linux/`. `sq linux` shows, reviews, and updates the conf
 | Module | Responsibility |
 | :--- | :--- |
 | `mod.rs` | Argument routing, help text, the topic registry (`TOPICS`: name, group, actions, description, review collector, runner), and the overall `sq linux review` summary |
-| `sys.rs` | Shared host helpers: `/etc/os-release` detection, binary lookup incl. `/usr/sbin` (not in a normal user's PATH on Debian), `/etc/passwd` / `/etc/group` parsing, `sudo` execution, read-only root access for show/review (`--no-sudo`, tagged `sudo -n env SQ_READ=1`), journal reading (`read_journal`), root-owned file writes, file backups, the **auto-revert timer** (`guarded_apply`), action-flag parsing, prompts with hints, value validation (size, timespan, choice, number, port, `HH:MM`, port lists, key lists, timezone), dates, and review findings (`✓` / `·` / `⚠` / `✗`) |
+| `sys.rs` | Shared host helpers: `/etc/os-release` detection, container detection (`container_guest`), binary lookup incl. `/usr/sbin` (not in a normal user's PATH on Debian), `/etc/passwd` / `/etc/group` parsing, `sudo` execution, read-only root access for show/review (`--no-sudo`, tagged `sudo -n env SQ_READ=1`), journal reading (`read_journal`), atomic root-owned file writes, file backups, the **auto-revert timer** (`guarded_apply`), action-flag parsing, prompts with hints, value validation (size, timespan, choice, number, port, `HH:MM`, port lists, key lists, timezone), dates, and review findings (`✓` / `·` / `⚠` / `✗`) |
 | `ssh.rs` | `ssh`: sshd login settings (drop-in `sshd_config.d/10-sq.conf`) |
 | `firewall.rs` | `firewall`: ufw rules vs. public listening ports |
-| `users.rs` | `users`: accounts, passwords, sudo rights (incl. `%group` rules and Google Cloud's `google-sudoers`), SSH keys (review only) |
+| `users.rs` | `users`: accounts, passwords, sudo rights (full or for some commands only; `%group` rules, aliases, Google Cloud's `google-sudoers` and OS Login), groups that give root-level access, SSH keys (review only) |
 | `logins.rs` | `logins`: SSH logins, failed SSH attempts per address, sudo use and refusals, from the journal (review only) |
 | `sysctl.rs` | `sysctl`: kernel / network hardening (drop-in `sysctl.d/90-sq-hardening.conf`) |
-| `updates.rs` | `updates`: pending & security updates, reboot needed, unattended-upgrades, apt cleanup |
-| `time.rs` | `time`: clock sync (chrony / systemd-timesyncd) and timezone |
-| `memory.rs` | `memory`: RAM, swap, OOM kills, memory pressure; swapfile and `vm.swappiness` (drop-in `sysctl.d/90-sq-memory.conf`) |
+| `updates.rs` | `updates`: pending & security updates with their version changes and what installing them does, apt / dpkg problems, reboot needed, services still running replaced code, unattended-upgrades, apt cleanup |
+| `updates_release.rs` | `updates release`: release support dates (a built-in table merged with the host's `distro-info-data`) and the briefing for the upgrade to the next release: what changes on this server, what to know first, readiness checks, the steps |
+| `time.rs` | `time`: clock sync (chrony / systemd-timesyncd / ntpsec / ntp / openntpd) and timezone |
+| `memory.rs` | `memory`: RAM, swap, OOM kills, memory pressure; swapfile (with its `/etc/fstab` line) and `vm.swappiness` (drop-in `sysctl.d/90-sq-memory.conf`) |
 | `disk.rs` | `disk`: filesystem & inode usage, space users, guided cleanup |
-| `journal.rs` | `journal`: systemd-journald disk usage, size limit, cleanup |
-| `docker.rs` | `docker`: container log limits in `/etc/docker/daemon.json`, log truncation, and exposure: ports published past ufw (matched to their compose `ports:` line; `# sq-firewall-exception`), privileged containers, Docker socket mounts, Docker API on TCP, docker group, default bind address |
+| `journal.rs` | `journal`: systemd-journald disk usage, size limit, storage on disk or in RAM, cleanup |
+| `docker.rs` | `docker`: container log limits in `/etc/docker/daemon.json`, log truncation, restart policies, and exposure: ports published past ufw (matched to their compose `ports:` line; `# sq-firewall-exception`), privileged containers, Docker socket mounts, Docker API on TCP, docker group, default bind address |
 
 ---
 
@@ -29,27 +30,32 @@ sq linux <topic>                 # show (same as `<topic> show`)
 sq linux <topic> review          # check against recommended values, print the fix
 sq linux <topic> update          # write recommended configuration (one explained question at a time)
 sq linux <topic> clean           # one-off cleanup (one explained question per step)
+sq linux updates upgrade         # install this release's pending updates (every version change is shown first)
+sq linux updates release         # read-only briefing for the upgrade to the next Debian release
 ```
+
+Options without an action belong to `show`: `sq linux updates --no-sudo` is `sq linux updates show --no-sudo`.
 
 | Group | Topic | Actions | Description |
 | :--- | :--- | :--- | :--- |
-| security | `ssh` | show · review · update | Password & root login, keyboard-interactive, MaxAuthTries, X11, port. Auto-revert. |
-| security | `firewall` | show · review · update | ufw: default deny incoming, SSH always open, the ports you list. Auto-revert. |
-| security | `users` | show · review | Extra UID 0 accounts, empty passwords, root password vs. sshd, no non-root sudo user, NOPASSWD rules (Google Cloud's `google-sudoers` rule is not flagged) |
+| security | `ssh` | show · review · update | Password & root login, keyboard-interactive, empty passwords, MaxAuthTries, X11, port, `Match` blocks that switch passwords back on, a config sshd itself rejects. Auto-revert. |
+| security | `firewall` | show · review · update | ufw: default deny incoming, SSH always open, the ports you keep; databases and the like open to everyone, ufw not enabled at boot. Auto-revert. |
+| security | `users` | show · review | Extra UID 0 accounts, empty passwords, root password vs. sshd, no non-root sudo user, NOPASSWD rules, `Defaults !authenticate`, rules for ALL users, groups that give root without sudo (lxd, disk, …). Google Cloud's `google-sudoers` and OS Login rules are not flagged |
 | security | `logins` | show · review | SSH logins per user and address, password logins, failed SSH attempts per address, sudo use and refusals, who is logged in |
 | security | `sysctl` | show · review · update | 19 kernel / network hardening settings (never `ip_forward` / `rp_filter`) |
-| maintenance | `updates` | show · review · update · upgrade · clean | Pending security updates, stale package lists, reboot needed, unattended-upgrades, Debian release support |
-| maintenance | `time` | show · review · update | Clock sync service and server, synchronized, several services at once, hardware clock in local time, timezone |
-| maintenance | `memory` | show · review · update | RAM available, swap, `vm.swappiness`, OOM kills, memory pressure, largest processes; adds a swapfile |
+| maintenance | `updates` | show · review · release · update · upgrade · clean | Pending security updates (with `old → new` versions and what installing them does), apt / dpkg problems, stale package lists, reboot needed, services still running replaced code, unattended-upgrades, release support, and the briefing for the upgrade to the next release |
+| maintenance | `time` | show · review · update | Clock sync service and server, synchronized, several services at once, a service not enabled at boot, hardware clock in local time, timezone |
+| maintenance | `memory` | show · review · update | RAM available, swap (and whether it comes back after a reboot), `vm.swappiness`, OOM kills, memory pressure, largest processes; adds a swapfile |
 | maintenance | `disk` | show · review · clean | Filesystem & inode usage, space users (journal, apt cache, unused packages, logs, core dumps, Docker) |
-| maintenance | `journal` | show · review · update · clean | journald disk usage, `SystemMaxUse`, optional `MaxRetentionSec`, vacuum |
-| maintenance | `docker` | show · review · update · clean | json-file log limits (`max-size` / `max-file`), containers still unlimited, truncating big logs; ports published on all interfaces (they bypass ufw), with the compose line to change or `# sq-firewall-exception` to mark one public on purpose, privileged containers, Docker socket mounts, Docker API on TCP, docker group, default bind (`--bind local`) |
+| maintenance | `journal` | show · review · update · clean | journald disk usage, `SystemMaxUse`, optional `MaxRetentionSec`, a journal kept in RAM (`Storage=persistent`), lines journald skips, vacuum |
+| maintenance | `docker` | show · review · update · clean | json-file log limits (`max-size` / `max-file`), containers still unlimited, truncating big logs, running containers without a restart policy; ports published on all interfaces (they bypass ufw), with the compose line to change or `# sq-firewall-exception` to mark one public on purpose, privileged containers, Docker socket mounts, Docker API on TCP, docker group, default bind (`--bind local`) |
 
 `sq linux review` prints every topic's findings and ends with `summary: 11 topics · 5 ok · 6 need attention (ssh, firewall, …)`. A topic needs attention when it has a `⚠` or `✗`. Topics that don't apply (e.g. Docker not installed) report one `·` line and count as ok. A finding that two topics share (Docker's public ports, reviewed by both `firewall` and `docker`) is printed under the first one only. The later topic shows `· 2 more shown under firewall above` and doesn't count them toward its own attention.
 
 ### OS Behavior
 
 - **Linux:** Runs normally. Reads `/etc/os-release` and prints a warning (but continues) if the distribution is not Debian-based (`ID=debian` or `debian` in `ID_LIKE`).
+- **Containers** (LXC, Docker, …): detected with `systemd-detect-virt --container`, or without systemd from `container=` in PID 1's environment, `/.dockerenv`, or `/run/.containerenv`. The host owns the kernel, memory and clock there: `memory update` is refused, a missing swap or time sync service is a `·` note instead of a warning, `time update` leaves sync alone, and `sysctl update` explains a failing `kernel.*` / `fs.*` write (leave those keys out with `--exclude`).
 - **macOS / other OSes:** `show`, `review`, and `sq linux review` exit with `this command manages a Linux host`. `update` and `clean` accept `--dry-run`, which skips host detection and previews the prompts and the file/commands with default values.
 - **Privileges:** `sq` runs as your normal user and calls `sudo` only for the commands that need it (no prefix when already root).
   - `update` / `clean` run `sudo -v` once before making changes, so the password prompt never appears in the middle of the output.
@@ -90,7 +96,7 @@ Each value is resolved in this order: **flag → default with `-y` → interacti
 - **Defaults:** recommended values, or the value sq's own drop-in already sets, so re-running `update` keeps your earlier choices.
 - **`-`** means "leave unset / none" for optional values, or "skip this step".
 - **Ctrl+D** cancels with `cancelled: nothing changed`.
-- **No terminal:** if stdin is not a terminal and a value has no flag, the command exits with `pass <flag> <value> or -y`, so it never hangs in scripts.
+- **No terminal:** if stdin is not a terminal and a value has no flag, the command exits with `pass <flag> <value> or -y`, so it never hangs in scripts. The final `[y/N]` confirmation needs a terminal too: without one (and without `-y`) sq stops with `stdin is not a terminal: add -y to apply without the confirmation`, before anything is changed.
 
 | Flag | Meaning |
 | :--- | :--- |
@@ -104,14 +110,16 @@ Each value is resolved in this order: **flag → default with `-y` → interacti
 
 sq never edits a distribution's main config file when a drop-in directory exists. Each drop-in starts with a `managed by sq` comment, is rewritten idempotently, and deleting it reverts the change.
 
+Files are written atomically: the content goes into a temporary file next to the target (`.sq-write.XXXXXX`), then one rename puts it in place. A full disk or a dropped session leaves the old file as it was, never an empty or half-written one. A symlinked target is written through the link.
+
 | Topic | File | Notes |
 | :--- | :--- | :--- |
 | `ssh` | `/etc/ssh/sshd_config.d/10-sq.conf` | sshd keeps the **first** value it reads, so it must sort before other drop-ins (e.g. `50-cloud-init.conf`) |
 | `sysctl` | `/etc/sysctl.d/90-sq-hardening.conf` | Later files win; a later file that overrides it is reported |
 | `updates` | `/etc/apt/apt.conf.d/52sq-auto-upgrades` | Read after `20auto-upgrades` and `50unattended-upgrades` |
-| `journal` | `/etc/systemd/journald.conf.d/90-sq.conf` | |
-| `docker` | `/etc/docker/daemon.json` (merged: `log-opts`, `ip`) | No drop-in dir exists: other keys are kept, the old file is copied to `daemon.json.sq-bak` |
-| `memory` | `/etc/sysctl.d/90-sq-memory.conf` (`vm.swappiness`); `/swapfile` and its `/etc/fstab` line | `/etc/fstab` is copied to `fstab.sq-bak` before the line is appended |
+| `journal` | `/etc/systemd/journald.conf.d/90-sq.conf` | `SystemMaxUse`, optionally `MaxRetentionSec` and `Storage=persistent`. Later files win; a later file that overrides it is reported |
+| `docker` | `/etc/docker/daemon.json` (merged: `log-opts`, `ip`, `default-network-opts`) | No drop-in dir exists: other keys are kept, the old file is copied to `daemon.json.sq-bak` |
+| `memory` | `/etc/sysctl.d/90-sq-memory.conf` (`vm.swappiness`); `/swapfile` and its `/etc/fstab` line | The fstab line is **appended** by a root script after a copy to `fstab.sq-bak`: nothing that is in the file passes through sq, so it can never be written back shorter |
 | `time` | none (`timedatectl`, `systemctl`) | |
 | `firewall` | ufw's own rule files (via `ufw` commands) | Backed up for the auto-revert |
 
@@ -142,34 +150,57 @@ A wrong sshd or firewall setting can lock you out of a VPS. `ssh update` and `fi
 
 ### `sq linux ssh` / `show`
 
-Effective values from `sshd -T` (needs root; otherwise parsed from the config files) for `PasswordAuthentication`, `KbdInteractiveAuthentication`, `PermitRootLogin`, `PubkeyAuthentication`, `PermitEmptyPasswords`, `MaxAuthTries`, `X11Forwarding`. Each value shows the file that sets it, or `(default)`. Also shows the ports, the authorized key count for your login user (`SUDO_USER` or the current user) and root, the service state, and every config file in read order.
+Effective values from `sshd -T` (needs root; otherwise parsed from the config files) for `PasswordAuthentication`, `KbdInteractiveAuthentication`, `PermitRootLogin`, `PubkeyAuthentication`, `PermitEmptyPasswords`, `MaxAuthTries`, `X11Forwarding`. Each value shows the file that sets it, or `(default)`. Also shows the ports, the authorized key count for your login user (`SUDO_USER` or the current user) and root, the service state, and every config file in read order (a file that can't be read without root is listed as `unreadable`).
 
-The config parser follows sshd's rules: `Include` expands in place like sshd's `glob(3)` (`*`, `?`, `[0-9]` classes, wildcards in directory names too, dotfiles skipped, results sorted, relative paths under `/etc/ssh`), nested includes are followed, the **first** value of a keyword wins, `Port` lines **accumulate**, values inside `Match` blocks are conditional (ignored, with a `·` note), and `ChallengeResponseAuthentication` is read as `KbdInteractiveAuthentication`.
+The config parser follows sshd's rules:
+
+- `Include` expands in place like sshd's `glob(3)` (`*`, `?`, `[0-9]` classes, wildcards in directory names too, dotfiles skipped, results sorted bytewise, relative paths under `/etc/ssh`), and nested includes are followed.
+- The **first** value of a keyword wins. `Port` lines **accumulate**.
+- A trailing `# comment` on a line is not part of the value.
+- Values inside `Match` blocks are conditional: they never count as the global value. The four that can switch a password path back on (`PasswordAuthentication`, `KbdInteractiveAuthentication`, `PermitEmptyPasswords`, `PermitRootLogin`) are kept for the review.
+- `ChallengeResponseAuthentication` is read as `KbdInteractiveAuthentication`.
+- With socket activation (`ssh.socket`), the ports come from the socket unit.
+
+**Whether a password alone gets in** (`password_logins`) decides how several findings are rated. It is true with `PasswordAuthentication yes`, or with `KbdInteractiveAuthentication yes` plus `UsePAM yes` (PAM asks for the account's password). It is false when `AuthenticationMethods` makes the password one step of several (`publickey,password`, `publickey,keyboard-interactive`).
 
 ### `sq linux ssh review`
 
 | Check | Result |
 | :--- | :--- |
-| `PasswordAuthentication yes` | `✗`, fix: `sq linux ssh update` |
-| Login user has no authorized key | `⚠` add one first (`ssh-copy-id`) |
-| `PermitRootLogin yes` | `✗`; `prohibit-password` / `no` are `✓` |
-| `KbdInteractiveAuthentication yes` with `UsePAM yes` while passwords are off | `⚠` (PAM can still ask for a password) |
+| `sshd -t` fails: sshd rejects its own configuration | `✗` with sshd's message. sshd keeps running for now, but it won't start again after a restart or a reboot |
+| A config file can't be read and `sshd -T` isn't available (`--no-sudo`) | `·` the settings can't be judged: sshd keeps the first value it reads, and that file may come first. Only the key check follows |
+| `PasswordAuthentication yes` | `✗`, fix: `sq linux ssh update`. `·` when `AuthenticationMethods` makes the password one step of several |
+| `PubkeyAuthentication no` | `⚠` SSH keys are switched off |
+| Login user has no authorized key | `⚠` add one first (`ssh-copy-id`) while a password still gets in. `·` once passwords are off (that account can't log in over SSH), or when sshd also takes keys through `AuthorizedKeysCommand` / `TrustedUserCAKeys` (a cloud login agent, certificates) |
+| `PermitRootLogin yes` | `✗` while a password alone gets in. `⚠` with passwords off: only `PasswordAuthentication no` keeps root's password out. `·` when `AuthenticationMethods` sets several steps for every account, root included. `prohibit-password`, `forced-commands-only`, and `no` are `✓` |
+| `KbdInteractiveAuthentication yes` with `UsePAM yes` while passwords are off | `⚠` (PAM can still ask for a password). `·` when `AuthenticationMethods` uses keyboard-interactive as a login step (a one-time code): sq leaves it alone |
 | `PermitEmptyPasswords yes` | `✗` |
 | `MaxAuthTries` > 4 | `·` (3 or 4 is stricter) |
 | `X11Forwarding yes` (Debian's default config) | `⚠` |
 | Port | `·` (22 is fine: a custom port only reduces log noise) |
-| A file read earlier than `10-sq.conf` overrides it | `⚠` naming that file |
+| A `Match` block sets one of the four password keywords to `yes` while the global value isn't | `⚠` naming the criteria and the file (sq doesn't edit `Match` blocks). `·` when the block only matches internal addresses (`Match Address 10.0.0.0/8`). Other `Match` blocks get one `·` note |
+| A value differs from sq's drop-in because another file sets it | `⚠` naming that file |
 | No `Include` (outside `Match`, at any nesting level) matches `sshd_config.d/10-sq.conf` | `⚠` (the drop-in would be ignored). Not reported when a config file couldn't be read: the Include may be in it |
+
+**A value the update can't change.** sshd keeps the first value it reads. When a value comes from a line read **before** sq's drop-in (a line above the `Include` in `sshd_config`, or a drop-in that sorts before `10-sq.conf`), `sq linux ssh update` can't change it. The finding then names the way out instead of that fix:
+
+```text
+⚠ X11Forwarding yes: not needed on a server (/etc/ssh/sshd_config.d/05-early.conf)
+    set in /etc/ssh/sshd_config.d/05-early.conf, which sshd reads before sq's drop-in: the first value wins, so sq linux ssh update can't change it
+    change the line there, then: sudo systemctl reload ssh
+```
 
 ### `sq linux ssh update [--password-auth yes|no] [--root-login prohibit-password|no|forced-commands-only|yes] [--port N] [--max-auth-tries 1-10] [--x11 yes|no] [--no-revert] [-y] [--dry-run]`
 
-Prompts (defaults: `no`, `prohibit-password`, current port, `3`, `no`) and writes:
+Prompts (defaults: `no`, `prohibit-password`, current port, `3`, `no`) and writes the drop-in below. A value the server already has **stricter** than the recommendation (`PermitRootLogin no`, `MaxAuthTries 2`) is proposed as it is: update never loosens a setting by itself.
 
 ```text
 # managed by sq: `sq linux ssh update` rewrites this file, delete it to revert
 # sshd keeps the first value it reads: this file sorts before other drop-ins (e.g. 50-cloud-init.conf)
 PasswordAuthentication no
-KbdInteractiveAuthentication no      # only with PasswordAuthentication no
+KbdInteractiveAuthentication no      # only with PasswordAuthentication no; left out when AuthenticationMethods needs it
+ChallengeResponseAuthentication no   # only on OpenSSH before 8.7, where it is a setting of its own
+PermitEmptyPasswords no
 PermitRootLogin prohibit-password
 MaxAuthTries 3
 X11Forwarding no
@@ -178,19 +209,28 @@ Port 2222                            # only when not 22
 
 **Refused (lockout guards):**
 - Any update when `sshd_config` doesn't include the drop-in (every file was readable and no `Include` matches `sshd_config.d/10-sq.conf`): sshd would silently ignore it. sq prints the line to add: `Include /etc/ssh/sshd_config.d/*.conf`.
-- `PasswordAuthentication no` when your login user has no key in `authorized_keys`.
+- Any update while `sshd -t` already fails: a change could not be validated, and no reload would load it. sq prints sshd's message and changes nothing (`--dry-run` only warns). The check runs again right before the backup, for the case where reading the config needed the sudo password.
+- `PasswordAuthentication no` while `PubkeyAuthentication` is `no`: nobody could log in.
+- `PasswordAuthentication no` when your login user has no key in `authorized_keys`. When sshd also takes keys through `AuthorizedKeysCommand` / `TrustedUserCAKeys`, sq only warns: the login test decides.
 - `PermitRootLogin no` (or `forced-commands-only`) when you are logged in as root.
 - `prohibit-password` when you're root and root has no key.
 - A new `Port` when another file already has a `Port` line: sshd listens on **every** Port line, so a drop-in can't replace it.
+- A new `Port` when sshd is started by `ssh.socket` and the socket generator isn't installed: the socket unit holds the port, so a `Port` line changes nothing.
 - A port that another process already listens on.
 
-**Then:** writes the file → `sshd -t` (on failure the previous file is restored and nothing is reloaded) → if the port changed and ufw is enabled, `ufw allow <port>/tcp comment 'sq: ssh'` (open to everyone, like the firewall topic's SSH rule) → `systemctl reload ssh` (or `daemon-reload` + `restart ssh.socket` when socket-activated) → the keep-or-revert confirmation. With a port change under ufw, the ufw rule files are backed up as well, and the revert also runs `ufw reload`, so a revert removes the new port's rule too. A port change also reminds you to open it in your provider's cloud firewall. Re-running with the same values prints `✓ already up to date`.
+**Values an earlier file decides** are listed before the file is shown, e.g. `⚠ X11Forwarding stays yes: /etc/ssh/sshd_config is read before sq's drop-in, and sshd keeps the first value it reads`, with `change the line there, then: sudo systemctl reload ssh`. The drop-in still says what sq wants there.
+
+**Then:** writes the file → `sshd -t` (on failure the previous file is restored and nothing is reloaded) → if the port changed and ufw is enabled, `ufw allow <port>/tcp comment 'sq: ssh'` (open to everyone, like the firewall topic's SSH rule) → `systemctl reload ssh` (or `daemon-reload` + `restart ssh.socket` when socket-activated) → the keep-or-revert confirmation. With a port change under ufw, the ufw rule files are backed up as well, and the revert also runs `ufw reload`, so a revert removes the new port's rule too. A port change also reminds you to open it in your provider's cloud firewall.
+
+**Afterwards** sq reads the configuration again and reports what still differs from the file it wrote: values an earlier file decides (as above), and `… is still yes (not from /etc/ssh/sshd_config.d/10-sq.conf)` for anything else that decides a value (a `Match all` block, an option on sshd's command line).
+
+Re-running with the same values prints `✓ already up to date`. When the drop-in already says everything and only values an earlier file decides differ, it prints `✓ /etc/ssh/sshd_config.d/10-sq.conf says this already: nothing to write`, followed by those values.
 
 ---
 
 ## 4. Topic: `firewall` (ufw)
 
-**Detection:** ufw active (`ufw status verbose`; `ufw show added` lists rules while ufw is inactive), firewalld active, or an nftables `hook input` chain with `policy drop`. Public listeners come from `ss -tulnH` (`-p` with root for process names). Loopback and link-local addresses don't count as public.
+**Detection:** ufw active (`ufw status verbose`; `ufw show added` lists rules while ufw is inactive), firewalld active, or another packet filter that drops incoming traffic by default: an nftables `hook input` chain with `policy drop`, or iptables rules that do the same (`-P INPUT DROP`, or an `INPUT` rule that drops or rejects everything; legacy iptables tables included). Public listeners come from `ss -tulnH` (`-p` with root for process names). Loopback and link-local addresses don't count as public.
 
 **Reading ufw's output:**
 - **`ufw status`:** each rule line is split at the action word (`ALLOW`, `LIMIT`, `DENY`, `REJECT`, with optional `IN` / `OUT`). A long `To` column such as `51820,51821/udp on wg0` leaves only one space before the action, so it can't be split at double spaces. The `(v6)` marker may appear before or after `on <iface>`. App-profile rules read `22/tcp (OpenSSH)` or `80,443/tcp (Nginx Full (v6))`: their ports count as open, but sq doesn't manage (or delete) them.
@@ -207,26 +247,35 @@ Port 2222                            # only when not 22
 
 **`review`:**
 - `✗` no host firewall (the note mentions that a cloud firewall may still filter).
+- `✓` firewalld, or another packet filter (nftables / iptables), is active. sq manages ufw only, so a `·` line names the command that shows the rules (`firewall-cmd --list-all`, `nft list ruleset`).
+- `·` the rules need root (`ufw is enabled; its rules need root`, `nftables rules need root to check`) with `--no-sudo`.
 - `✗` ufw default incoming policy `allow` (`deny` and `reject` are both `✓`).
 - `✗` SSH port not allowed (new logins blocked).
+- `⚠` ufw is active now, but `ufw.service` is not enabled: after a reboot the firewall stays off. The update adds `systemctl enable ufw`.
+- `⚠` `open to everyone, though rarely meant to be: 5432/tcp (postgres) is a database`: a ufw rule lets everyone reach a service that should rarely face the internet. It is recognized by its process first, then by its port: databases (mysqld, mariadbd, postgres, mongod; 3306, 5432, 1433, 1521, 27017), caches (redis, valkey, memcached; 6379, 11211), a search index (9200, 9300), the Docker API without TLS (2375), etcd, the RPC port mapper (111), NFS (2049), Windows file sharing (139, 445), telnet (23), and remote desktops (3389, 5900–5903). The details say how to reach it instead: an SSH tunnel, a VPN, or `sudo ufw allow from <address> to any port <port> proto tcp`.
+- `·` ufw has `IPV6=no` in `/etc/default/ufw` while the server has a public IPv6 address: ufw then drops all IPv6 traffic, in and out.
 - `·` SSH port allowed only through rules of its own that are restricted, e.g. `from 203.0.113.5` (an admin IP) or `on interface wg0` (a VPN): logins from anywhere else are blocked. That's usually deliberate, so sq only reports it.
 - `⚠` SSH port without any rule of its own, reachable only through a whole-interface rule (`ufw allow in on tailscale0`, `lxdbr0`, `docker0`): every other interface blocks new logins. It may be a VPN-only setup on purpose, or an accidental lockout through a bridge interface.
-- `⚠` ports reachable from the internet when there's no firewall.
+- `⚠` ports reachable from the internet when there's no firewall, with a `rarely meant to be public: …` line for databases and the like among them.
 - `·` lines for what's open to everyone and what's `open only on specific interfaces`, `✓` for listeners blocked by ufw, `·` for allowed ports nothing listens on. Docker's ports are left out of these three lines: ufw's rules don't decide them.
 - Ports Docker publishes on all interfaces get the same per-container findings as `sq linux docker review` (see [§13](#13-topic-docker-container-logs--exposure)): `⚠ container alist publishes 5244/tcp to everyone (Docker's ports aren't filtered by ufw)`, with the compose file and line to change, or how to mark the port public on purpose. A `·` line `why ufw doesn't apply to Docker's ports` follows, explaining the iptables path.
   - When `docker inspect` isn't available (no docker group, no sudo), the review falls back to the `docker-proxy` listeners: `⚠ open to everyone through Docker, past ufw: 5241/tcp, 5244/tcp`, with the general options (publish on `127.0.0.1`, `sq linux docker update --bind local`, `DOCKER-USER` or the cloud firewall, the `# sq-firewall-exception` marker).
 
   `·` when Docker is installed but publishes nothing on all interfaces.
+- With `"iptables": false` in Docker's `daemon.json`, Docker writes no firewall rules. Its published ports are then filtered like any other port: a `·` line says so, the per-container warnings are left out, and a `docker-proxy` listener is rated (and asked about in `update`) like any other listener.
 
 **`update [--allow <ports>|-] [--ssh allow|limit] [--no-revert] [-y] [--dry-run]`** (ufw only):
-- Refuses when firewalld or an nftables ruleset is already filtering.
+- Refuses when firewalld or another packet filter (an nftables ruleset, iptables rules) is already filtering: running both conflicts.
 - Asks one question per port (the SSH port is always kept and not asked, including the port of the current session):
   - **`keep 80/tcp open to everyone? [Y/n]`** for each simple rule open now, and `open 80/tcp …? [Y/n]` for 80 / 443 when a web server listens there. `now:` says whether it is open and what listens (`open to everyone · caddy listens`, or `nothing listens on it now`).
   - **`open 9000/tcp to everyone? [y/N]`** for each service that listens on all interfaces but ufw blocks (`now: blocked · python3 listens on all interfaces`). Docker's ports aren't asked: ufw doesn't filter them (see `review`).
+  - **While ufw is not active yet,** nothing is blocked, and the questions say so: `now: reachable: no firewall is active · python3 listens on all interfaces`, asked as `keep 9000/tcp reachable for everyone? [y/N]`. Saying no is what takes the port off the internet once ufw is on.
+  - **Databases and the like** (the same list as in `review`) get the advice to close them: `no (n): this is a database, a common target. Reach it through an SSH tunnel (ssh -L) or a VPN`.
+  - **Ports open through a rule sq doesn't manage** (a multi-port rule `80,443/tcp`, an app profile) aren't asked. A `·` note says which rule keeps them open and how to change it (`sudo ufw status numbered`, then `sudo ufw delete <number>`).
   - **other ports to open?** (comma-separated, `-` = none) for services you'll start later.
   - **SSH rule:** `allow`, or `limit` (an address that opens 6 or more connections within 30 s is blocked for a while).
   - `your answers:` lists `· 80/tcp  open (unchanged)`, `✓ 443/tcp  open → closed`, `✓ 9000/tcp  blocked → open`.
-  - `--allow <ports>|-` skips the port questions and sets the whole list at once: the current simple rules plus `80/tcp` / `443/tcp` when a web server listens publicly, by default with `-y`.
+  - `--allow <ports>|-` skips the port questions and sets the whole list at once. Its default (used with `-y`) is the simple rules that exist. When ufw is turned on for the first time, `80/tcp` / `443/tcp` are added if a web server of this host listens there, so enabling the firewall doesn't take a website down. With ufw already active, a blocked web port stays blocked unless you ask for it.
 - Plans the commands:
   - installs ufw if missing (before the backup, so a revert restores the fresh defaults);
   - `ufw default deny incoming` unless the incoming policy already is `deny` or `reject`;
@@ -234,45 +283,59 @@ Port 2222                            # only when not 22
   - `ufw <allow|limit> <ssh>/tcp comment 'sq: ssh'`, unless that exact rule already exists;
   - `ufw allow <port> comment 'sq'` for ports not already open to everyone (including via multi-port or app-profile rules). A rule this same plan deletes doesn't count as keeping a port open;
   - `ufw delete <allow|limit> <port>` for simple open rules you removed from the list;
-  - `ufw --force enable` when inactive.
+  - `ufw --force enable` when inactive;
+  - `systemctl enable ufw` when the unit isn't enabled at boot.
 - **SSH is always opened to everyone.** When the SSH port is currently allowed only from some addresses or on some interfaces (an admin-IP allowlist, SSH over a VPN), the update prints e.g. `⚠ SSH 22/tcp is allowed only from 203.0.113.5 now: this update also opens it to everyone (sq always keeps SSH reachable)`. If you want SSH reachable only from your IPs or through a VPN, manage ufw yourself and don't run `firewall update`.
-- Rules restricted to an address or interface are listed as `kept as is`.
+- Rules restricted to an address or interface, multi-port rules, and app profiles are listed as `kept as is (not managed by sq)`.
+- A rerun with nothing to change prints `✓ already up to date (ufw active, rules match)`.
 - Applied with the keep-or-revert confirmation. The revert restores `/etc/ufw/user*.rules`, `/etc/default/ufw`, and `/etc/ufw/ufw.conf`, then runs `ufw reload` (or `ufw --force disable` if ufw was inactive before).
 
 ---
 
 ## 5. Topic: `users` (review only)
 
-Accounts with a login shell (plus every UID 0 account). For each: uid, sudo rights and where they come from, password state from `/etc/shadow` (`set`, `locked` for `!`/`*`, `EMPTY`), and authorized key count. sudoers are read from `/etc/sudoers` and `/etc/sudoers.d/*`, skipping names that sudo itself ignores (containing `.` or ending in `~`).
+Accounts with a login shell (plus every UID 0 account). For each: uid, sudo rights and where they come from, password state from `/etc/shadow` (`set`, `locked` for `!`/`*`, `EMPTY`), and authorized key count. The accounts come from `/etc/passwd` plus every other account source (`getent passwd`, given 5 s): a cloud login service such as Google OS Login, or a directory.
 
-**Who has sudo.** The `sudo` column shows the source, e.g. `yes (sudo)`, `yes (google-sudoers)`, `yes (sudoers)`:
+sudoers are read from `/etc/sudoers`, `/etc/sudoers.d/*`, and whatever `#include` / `@includedir` lines name (`/var/google-sudoers.d`), skipping names that sudo itself ignores (containing `.` or ending in `~`).
+
+**Who has sudo.** *Full* sudo means a rule for every command as root (`ALL=(ALL) ALL`). The `sudo` column shows where it comes from, e.g. `yes (sudo)`, `yes (google-sudoers)`, `yes (sudoers)`:
 - members of `sudo`, `admin`, `wheel`, or `google-sudoers`: supplementary members from `/etc/group`, plus the users whose primary group it is;
-- members of any group named in a sudoers rule (`%ops ALL=…`, or by gid `%#1500 ALL=…`);
-- users named in a rule (`sudoers`). The user list is comma separated (`andy, %ops ALL=…`); negations (`!bob`) are skipped.
+- members of any group with such a rule (`%ops ALL=…`, or by gid `%#1500 ALL=…`);
+- users named in such a rule (`sudoers`), directly or through a `User_Alias`. The user list is comma separated (`andy, %ops ALL=…`); negations (`!bob`) are skipped;
+- every account, when a rule is written for `ALL` users.
 
-Without root, sudoers can't be read and only the four groups count.
+A rule that covers **some commands only**, or runs them as another account than root (`deploy ALL=(root) /usr/bin/systemctl restart app`), doesn't make an admin. The column shows `some commands`, and the review lists those accounts in a `·` line with the command that shows what exactly they may run (`sudo -l -U <user>`).
 
-**Google Cloud.** The guest agent creates an account for every SSH key in the project or instance metadata, adds it to `google-sudoers`, and writes `%google-sudoers ALL=(ALL:ALL) NOPASSWD:ALL` to `/etc/sudoers.d/google_sudoers`. It rewrites that file, so editing it by hand is pointless. sq counts those accounts as sudo users and reports the rule as `·` (`NOPASSWD sudo for %google-sudoers (<members>) comes from Google Cloud's guest agent: not flagged`) instead of a NOPASSWD warning; `show` marks it `managed by Google's guest agent`.
+Without root (`--no-sudo`), sudoers can't be read: only the four groups count, the review says `sudoers rules need root to check`, and it doesn't claim that no sudo user exists.
+
+**Google Cloud.** The guest agent creates an account for every SSH key in the project or instance metadata, adds it to `google-sudoers`, and writes `%google-sudoers ALL=(ALL:ALL) NOPASSWD:ALL` to `/etc/sudoers.d/google_sudoers`. It rewrites that file, so editing it by hand is pointless. sq counts those accounts as sudo users and reports the rule as `·` (`NOPASSWD sudo for %google-sudoers (<members>) comes from Google Cloud's guest agent: not flagged`) instead of a NOPASSWD warning; `show` marks it `managed by Google's guest agent`. With **OS Login**, the per-user rules under `/var/google-sudoers.d` (granted by an IAM role) get the same treatment.
 
 | Check | Result |
 | :--- | :--- |
 | Other accounts with UID 0 | `✗` |
 | Empty password | `✗`, fix: `sudo passwd -l <user>` |
-| Root has a password and sshd allows root password login | `✗`, fix: `sq linux ssh update` (`·` if sshd doesn't allow it; `✓` when locked) |
-| No non-root sudo user | `⚠`, fix: `sudo adduser NAME && sudo usermod -aG sudo NAME` (`✓ sudo users: …` otherwise) |
-| NOPASSWD sudo rule (common on cloud images: `90-cloud-init-users`) | `⚠` (whoever holds that account's SSH key gets root), fix: `sudo visudo -f <file>`. `%google-sudoers` is `·` |
-| Login shell but no password and no key | `·` |
+| Root has a password and sshd lets root log in with it (`PermitRootLogin yes` and a password alone gets in) | `✗`, fix: `sq linux ssh update` (`·` if sshd doesn't allow it; `✓` when locked) |
+| No non-root sudo user | `⚠`, fix: `sudo adduser NAME && sudo usermod -aG sudo NAME` (`✓ sudo users: …` otherwise). Only when sudoers could be read |
+| sudo for some commands only | `·` with the accounts |
+| A sudoers rule for `ALL` users | `⚠` (every account can use sudo), fix: `sudo visudo -f <file>` |
+| `Defaults !authenticate` (for everyone, a user, or a group) | `⚠` (sudo never asks for a password, whatever the rules say), fix: `sudo visudo -f <file>` |
+| NOPASSWD rule for everything (common on cloud images: `90-cloud-init-users`) | `⚠` (whoever holds that account's SSH key gets root), fix: `sudo visudo -f <file>`. `%google-sudoers` and OS Login rules are `·` |
+| NOPASSWD rule for some commands only | `·` naming the commands |
+| Accounts without sudo in a group that gives root-level access: `lxd`, `incus-admin` (can start a privileged container), `libvirt` (virtual machines on the host's disks), `disk` (reads and writes the disks directly), `shadow` (reads the password hashes) | `⚠`, fix: `sudo gpasswd -d <user> <group>` |
+| Accounts that accept SSH keys | `·` with the key count per account |
+| Login shell but no password and no key | `·` (not when sshd also takes keys through a login agent or certificates) |
 
 ---
 
 ## 6. Topic: `logins` (review only)
 
-Reads the journal: `journalctl -o short-iso --since=-<days>d -t sshd -t sshd-session -t sudo` (OpenSSH 9.8+ logs connections as `sshd-session`). Root gives the full view. Without root (or with `--no-sudo`), members of `adm` / `systemd-journal` still see everything; anyone else gets a partial view, which the review notes. `--days <1-365>` sets the window (default 7).
+Reads the journal: `journalctl -o short-iso --since=-<days>d -t sshd -t sshd-session -t sudo` (OpenSSH 9.8+ logs connections as `sshd-session`). Root gives the full view. Without root (or with `--no-sudo`), members of `adm` / `systemd-journal` still see everything; anyone else gets a partial view, which the review notes. `--days <1-365>` sets the window (default 7). On a host without `journalctl`, the topic reports `journalctl not found: this host does not use systemd-journald (skipped)`.
 
-- **SSH logins:** `Accepted <method> for <user> from <address> port <port>`, grouped by user, address, and method, with a count and the last time.
-- **Failed attempts:** one attempt is one connection (address + source port) with an authentication failure that never logged in: `Failed …`, `Invalid user …`, `Connection closed by authenticating|invalid user …`, `Disconnected from …`, `maximum authentication attempts exceeded`. OpenSSH logs several lines per connection, so counting lines would inflate the numbers. A mistyped password followed by a login on the same connection isn't a failure.
+- **SSH logins:** `Accepted <method> for <user> from <address> port <port>`, grouped by user, address, and method, with a count and the last time. A login that passed a key and then a second step (`Partial publickey` followed by `Accepted keyboard-interactive/pam`) is shown with both steps (`publickey+keyboard-interactive/pam`) and isn't a password login.
+- **Failed attempts:** one attempt is one connection (address + source port) with an authentication failure that never logged in: `Failed …`, `Invalid user …`, `Connection closed by authenticating|invalid user …`, `Connection reset by authenticating|invalid user …`, `Disconnected from …`, `Disconnecting authenticating|invalid user …`, `maximum authentication attempts exceeded`. OpenSSH logs several lines per connection, so counting lines would inflate the numbers. A mistyped password followed by a login on the same connection isn't a failure.
 - **sudo:** commands per user (`user : TTY=… ; COMMAND=…`) and refusals: `incorrect password`, `not in sudoers`, `command not allowed`. `a password is required` (`sudo -n` without cached credentials) isn't a refusal, and sq's own read-only checks (`COMMAND=/usr/bin/env SQ_READ=1 …`) aren't counted as use. `pam_unix` lines are ignored.
 - **Logged in now:** `who`.
+- **How far back the journal goes:** when the oldest entry is younger than the window asked for (the journal's size limit removed the rest), `show` and `review` say from when it starts: logins and attempts before that are gone.
 
 **`show`:** logged in now; a table of SSH logins (user, from, method, count, last); failed attempts per address (the 10 busiest, with the accounts tried and the last time); sudo per user (commands, refusals, last).
 
@@ -281,13 +344,15 @@ Reads the journal: `journalctl -o short-iso --since=-<days>d -t sshd -t sshd-ses
 | Check | Result |
 | :--- | :--- |
 | SSH logins per user (count, addresses, last) | `·` (`no SSH logins in the last 7d` when none) |
-| Password or keyboard-interactive login accepted | `⚠`, fix: `sq linux ssh update` |
+| Password or keyboard-interactive login accepted (without a key) | `⚠`, fix: `sq linux ssh update` |
 | root logged in over SSH | `·` |
 | No failed attempts | `✓` (`· … visible` in a partial view) |
 | Failed attempts with key-only login | `·` with the top 3 addresses: harmless |
 | Failed attempts while sshd accepts passwords | `⚠` (password guessing), fix: `sq linux ssh update` |
 | sudo refused: not in sudoers / command not allowed | `⚠` |
 | sudo wrong password, sudo use per user, logged in now | `·` |
+| The journal doesn't reach back the whole window | `·` with the date it starts |
+| The journal can't be read (no root, not in `adm`) | `·` |
 
 ---
 
@@ -303,8 +368,26 @@ Recommended set (19 keys):
 
 `ip_forward` and `rp_filter` are left alone because Docker, Kubernetes, and VPNs depend on them.
 
-- **`show`:** a table of key, current value (from `/proc/sys`, no root needed), recommended value, and the file that sets it. Files are read in boot order: `sysctl.d` from `/etc` → `/run` → `/usr/local/lib` → `/usr/lib` by file name, then `/etc/sysctl.conf`. Globs and the `-key` / `a/b/c` forms are understood.
-- **`review`:** `⚠ key = current → recommended: why` per difference, with indented `why:` (the risk) and `breaks:` (side effects) lines, once per kind of key (e.g. the `all` and `default` variants share them), plus `leave it out … if …` when there's a case for skipping it. A key you excluded is `·` instead. `⚠` when a file later in boot order overrides sq's value. Keys missing on this kernel are skipped.
+**A stricter value counts as matching.** `kernel.kptr_restrict = 2` (hides kernel addresses from root too), `kernel.yama.ptrace_scope = 2` / `3`, `tcp_syncookies = 2`, and a negative IPv6 `accept_source_route` are not reported, and `update` writes them as they are: applying sq's file never loosens a setting.
+
+**Interfaces that exist already.** `all` and `default` don't reach every interface. For IPv6 `accept_redirects` only the interface's own value counts; for IPv4 an interface accepts redirects when `all` **or** its own value is on, and sends them when it forwards and either says so. sq therefore checks each real interface (not loopback, nor the bridges and veth pairs of container tooling) by the kernel's own rules, and its drop-in ends with pattern lines for them:
+
+```text
+# the same for every interface that exists already: all / default do not reach those
+-net.ipv4.conf.*.accept_redirects = 0
+-net.ipv6.conf.*.accept_redirects = 0
+-net.ipv4.conf.*.send_redirects = 0
+```
+
+Pattern lines need procps ≥ 3.3.17 and systemd ≥ 247 (Debian 11+). On older systems the review names the interface and the line to add by hand. Source routing needs no pattern: there `all` decides for every interface.
+
+- **`show`:** a table of key, current value (from `/proc/sys`, no root needed), recommended value, and the file that sets it. Files are read the way `systemd-sysctl` does at boot: `*.conf` from `/etc/sysctl.d` → `/run/sysctl.d` → `/usr/local/lib/sysctl.d` → `/usr/lib/sysctl.d`, sorted by file name (a file in `/etc` replaces one of the same name further down), the last assignment winning. `/etc/sysctl.conf` counts only through its `99-sysctl.conf` link. When ufw is enabled, its own file (`IPT_SYSCTL` in `/etc/default/ufw`, by default `/etc/ufw/sysctl.conf`) is applied after all of them each time ufw starts, so its values have the last word. Globs and the `-key` / `a/b/c` forms are understood.
+- **`review`:** `⚠ key = current → recommended: why` per difference, with indented `why:` (the risk) and `breaks:` (side effects) lines, once per kind of key (e.g. the `all` and `default` variants share them), plus `leave it out … if …` when there's a case for skipping it. A key you excluded is `·` instead. Keys missing on this kernel are skipped. Also:
+  - `⚠ net.ipv6.conf.eth0.accept_redirects = 1: eth0 still accepts ICMP redirects, the all / default settings do not reach an interface that already exists`, fix: `sq linux sysctl update` (it adds the pattern lines).
+  - `⚠` when a file later in boot order overrides sq's value with a looser one (`key = 1 from /etc/ufw/sysctl.conf overrides /etc/sysctl.d/90-sq-hardening.conf at boot`). A later file that sets something stricter is no problem.
+  - `⚠` `/etc/sysctl.conf has N setting(s) that nothing applies at boot`: systemd only reads `/etc/sysctl.d/*.conf`, and Debian 13 dropped the `99-sysctl.conf` link. The details give the move: `sudo mv /etc/sysctl.conf /etc/sysctl.d/99-local.conf`.
+  - `·` `fs.suid_dumpable` on Ubuntu while apport runs: the crash reporter sets it to 2 every time it starts, so sq's file can't hold 0 against it (`sudo systemctl disable --now apport` to keep 0).
+  - `·` `net.ipv4.ip_forward` with its value (left alone).
 - **`update [--exclude <keys>|-]`:** asks one yes/no question per setting that differs, `[1/2]`, `[2/2]`, …. Variants of one setting (`all` / `default`, IPv4 / IPv6) share a question (`change both keys from 1 to 0?`). Each question shows:
   - The keys with `current → recommended`.
   - `does`: what the setting does.
@@ -322,7 +405,7 @@ Recommended set (19 keys):
 
   - Enter takes the answer in capitals: yes, or no for a key you left out last time (`you left this out last time`). Anything but y / n asks again. Ctrl-D cancels without changes.
   - `your answers:` then lists `✓ key  0 → 1` or `· key  stays 0 (left out)`. sq shows the drop-in it will write (the keys you said yes to, plus the ones that already match) and asks `write this file and apply it now? [y/N]`.
-  - It then runs `sudo sysctl -p <file>` and verifies the values are active. Keys you said no to keep their current value.
+  - It then runs `sudo sysctl -p <file>` and verifies the values are active. Keys you said no to keep their current value. In a container, where `kernel.*` and `fs.*` belong to the host, a failing `sysctl -p` is explained: leave those keys out with `--exclude`.
   - `--exclude <keys|->` or `-y` skips the questions: the explanations are still printed, and `-y` keeps the keys left out last time. Without a terminal, one of them is required.
 
   | Setting | Recommended | Why | Can break | Advice |
@@ -344,29 +427,202 @@ Recommended set (19 keys):
 
 ## 8. Topic: `updates`
 
-- **`show`:**
-  - Pending updates: `apt-get -s upgrade --with-new-pkgs` on the cached lists, no root needed. A package is "security" when its origin contains `-security`. Packages kept back are listed too.
-  - Package list age, running vs. newest installed kernel, and `/run/reboot-required(.pkgs)`. Only kernels of the **same flavor** as the running one count (`6.1.0-28-amd64` → `amd64`, `6.8.0-45-generic` → `generic`), so a `-cloud-amd64` kernel installed next to `-amd64` isn't mistaken for a pending update. When a name is ambiguous (`6.12.22-686-pae`: ABI `686` with flavor `pae`, or flavor `686-pae`), any shared reading counts. Versions are compared chunk by chunk, and a reboot is needed only when a **newer** kernel of that flavor is in `/boot/vmlinuz-*`.
-  - unattended-upgrades: installed, plus effective `APT::Periodic::*` from `apt-config dump`, the apt-daily timers, last run, and auto-reboot.
-  - Unused packages (`apt-get -s autoremove`) and apt cache size.
-- **`review`:**
-  - `✗` pending security updates, `⚠` other pending updates. `⚠` package lists older than 7 days or never downloaded. Fix: `sq linux updates upgrade`.
-  - `⚠` reboot required, fix: `sudo reboot`.
-  - `✗` unattended-upgrades missing or disabled, `⚠` timers disabled. Fix: `sq linux updates update`.
-  - `·` auto-reboot state, unused packages, apt cache over 500M.
-  - Debian release support:
-    - `✓` regular security support.
-    - `·` in LTS; becomes `⚠` within 180 days of the LTS end.
-    - `✗` end of life.
+Two different things are called "upgrading", and this topic keeps them apart:
 
-    Built-in dates: 11 bullseye LTS until 2026-08-31, 12 bookworm security until 2026-06-10 and LTS until 2028-06-30, 13 trixie security until ~2028-08 and LTS until 2030-06-30.
-- **`update [--auto-reboot yes|no] [--reboot-time HH:MM]`:** installs `unattended-upgrades` if missing, writes `52sq-auto-upgrades` (`Update-Package-Lists "1"`, `Unattended-Upgrade "1"`, `Automatic-Reboot`, optional `Automatic-Reboot-Time`), enables `apt-daily.timer` / `apt-daily-upgrade.timer` if needed, and checks the effective values with `apt-config dump`.
-- **`upgrade`:**
-  1. Runs `sudo apt-get update`.
-  2. Lists the upgrades (security / other) and asks `upgrade now?`.
-  3. Runs `sudo apt-get upgrade --with-new-pkgs -y`. With `-y` it runs non-interactively and keeps your modified config files (`--force-confdef --force-confold`).
-  4. Reports a needed reboot, kept-back packages, and unused packages.
-- **`clean [--autoremove yes|no] [--cache yes|no]`:** `sudo apt-get autoremove --purge -y` (old kernels too) and `sudo apt-get clean`.
+| | What it is | Command | Risk |
+| :--- | :--- | :--- | :--- |
+| **update** | Installing the fixes of the release you already run: the same software versions, patched (`2.36-9+deb12u14 → 2.36-9+deb12u15`). A Debian point release (12.14 → 12.15) is one of these. | `sq linux updates upgrade` | Low; minutes. Sometimes a restart or a reboot, which sq names beforehand |
+| **release upgrade** | Moving to the next release (Debian 12 → 13): nearly every package gets a new version in one go. | You run it; `sq linux updates release` explains it | Needs a maintenance window and a snapshot; no supported way back |
+
+sq never runs a release upgrade. It tells you what happens, so you can decide between upgrading and just updating.
+
+### `sq linux updates` / `show`
+
+- **Release:** `Debian 12.15 (bookworm) · LTS until 2028-06-30 · Debian 13 is out`. The point release comes from `/etc/debian_version`.
+- **Pending updates:** `apt-get -s upgrade --with-new-pkgs` on the cached lists, no root needed (when apt can't read a root-only file under `/etc/apt`, the simulation runs again as root). A package is "security" when its origin contains `-security`. Packages kept back and packages on hold (`apt-mark showhold`) are listed too. When apt itself fails, the row says `unknown: apt fails (…)`.
+- **Package list age:** when apt last refreshed its lists: the newest of the lists directory, apt's update stamps, and the `Release` files. (A list file alone only carries the archive's own modification time.)
+- **Kernel and reboot:** running vs. newest installed kernel, and `/run/reboot-required(.pkgs)`. Only kernels of the **same flavor** as the running one count (`6.1.0-28-amd64` → `amd64`, `6.8.0-45-generic` → `generic`), so a `-cloud-amd64` kernel installed next to `-amd64` isn't mistaken for a pending update. When a name is ambiguous (`6.12.22-686-pae`: ABI `686` with flavor `pae`, or flavor `686-pae`), any shared reading counts. Versions are compared chunk by chunk, and a reboot is needed only when a **newer** kernel of that flavor is in `/boot/vmlinuz-*`.
+- **Old code running:** system services that still run a program or library an update replaced on disk. dpkg replaces a file by unlinking the old one; a running process keeps the old copy (shown as `(deleted)` in `/proc/<pid>/maps`) until it restarts. Needs root. Login sessions, user services, and processes inside containers are left out.
+- **unattended-upgrades:** installed, plus effective `APT::Periodic::*` from `apt-config dump`, the apt-daily timers, auto-reboot, and `manual only`: apt sources unattended-upgrades doesn't install from (third-party repositories such as Docker's).
+- Unused packages (`apt-get -s autoremove`) and apt cache size.
+
+### `sq linux updates review`
+
+| Check | Result |
+| :--- | :--- |
+| dpkg was cut off in the middle of an installation (`/var/lib/dpkg/updates` has entries), or packages are half-installed / not configured | `✗`, fix: `sudo dpkg --configure -a` |
+| apt can't work out the updates (a broken source, unmet dependencies) | `✗` with apt's message: until it is fixed nothing is upgraded, by hand or automatically. Fix `sudo apt-get -f install` for unmet dependencies |
+| Pending security updates | `✗`, fix: `sq linux updates upgrade` |
+| Other pending updates | `⚠`, same fix |
+| Package lists older than 7 days, or never downloaded | `⚠`, same fix (`✓ all packages up to date (package lists from today)` otherwise) |
+| No security archive among the apt sources (on a supported release) | `✗`: security updates never reach this server |
+| The security archive's list is over 7 days old while other lists are fresh | `⚠`: `apt-get update` isn't reaching it |
+| Packages on hold that miss security updates | `⚠` with `name old → new`, fix: `sudo apt-mark unhold <packages>` |
+| Other packages on hold, packages kept back | `·` (kept back: upgrading them would remove or replace another package, which `upgrade` never does; `sudo apt full-upgrade` shows it and asks) |
+| Reboot required (a newer kernel is installed, or `/run/reboot-required`) | `⚠`, fix: `sudo reboot` |
+| Services still run code an update replaced | `⚠` with the units, fix: `sudo systemctl restart <units>`, or `sudo reboot` when there are more than four or one of them can't be restarted by hand (systemd, dbus, polkit, getty). Not shown while a reboot is pending anyway |
+| unattended-upgrades missing or disabled | `✗`, fix: `sq linux updates update` |
+| unattended-upgrades enabled, but its last complete run was over 7 days ago, or it never completed one | `⚠` with where to look (`systemctl status apt-daily-upgrade.service`, its log). `✓ … last run today` otherwise |
+| apt-daily timers disabled | `⚠`, fix: `sq linux updates update` |
+| `apt-config dump` fails | `⚠` the unattended-upgrades state is unknown |
+| Auto-reboot state, sources that are not updated automatically, unused packages, apt cache over 500M | `·` |
+| Release support | see below |
+
+**Release support** is one finding, from sq's built-in table merged with the host's `distro-info-data` (`/usr/share/distro-info/debian.csv` / `ubuntu.csv`). For a date both know, the later one wins: support dates only ever get extended.
+
+- `✓` regular security support with more than 180 days left; names a newer release when there is one.
+- `·` Debian in LTS (`… is in LTS: security updates until 2028-06-30, from Debian's LTS team. Debian 13 is out: sq linux updates release explains the upgrade`). `⚠` within 180 days of its end.
+- `·` covered by paid extended support (Freexian ELTS, Ubuntu Pro ESM) when an apt source for it is configured; `⚠` within 180 days of its end.
+- `⚠` a development release (testing / unstable).
+- `✗` end of life, with the upgrade path (`one release at a time: skipping one is not supported`) and, where it exists, who still sells updates for it.
+
+Built-in dates (checked against debian.org and distro-info-data in 2026-12):
+
+| Release | Released | Security support until | LTS until | Paid ELTS until |
+| :--- | :--- | :--- | :--- | :--- |
+| Debian 11 bullseye | 2021-08-14 | 2024-08-14 | 2026-08-31 | 2031-06-30 |
+| Debian 12 bookworm | 2023-06-10 | 2026-07-11 | 2028-06-30 | 2033-06-30 |
+| Debian 13 trixie | 2025-08-09 | 2028-08-09 | 2030-06-30 | 2035-06-30 |
+
+Ubuntu LTS releases 20.04–26.04 are built in as well (standard support and ESM); interim releases come from `distro-info-data`.
+
+### `sq linux updates upgrade [--all] [-y] [--dry-run]`: install this release's updates
+
+1. Runs `sudo apt-get update`. If it reports an error (one dead source fails the whole run), sq says so and asks whether to continue with the lists that did download; with `-y` it stops.
+2. Shows the **preview**: every package with its version change, security first, then what the upgrade does to the running server.
+3. Asks `upgrade now? [y/N]`.
+4. Runs `sudo apt-get upgrade --with-new-pkgs -y`. With `-y` it runs non-interactively and keeps your modified config files (`--force-confdef --force-confold`).
+5. Reports what is left to do: a needed reboot, services that still run replaced code (with the restart command), packages still pending, and unused packages.
+
+`upgrade --dry-run` shows the same preview from the package lists already downloaded and changes nothing: it is the way to look before deciding.
+
+```text
+updates  preview from the package lists already downloaded
+8 package(s) to upgrade: 8 security · 0 other
+  security
+    libc6               2.36-9+deb12u14 → 2.36-9+deb12u15
+    libc-bin            2.36-9+deb12u14 → 2.36-9+deb12u15
+    libpam0g            1.5.2-6+deb12u2 → 1.5.2-6+deb12u3
+    …
+    zlib1g              1:1.2.13.dfsg-1 → 1:1.2.13.dfsg-1+deb12u1
+
+what this upgrade does
+  ⚠ libc6, the C library every program uses, is updated: running services keep the old code in
+    memory until they restart. A reboot afterwards is the simple way to make everything use the fix
+  · 6 libraries are updated (libpam0g, libpam-modules-bin, libpam-modules, libpam-runtime, … (+2)):
+    nothing restarts by itself, so running services keep the old code in memory until they restart.
+    After the upgrade sq lists the services that still run it
+  after it: reboot the server (sudo reboot) to finish
+
+would run: sudo apt-get update then sudo apt-get upgrade --with-new-pkgs -y
+dry run: nothing changed
+```
+
+- **The list:** `name  old → new`. A new package shows `new <version>`. A new **major** version is highlighted. Each group shows its first 40 packages; `--all` lists every one.
+- **What this upgrade does** (`⚠` needs a follow-up or can leave something down; `·` is brief and heals itself):
+
+  | When the upgrade contains | sq says |
+  | :--- | :--- |
+  | A new kernel package of the running flavor | `⚠` it is installed next to the running one and starts at the next reboot; until then the server keeps running the old kernel, without its fixes |
+  | The running kernel's own package (replaced in place) | `⚠` takes effect after a reboot; modules not loaded yet may fail to load until then |
+  | `libc6` | `⚠` every program uses it; running services keep the old code until they restart: reboot afterwards |
+  | Docker (`docker-ce`, `docker.io`, `containerd.io`, …) | The daemon restarts. `·` when no container runs, when live-restore is on, or when every running container has a restart policy (`always` / `unless-stopped`). `⚠` with the names of the containers that would stay stopped |
+  | A new major version of any package (`27 → 28`) | `⚠` it can change behavior, configuration or data formats: read its release notes first. `sudo apt-mark hold <package>` leaves one out |
+  | A database server (PostgreSQL, MariaDB, MySQL, Redis, Valkey, MongoDB) | `·` it restarts; connections drop for a few seconds |
+  | A web server (nginx, Apache, HAProxy, Caddy, Varnish) | `·` it restarts; requests fail for a moment |
+  | `openssh-server` | `·` sshd restarts; your open session stays connected |
+  | Shared libraries (`libssl3`, `zlib1g`, …) | `·` nothing restarts by itself; after the upgrade sq lists the services that still run the old code |
+  | `systemd` | `·` it re-executes itself in place, services keep running |
+  | `base-files` with a new point release | `·` `this is a point release: 12.14 → 12.15. Still the same release … it is not a release upgrade` |
+  | Packages from third-party sources | `·` with the source's name: not tested by your distribution |
+  | Packages that come in new, as dependencies | `·` |
+
+- **`after it:`** one line that sums it up: `reboot the server (sudo reboot) to finish`, `no reboot is forced; sq tells you which services to restart (or to reboot)`, or `no reboot needed`.
+- Packages on hold and packages kept back are named as left alone.
+
+### `sq linux updates release`: should this server move to the next release?
+
+Read-only. It answers three questions: how long this release is still supported, what the upgrade to the next one changes **on this server**, and whether the server is ready for it.
+
+```text
+release Debian GNU/Linux 12 (bookworm)
+  this server       Debian 12.15 (bookworm), released 2023-06-10
+  security updates  until 2028-06-30 (565 days left) · in LTS since 2026-07-11
+  newest release    Debian 13 (trixie), released 2025-08-09 · security updates until 2028-08-09, LTS until 2030-06-30
+
+update or upgrade?
+  update  sq linux updates upgrade installs the fixes of Debian 12: the same versions of everything,
+          patched. Minutes, low risk, and needed whatever you decide about the upgrade
+  upgrade moving to Debian 13 replaces nearly all of the 213 installed packages with new versions in
+          one go. Services restart on the way and it ends with a reboot, so it needs a maintenance
+          window; the only way back is a snapshot or backup taken before. sq does not run it: it tells
+          you what happens, you decide
+  advice  no hurry: updating keeps this server secure until 2028-06-30 (565 days). Debian 13 has been
+          out for 16 months, so its early problems are fixed: upgrade when you have a quiet
+          maintenance window, and well before that date
+
+what changes with Debian 13  of what is installed on this server
+  glibc         2.36 → 2.41
+  systemd       252 → 257
+  OpenSSH       9.2p1 → 10.0p1
+  …
+
+know before you upgrade
+  · /tmp moves into memory (tmpfs) from the first reboot: …
+  …
+
+is this server ready?
+  ⚠ 8 update(s) of Debian 12 are not installed yet: an upgrade must start from a fully updated system
+  ✓ 51.5G free on /
+  fix: sq linux updates upgrade
+
+how to upgrade  when you decide to; sq does not run these for you
+  1. take a snapshot of the server, or a backup you know how to restore …
+  …
+```
+
+- **Where the server stands:** the release with its point release, the support dates with the days left, the newest release, and the upgrade path when the server is more than one release behind (`Debian 11 → 12 → 13`, one release at a time).
+- **`advice`** weighs the days of security updates left against the age of the next release:
+
+  | Situation | Advice |
+  | :--- | :--- |
+  | No security updates anymore | `upgrade now` (red) |
+  | Security updates end within 180 days | `upgrade soon`: pick a maintenance window now |
+  | The next release is under 60 days old | `wait`: a new release has early problems that its first point release fixes |
+  | Under a year of updates left | `plan it`: pick a window in the coming months |
+  | Otherwise | `no hurry`: upgrade in a quiet maintenance window, well before the end date |
+  | This is the newest release | `nothing to decide`: keep updating |
+
+- **What changes** lists the version jumps of what is installed here only (kernel, glibc, systemd, OpenSSH, OpenSSL, Python, PostgreSQL, MariaDB, PHP, nginx, Postfix, Exim, Samba, BIND, OpenJDK, GCC, Docker). A container has no kernel row: it runs its host's kernel.
+- **Know before you upgrade** holds the notes of Debian's release notes that apply to this server, `⚠` when one needs an action first or can leave something down. sq checks the host for each one (installed packages, `/etc/crypttab`, the architecture and boot mode, DSA keys in `authorized_keys`, `~/.pam_environment` files, `/etc/sysctl.conf`, `/etc/fstab`, the timezone, the memory size, running containers and their restart policies), so a note about software that isn't installed is not shown. Notes exist for Debian 11 → 12 and 12 → 13. Examples for 12 → 13: `/tmp` moves into memory (tmpfs); `/etc/sysctl.conf` is no longer read at boot; DSA keys stop working with OpenSSH 10; MariaDB only upgrades reliably after a clean shutdown; PostgreSQL data stays on the old version until you move it with `pg_upgradecluster`; Python virtual environments must be recreated; kernel modules built with DKMS must build again; containers without a restart policy stay stopped; `last`, `lastb` and `lastlog` are gone.
+- **Is this server ready?** The checks of Debian's upgrade guide, answered for this server:
+
+  | Check | Result |
+  | :--- | :--- |
+  | The next release dropped this architecture (i386, mipsel, mips64el with Debian 13) | `✗` do not upgrade this system |
+  | More than one release behind | `⚠` one release at a time, with a reboot and a check after each |
+  | dpkg is in a broken state, or apt can't work out updates | `✗` |
+  | Updates of the current release are pending | `⚠`, fix: `sq linux updates upgrade` (`✓ Debian 12 is fully updated, at 12.15` otherwise) |
+  | The package lists were never downloaded | `⚠` whether it is fully updated is not known, fix: `sudo apt-get update` |
+  | A reboot is pending | `⚠`, fix: `sudo reboot` |
+  | Packages on hold | `⚠` (a release upgrade can't replace them), fix: `sudo apt-mark unhold …` |
+  | Third-party sources, backports | `⚠` each must offer packages for the new release, or be disabled |
+  | Installed packages that no source offers | `·` the upgrade doesn't update them and they can block it |
+  | Under 3G free on the filesystems of `/`, `/var` or `/usr` | `⚠` (`✓ 51.5G free on /` otherwise): a release upgrade downloads most of the system again and unpacks it. When `/boot` is a partition of its own, Debian 13 needs it at least 768 MB big with about 300 MB free |
+  | An `openssh-server` version with the bug that can lock you out of an interrupted upgrade over SSH | `⚠` update it first |
+  | Connected over SSH | `·` run it inside tmux or screen, with your provider's console ready |
+  | A container | `·` it uses its host's kernel, which this upgrade doesn't change |
+
+- **How to upgrade** numbers the steps of Debian's guide with this server's files and names filled in: snapshot → install every update and reboot → tmux → switch the sources (`sudo sed -i 's/bookworm/trixie/g' <the files that name it>`) → `apt update`, `apt upgrade --without-new-pkgs`, `apt full-upgrade` → what this server needs before the reboot → reboot → clean up (`apt autoremove --purge`, `apt list '?obsolete'`, `apt modernize-sources` on Debian 13, `sq linux review`). It ends with the link to Debian's full guide. The settings sq wrote live in files of their own (drop-ins, ufw's rules), which the upgrade leaves alone.
+- **Ubuntu** upgrades with its own tool: the briefing shows the support dates, the advice, the readiness checks, and `sudo do-release-upgrade`. Version tables and release notes are built in for Debian only.
+
+### `sq linux updates update [--auto-reboot yes|no] [--reboot-time HH:MM]`
+
+Turns automatic security updates on: installs `unattended-upgrades` if missing, writes `52sq-auto-upgrades` (`Update-Package-Lists "1"`, `Unattended-Upgrade "1"`, `Automatic-Reboot`, optional `Automatic-Reboot-Time`), enables `apt-daily.timer` / `apt-daily-upgrade.timer` if needed, and checks the effective values with `apt-config dump`. It warns when a later file in `/etc/apt/apt.conf.d` overrides the setting. unattended-upgrades only installs from the distribution's archives: updates of third-party sources (Docker's repository) still need `sq linux updates upgrade`.
+
+### `sq linux updates clean [--autoremove yes|no] [--cache yes|no]`
+
+`sudo apt-get autoremove --purge -y` (old kernels too) and `sudo apt-get clean`. Each step is asked only when it has something to remove.
 
 ---
 
@@ -374,19 +630,23 @@ Recommended set (19 keys):
 
 TLS certificates, TOTP codes, log timestamps, and cron depend on a correct clock. Debian runs systemd-timesyncd (most images) or chrony (cloud images; Google Cloud syncs from the metadata server).
 
-- **`show`:** local time, timezone, and hardware clock from `timedatectl show`; the running sync service (chrony, systemd-timesyncd, ntpsec, ntp, openntpd); its server and offset (`chronyc -n tracking` or `timedatectl timesync-status`); synchronized (`NTPSynchronized`).
+sq recognizes five time daemons: chrony, systemd-timesyncd, ntpsec, ntp, and openntpd. *Installed* means its unit file exists (`systemctl list-unit-files`); *running* means the unit is active. A unit that is only another name of one of them isn't counted twice: `ntpsec.service` carries `Alias=ntp.service`, which an older systemd lists as a unit of its own.
+
+- **`show`:** local time, timezone, and hardware clock from `timedatectl show`; the running sync service; its server and offset (`chronyc -n tracking` or `timedatectl timesync-status`); synchronized (`NTPSynchronized`).
 - **`review`:**
-  - `✗` no sync service runs, fix: `sq linux time update`.
+  - `✗` no sync service runs, fix: `sq linux time update`. When a daemon is installed but stopped, the message names it: `no time sync service runs (ntpsec is installed but stopped)`.
   - `✓` `clock synchronized by <service> from <server>`, or `⚠` a service runs but the clock isn't synchronized (outgoing UDP 123 blocked, or just booted).
   - `⚠` several sync services at once, fix: `sudo systemctl disable --now <the others>` (chrony is kept first).
+  - `⚠` a sync service runs now but isn't enabled: after a reboot nothing keeps the clock in sync. Fix: `sudo systemctl enable <unit>`.
   - `⚠` hardware clock in local time, fix: `sudo timedatectl set-local-rtc 0`.
   - `·` the timezone.
-  - **Containers** (`systemd-detect-virt --container`: docker, lxc, openvz): the host keeps the clock and sync services don't run there, so a missing sync service is `·` and `update` leaves sync alone.
+  - **Containers** (docker, lxc, openvz; see [OS Behavior](#os-behavior)): the host keeps the clock and sync services don't run there, so a missing sync service is `·` and `update` leaves sync alone.
 - **`update [--timezone <tz>] [--sync yes|no]`:**
   - `timedatectl set-timezone <tz>` when it changes (default: the current timezone).
-  - When no sync service runs (`--sync`, default `yes`): `systemctl enable --now chrony` if chrony is installed, otherwise `timedatectl set-ntp true` with systemd-timesyncd, which is installed first when missing.
+  - When no sync service runs (`--sync`, default `yes`), sq starts the daemon that is **installed**: `timedatectl set-ntp true` for systemd-timesyncd, `systemctl enable --now <unit>` for any other. Only when none is installed does it install systemd-timesyncd. It never installs a second one: the packages exclude each other, so apt would remove the daemon that is there.
+  - `systemctl enable <unit>` for a daemon that runs but isn't enabled at boot.
   - `timedatectl set-local-rtc 0` when the hardware clock is in local time.
-  - A running chrony / timesyncd is kept as it is.
+  - A running time daemon is kept as it is.
 
 ---
 
@@ -394,8 +654,17 @@ TLS certificates, TOTP codes, log timestamps, and cron depend on a correct clock
 
 Without swap, a server that runs out of memory has the kernel kill a process at once, often the database. A small swapfile with a low `vm.swappiness` is a safety net: idle pages move out, and a spike slows things down instead of killing a process.
 
-- **`show`:** RAM total and available (`/proc/meminfo`), swap devices (`/proc/swaps`), `vm.swappiness`, OOM kills since boot (`/proc/vmstat` `oom_kill`) with the time of the last one, memory pressure (`/proc/pressure/memory`, `some avg300`), the 5 largest processes by resident memory (summed per name), and a table of the last 10 OOM kills: time, process, pid, memory, why (`server out of memory` / `limit 512.0M hit`), and where, with its state now (`container db · running`, `app.service · failed: sudo systemctl restart app.service`).
-- **OOM kills (`show` and `review`).** `/proc/vmstat` only counts them. The details come from the kernel's own report in the journal for this boot:
+- **`show`:** RAM total and available (`/proc/meminfo`), swap devices (`/proc/swaps`), `vm.swappiness`, OOM kills since boot (`/proc/vmstat` `oom_kill`; in a container, the kills inside it since it started) with the time of the last one, memory pressure (`/proc/pressure/memory`, `some avg300`), the 5 largest processes by resident memory (summed per name), and a table of the last 10 OOM kills: time, process, pid, memory, why (`server out of memory` / `limit 512.0M hit`), and where, with its state now (`container db · running`, `app.service · failed: sudo systemctl restart app.service`). In a container the first row says so: `a container (docker) · memory and swap are set on its host`.
+- **`/swapfile` as it is on disk** (its swap signature is read as root with `blkid -p`, because the file is root's alone):
+
+  | State | Meaning | What sq does |
+  | :--- | :--- | :--- |
+  | Missing | no such file | `update` creates it |
+  | Ready | a formatted swap area that is switched off | `update` switches it on as it is (`chmod 600`, `swapon`) |
+  | Not a swap file | a creation that did not finish, or another file under that name | never overwritten: `update` refuses and says how to remove it (`sudo rm /swapfile`) |
+  | Unchecked | it exists, but its content could not be checked (no root, or no `blkid`) | treated like Ready: `swapon` decides |
+
+- **OOM kills (`show` and `review`).** `/proc/vmstat` only counts them. In a container that count is the whole host's, every other container on it included, so sq asks the container's own cgroup instead (`oom_kill` in `/sys/fs/cgroup/memory.events`, counted `since this container started`); when that file isn't there (cgroup v1, or the host's cgroup tree is visible), sq makes no claim about the count. The details come from the kernel's own report in the journal for this boot:
   - **Source:** `journalctl -k -o short-iso --grep 'invoked oom-killer|^oom-kill:|Killed process|^memory: usage|^Total swap = '`, which needs root, or membership in `adm` / `systemd-journal`.
   - **One kill** is put together from these lines:
     - `<task> invoked oom-killer` starts a report.
@@ -407,8 +676,8 @@ Without swap, a server that runs out of memory has the kernel kill a process at 
     - `CONSTRAINT_MEMCG` (or `Memory cgroup out of memory:`): a limit was hit, either Docker `--memory` / compose `mem_limit` or systemd `MemoryMax=`.
     - `CONSTRAINT_NONE`: the whole server ran out of RAM and swap.
   - **Where (the cgroup):**
-    - `…/docker-<id>.scope` (or `/docker/<id>` with the cgroupfs driver) is a container. `docker inspect` gives its name, compose file / service, and state; or `removed since`.
-    - `…/<unit>.service` is a systemd service, with `systemctl is-active` for its state.
+    - `…/docker-<id>.scope` (or `/docker/<id>` with the cgroupfs driver) is a container. `docker inspect` gives its name, compose file / service, state, and the limit it has now; or `container <id> (removed since)`.
+    - `…/<unit>.service` is a systemd service. `systemctl show <unit> -p LoadState -p MemoryMax` and `is-active` give its state and the limit it has now. A unit that no longer exists (`LoadState=not-found`) is shown as `<unit> (removed since)`, and gets no `systemctl` advice.
     - `…/user-<uid>.slice/…` is a login session of that user.
   - Docker's own `State.OOMKilled` isn't used: it stays `false` when the killed process isn't the container's main process (e.g. a worker under a shell).
 - **`review`:**
@@ -416,11 +685,14 @@ Without swap, a server that runs out of memory has the kernel kill a process at 
   | Check | Result |
   | :--- | :--- |
   | Available memory under 10% | `⚠` (`✓ memory: … available` otherwise) |
-  | No swap, RAM up to 8G | `⚠`, fix: `sq linux memory update` (`·` with more RAM) |
+  | No swap, RAM up to 8G | `⚠`, fix: `sq linux memory update` (`·` with more RAM). In a container: `·` its memory and swap are set on the host |
+  | `/swapfile` exists but is switched off, or is not a swap file | `·` with what to do |
   | Swap more than half used | `⚠` |
-  | `vm.swappiness` (with swap) | `·`, suggesting 10 when it's above 30 |
+  | `vm.swappiness` (with swap) | `·`, suggesting 10 when it's above 30. In a container: `(the host's setting)` |
+  | `/swapfile` is on now but not in `/etc/fstab` | `⚠` after a reboot the server runs without swap, fix: `sq linux memory update` (it adds the line). Another swap file that isn't in fstab, nor a systemd `.swap` unit, is `·` |
+  | A sysctl file read after sq's sets `vm.swappiness` to something else | `⚠` naming the file: it has the last word at boot |
   | OOM kills since boot | one finding per process, place and reason (newest first, at most 3; then `· N more …`): `⚠` when the last one was in the last 7 days, `·` before. `✓ no OOM kills since boot` |
-  | OOM kills counted but not in the journal | `⚠` pointing to `sudo dmesg -T` (journal rotated) or `sudo journalctl -k` (no root); `·` for the older part when only some are missing |
+  | OOM kills counted but not in the journal | `⚠` pointing to `sudo dmesg -T` (journal rotated, or no journald on this system) or `sudo journalctl -k` (no root); `·` for the older part when only some are missing. In a container: `⚠` the report is in the kernel log, which the host keeps (`dmesg -T` there) |
   | Memory pressure | `⚠` from 10% of the last 5 minutes, `·` from 1% |
 
   Each OOM finding names the kill and explains it in indented lines. For example:
@@ -439,56 +711,55 @@ Without swap, a server that runs out of memory has the kernel kill a process at 
   ```
 
   - **`now`:** the container's or service's state, with the command that starts it again when it's down.
-  - **A limit was hit:**
-    - Raise it to twice its size: `docker update --memory <2×> --memory-swap <4×> <name>`, or with compose `mem_limit` in the file plus `docker compose up -d`. A service gets `sudo systemctl set-property <unit> MemoryMax=<2×>`, which persists.
+  - **A limit was hit.** sq compares the limit of the kill with the one in force now and with the server's RAM:
+    - The limit was raised or removed since: `nothing to do unless it is killed again`.
+    - Otherwise raise it to twice its size, capped at ¾ of RAM: `docker update --memory <2×> --memory-swap <4×> <name>`, or with compose `mem_limit` in the file plus `docker compose up -d`. A service gets `sudo systemctl set-property <unit> MemoryMax=<2×>`, which persists.
+    - The limit is most of the server's RAM already: raising it can't help, so the advice is to make the program use less or to move to a larger server.
     - Or make the program use less. Hints for `java` (`-Xmx`), `node` (`--max-old-space-size`), `postgres` (`shared_buffers` / `work_mem` / `max_connections`), `mysqld` / `mariadbd` (`innodb_buffer_pool_size`), `redis-server` (`maxmemory`), `php-fpm*` (`pm.max_children`).
   - **The server ran out:**
     - `why` says whether there was swap then (`Total swap`) and now.
     - With no swap now, the fix is to add it: `sq linux memory update`, also on the `fix:` line.
-    - The OOM killer picks the biggest process, so the advice caps that container or service at ¾ of RAM (same commands as above). Otherwise: find what used the memory and limit it, or add RAM.
+    - The OOM killer picks the biggest process, so the advice caps that container or service at ¾ of RAM (same commands as above). When it has a limit already, or held only part of the RAM, the memory went elsewhere: `sq linux memory lists the largest processes: limit them, or add RAM`.
   - Sizes are rounded up to 64M, or to whole gigabytes from 4G (`64m`, `1536m`, `12g`).
-- **`review`:**
-
-  | Check | Result |
-  | :--- | :--- |
-  | Available memory under 10% | `⚠` (`✓ memory: … available` otherwise) |
-  | No swap, RAM up to 8G | `⚠`, fix: `sq linux memory update` (`·` with more RAM) |
-  | Swap more than half used | `⚠` |
-  | `vm.swappiness` (with swap) | `·`, suggesting 10 when it's above 30 |
-  | OOM kills in 7 days (since boot without the journal) | `⚠` with the process names and the last time; `✓` none |
-  | Memory pressure | `⚠` from 10% of the last 5 minutes, `·` from 1% |
-
 - **`update [--swap <size>|-] [--swappiness 0-100]`:**
+  - **Refused in a container** (LXC, Docker): swap and `vm.swappiness` belong to its host.
   - **Swapfile,** only when no swap is on (default `2G`; `-` skips):
     1. `fallocate` on ext4, `dd` on other filesystems (XFS and older kernels reject fallocated swapfiles).
     2. `chmod 600`, `mkswap`, `swapon`.
-    3. `/swapfile none swap sw 0 0` appended to `/etc/fstab` (copy: `fstab.sq-bak`) unless the line is there.
+    3. `/swapfile none swap sw 0 0` added to `/etc/fstab` unless a line for it is there. The line is **appended** by a small root script, after a copy to `fstab.sq-bak`: nothing that is in the file passes through sq, so a file it could not read completely can never be written back shorter. A missing final newline is added first.
 
-    An existing `/swapfile` that isn't in use is only enabled. Refused on btrfs / zfs (a swapfile there needs special setup) and when it would leave less than 1G free on `/`.
-  - **`vm.swappiness`,** asked when swap is or will be on (default 10, or the drop-in's value): written to `/etc/sysctl.d/90-sq-memory.conf` and applied with `sysctl -w`.
+    Refused on btrfs / zfs (a swapfile there needs special setup), under 64M, and when it would leave less than 1G free on `/`.
+
+    **A step that fails undoes itself:** when a step fails on a file sq just created (`swapon` on a filesystem that doesn't take swapfiles), sq removes it and says `removed the unfinished /swapfile: nothing changed`. A `/swapfile` that was there before is never deleted. If only the fstab step fails, swap stays on and sq prints the line to add by hand.
+  - **Swap is on but not in `/etc/fstab`:** the update only adds the line.
+  - **`vm.swappiness`,** asked when swap is or will be on (default 10, or the drop-in's value): written to `/etc/sysctl.d/90-sq-memory.conf` and applied with `sysctl -w`. Afterwards sq reads the boot order again and warns when a later sysctl file would set another value at the next boot.
 
 ---
 
 ## 11. Topic: `disk`
 
 - **`show`:**
-  - Real filesystems from `df -PTk` / `df -Pi`, with size, used, free, use%, and inode use%.
-  - Skipped: pseudo filesystems, container overlays except `/`, Docker/snap mounts, bind mounts of the same device (the shortest mount path is kept), and bind-mounted files.
-  - Space users: journal, apt cache, unused packages, `/var/log`, rotated logs (`*.gz`, `*.[0-9]`, `*.old`), core dumps (`/var/lib/systemd/coredump`), and Docker (`docker system df` per type: total, reclaimable = unused images + stopped containers + build cache, and unused volumes listed separately).
+  - Local filesystems from `df -PTkl` / `df -Pil`, with size, used, free, use%, and inode use%. `df` runs as root when that works: root reaches mount points below a directory your login user can't enter, which `df` otherwise leaves out.
+  - Network shares (NFS, CIFS) are not listed (`-l`): their space is the other server's, and a share whose server is gone makes `df` hang. `df` is given 15 s at most (`timeout 15 df …`).
+  - Skipped: pseudo filesystems, container overlays except `/`, snap mounts, the mounts Docker makes for a container or an image layer (`/var/lib/docker/overlay2/…`, `containers/…`), bind mounts of the same device (the shortest mount path is kept), and bind-mounted files. A disk mounted elsewhere below `/var/lib/docker` (`volumes`) is a real filesystem and stays.
+  - Space users: journal, apt cache, unused packages, `/var/log`, rotated logs, core dumps (`/var/lib/systemd/coredump`), and Docker (`docker system df` per type: total, reclaimable = unused images + stopped containers + build cache, and unused volumes listed separately).
+  - **Rotated logs** are the files under `/var/log` named `*.gz`, `*.xz`, `*.zst`, `*.bz2`, `*.1` … `*.99`, `*-YYYYMMDD`, or `*.old`. `/var/log/audit` and `/var/log/journal` are never counted or deleted, and other filesystems mounted below `/var/log` aren't entered (`-xdev`).
   - **Unused images** aren't taken from Docker's `RECLAIMABLE` column. Before Docker 29, that column counts every layer that images share (a common base such as debian or alpine) as reclaimable, even when only images in use share it. `docker system prune -a` then frees 0B while `docker system df` keeps showing GBs. sq adds up the `UniqueSize` of the images no container uses (`docker system df -v --format '{{json .}}'`), which is exactly what a prune frees in the usual case. A layer shared only by unused images is freed too but not counted, so the figure is a lower bound: it never promises space a prune can't free.
 - **`review`:**
-  - Per filesystem: `⚠` at ≥ 80% and `✗` at ≥ 90% (same for inodes).
+  - Per filesystem: `⚠` at ≥ 80% and `✗` at ≥ 90%, with the command that shows what fills it: `sudo du -xh --max-depth=2 '<mount>' | sort -h | tail -n 15`. The fix `sq linux disk clean` is offered only on `/`, `/var`, `/usr`, and `/boot`: the cleanup frees apt, logs, the journal, Docker, and old kernels, so on a data disk it has nothing to delete.
+  - Inodes: `⚠` at ≥ 80% (`many small files`) and `✗` at ≥ 90% (`too many small files (new files fail with "No space left on device")`), with `sudo du --inodes -x --max-depth=2 '<mount>' | sort -n | tail -n 15`.
+  - `⚠` `df gave no answer within 15s`: a mount that hangs (`findmnt -t nfs,nfs4,cifs,fuse.sshfs` shows the candidates).
   - `⚠` apt cache > 500M, `⚠` core dumps > 100M, `⚠` Docker reclaimable > 1G (with the breakdown, e.g. `unused images 3.5G, build cache 200.0M`).
   - `·` Docker volumes no container uses > 100M. They hold data (databases, uploads), so sq only reports them and never deletes them.
   - `·` unused packages, rotated logs > 500M, journal > 1G.
-- **`clean`:** asks only about steps that have something to free.
+- **`clean`:** asks only about steps that have something to free. A step named by a flag that has under 1M to free is skipped with a line saying so (`· --rotated-logs: less than 1M to free there, skipped`), never silently.
 
   | Flag | Command | Default |
   | :--- | :--- | :--- |
   | `--apt-cache` | `apt-get clean` | yes |
   | `--autoremove` | `apt-get autoremove --purge -y` | yes |
   | `--journal <size>` | `journalctl --rotate` + `--vacuum-size`. Skipped when the journal is already within the size: vacuum would free nothing, and `--rotate` starts new journal files that take space | `100M` when the journal is bigger, else `-` |
-  | `--rotated-logs` | `find /var/log … -delete` | no |
+  | `--rotated-logs` | `find /var/log -xdev -type f … -delete`: the rotated logs listed under `show` (not `/var/log/audit`, not the journal) | no |
   | `--coredumps` | `find /var/lib/systemd/coredump -type f -delete` | yes |
   | `--docker` | `docker system prune -a -f`: stopped containers, unused networks, all build cache, and every image no container uses (pulled or built again when needed). Volumes are kept | no |
 
@@ -506,10 +777,11 @@ Read-only. Prints:
 
 - **disk usage:** from `journalctl --disk-usage` (as root or via `sudo -n`). Otherwise it is summed from `du -sk /var/log/journal /run/log/journal`, which works unprivileged because it only needs to read the directories.
 - **storage:** the `Storage=` value. `auto` is resolved to `persistent` when `/var/log/journal` exists and to `volatile` when it doesn't.
+- **lines journald skips:** journald only reads a size written as a number plus one of `K M G T P E` in capitals (`200M`, `1.5G`), and ignores the whole line otherwise (`500MB`, `200m`, `1G 500M`, an invalid timespan), logging `Failed to parse …, ignoring`. sq reads values the same way, so such a line is shown as skipped, never as the value in force.
 - **SystemMaxUse / SystemKeepFree / MaxRetentionSec:** the **effective** values with the file each one comes from. When `SystemMaxUse` is unset, it shows the computed journald default (`10%` of the filesystem holding `/var/log/journal`, measured with `statvfs`, max `4G`).
 - **config files:** every file that took part, in merge order.
 
-The effective configuration comes from `systemd-analyze cat-config systemd/journald.conf`, so drop-ins that override the main file are taken into account. Later files override earlier ones, and an empty assignment (`SystemMaxUse=`) resets the key to its default. If `systemd-analyze` is missing, `sq` reads the systemd search path itself: the first main `journald.conf` found in `/etc` → `/run` → `/usr/local/lib` → `/usr/lib`, then `journald.conf.d/*.conf` drop-ins merged by filename (a file in `/etc` overrides a file with the same name in `/run`, which overrides `/usr/local/lib`, then `/usr/lib`) and sorted by name.
+The effective configuration comes from `systemd-analyze cat-config systemd/journald.conf`, so drop-ins that override the main file are taken into account. Later files override earlier ones. A line journald can't read is skipped, an empty assignment (`SystemMaxUse=`) included: what was set before it stays in force. If `systemd-analyze` is missing, `sq` reads the systemd search path itself: the first main `journald.conf` found in `/etc` → `/run` → `/usr/local/lib` → `/usr/lib`, then `journald.conf.d/*.conf` drop-ins merged by filename (a file in `/etc` overrides a file with the same name in `/run`, which overrides `/usr/local/lib`, then `/usr/lib`) and sorted by name.
 
 ### `sq linux journal review`
 
@@ -518,32 +790,39 @@ The effective configuration comes from `systemd-analyze cat-config systemd/journ
 | `SystemMaxUse` not set | `✗` "journal may grow up to `<default>`", fix: `sq linux journal update` |
 | `SystemMaxUse` set but can't be parsed | `⚠`, fix: `sq linux journal update` |
 | Limit set, usage within it | `✓` |
-| Limit set, usage above it | `⚠`, fix: `sq linux journal clean` |
+| Limit set, usage up to a quarter above it (at least 16M) | `✓` "at the limit": journald only deletes old files when it rotates, and never the files being written |
+| Limit set, usage further above it | `⚠`, fix: `sq linux journal clean` |
 | No limit, usage above the recommended `200M` | `⚠`, fix: `sq linux journal clean` |
-| `MaxRetentionSec` | `✓` when set; `·` (info) when not set, because it's optional |
-| Storage resolves to `volatile` | `·` "logs are lost on reboot; RuntimeMaxUse applies" |
+| `MaxRetentionSec` | `✓` when set; `·` (info) when not set or `0` (off), because it's optional |
+| A line journald skips (`SystemMaxUse=500MB`) | `⚠` with the file, fix: `sq linux journal update`. `·` once a line of the same or a later file sets that key properly: `… so it skips the line: SystemMaxUse=200M from <file> is in force` |
+| A file read after sq's drop-in sets another value (`SystemMaxUse is 50M from /etc/systemd/journald.conf.d/99-other.conf, which is read after sq's drop-in and has the last word (sq's says 200M)`) | `⚠`: change or remove the line there, then `sudo systemctl restart systemd-journald`. No fix line, because the update can't change it |
+| Storage resolves to `volatile` | `·` the journal is kept in RAM (`it holds 12.0M now`, from `/run/log/journal`) and starts empty after every reboot; `SystemMaxUse` does not apply (`RuntimeMaxUse` does). To keep logs on disk: `sq linux journal update` |
+| `Storage=none` | `·` journald keeps no logs at all (logins and OOM kills leave no trace to read) |
 | Disk usage unknown | `·` (info) |
 | `journalctl` missing (in `sq linux review`) | `·` skipped |
 
 Fixes are deduplicated and joined into one line, e.g. `fix: sq linux journal update && sq linux journal clean`.
 
-### `sq linux journal update [--max-use <size>] [--max-age <time>] [-y] [--dry-run]`
+### `sq linux journal update [--max-use <size>] [--max-age <time>] [--persistent yes|no] [-y] [--dry-run]`
 
 1. Prints a one-line summary (current usage and the `SystemMaxUse` state).
 2. Asks for each value:
-   - **`SystemMaxUse`** (`--max-use`): hint `200M, 500M, 1G`. The default is the current effective value, or `200M` if none is set.
+   - **Keep the journal on disk?** (`--persistent`), only while it is **not** on disk. The default is `yes` when storage is `auto` (the directory `/var/log/journal` is just missing), and `no` when a config file says `Storage=volatile` or `none` on purpose. With the journal on disk already, the flag is ignored.
+   - **`SystemMaxUse`** (`--max-use`): hint `200M, 500M, 1G`. The default is the current effective value, or `200M` if none is set. A value journald would skip is never offered as the default.
    - **`MaxRetentionSec`** (`--max-age`, optional): hint `7d, 2w, 1month`. The default is the current effective value, or `-` (leave unset).
 3. Builds the **drop-in** `/etc/systemd/journald.conf.d/90-sq.conf`:
    ```ini
    # managed by sq: `sq linux journal update` rewrites this file, delete it to revert to defaults
    [Journal]
+   Storage=persistent        # only after a yes to "keep the journal on disk?"
    SystemMaxUse=200M
    MaxRetentionSec=7d        # only when a value other than '-' was given
    ```
+   When you leave the age unset (`-`) but another file sets one, the drop-in says `MaxRetentionSec=0`: leaving the line out would keep that other limit in force, and `0` switches it off.
 4. If the file already has this exact content and the effective configuration already matches, prints `✓ already up to date` and stops.
-5. Shows a preview of the file and the restart command. With `--dry-run` it stops here. Otherwise it asks `apply? [y/N]` (skipped with `-y`).
-6. Runs `sudo -v`, then writes the file as root (`sudo mkdir -p`, `sudo tee`, `chmod 0644`) and runs `sudo systemctl restart systemd-journald`.
-7. Reads the effective configuration again. It warns if another file overrides the drop-in (e.g. `/etc/systemd/journald.conf.d/99-other.conf` sorts after `90-sq.conf`), or if a `MaxRetentionSec` you left unset is still set elsewhere. It then prints `show` and, if usage is still above the new limit, suggests `sq linux journal clean`.
+5. Shows a preview of the file and the restart command. With `--dry-run` it stops here. Otherwise it asks `write this file and restart journald now? [y/N]` (skipped with `-y`).
+6. Runs `sudo -v`, then writes the file as root and runs `sudo systemctl restart systemd-journald`. When the journal moves to disk, `sudo journalctl --flush` follows: it moves what is in RAM to `/var/log/journal`.
+7. Reads the effective configuration again. It warns if another file overrides the drop-in (e.g. `/etc/systemd/journald.conf.d/99-other.conf` sorts after `90-sq.conf`), followed by `a file read after sq's drop-in has the last word: change or remove the line there, then: sudo systemctl restart systemd-journald`. It then prints `show` and, if usage is still above the new limit, suggests `sq linux journal clean`.
 
 **Why a drop-in instead of editing `journald.conf`:** Debian ships `/etc/systemd/journald.conf` as a package conffile, so editing it can trigger conflict prompts during `apt upgrade`. The drop-in avoids that, is safe to rewrite any number of times, and deleting it reverts to the defaults (`sudo rm /etc/systemd/journald.conf.d/90-sq.conf && sudo systemctl restart systemd-journald`).
 
@@ -569,14 +848,16 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
 
 - **`show`:**
   - Logs: service state, `daemon.json` path (or defaults), log driver, `max-size`, `max-file`, and per container: driver, max-size, and log size.
-  - Exposure: the default bind (daemon.json `"ip"`; unset = all interfaces), the Docker API (unix socket, or its TCP addresses), docker group members, the number of `DOCKER-USER` rules, a table of published ports per running container (`host → container/proto`, addresses, reachable by `everyone` / `this host` / `this address`, with the service for database ports), and host access (privileged, `cap_add`, Docker socket, host network / PID).
+  - Exposure: the default bind (daemon.json `"ip"` for `docker run`, `default-network-opts` for compose networks; unset = all interfaces), the Docker API (unix socket, or its TCP addresses), docker group members, the number of `DOCKER-USER` rules, a table of published ports per running container (`host → container/proto`, addresses, reachable by `everyone` / `this host` / `this address`, with the service for database ports), and host access (privileged, `cap_add`, Docker socket, host network / PID). With `"iptables": false` the column reads `whom the host firewall lets in`.
   - Container details come from `docker inspect` (full JSON). The docker CLI is used directly when you're in the docker group, otherwise via `sudo -n`.
 - **`review`:**
   - Log driver and limits:
     - `✗` json-file without `max-size`, fix: `sq linux docker update`.
     - `✓` json-file with limits, `local` (rotates by default), or `journald` (the journal's limits apply).
-    - `✗` invalid `daemon.json`.
+    - `✗` invalid `daemon.json` (`·` when it only can't be read without root).
+    - `·` `daemon.json was changed after Docker started: its settings are not in effect yet` (the file is newer than the daemon's start), with `sudo systemctl restart docker` and what that restart does to the running containers.
   - `⚠` containers created **before** the limit still log without one. Recreate them, e.g. `docker compose up -d --force-recreate`.
+  - `⚠` running containers **without a restart policy**: they stay stopped after a reboot or a Docker restart (an update of the Docker package restarts it). The details give both ways: `restart: unless-stopped` in the compose service plus `docker compose up -d`, or `sudo docker update --restart unless-stopped <name>`. `·` for the policy `on-failure`, which only comes back after an error exit.
   - `⚠` container logs over 1G in total (fix: `sq linux docker clean`), otherwise `·` with the largest log.
   - `·` log sizes sq couldn't read: either `need root` (no sudo without a password prompt), or `log size unknown (file missing?)` with the container names. An unreadable log never counts as 0 B, so the review doesn't report a false all-clear.
   - Exposure (running containers only; a stopped container exposes nothing):
@@ -584,19 +865,25 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
       - `✗` when one of its ports is a database or internal service: postgres 5432, mysql 3306, redis 6379, mongodb 27017, elasticsearch 9200, rabbitmq, kafka, etcd, nfs 2049, rpcbind 111, the Docker API 2375, … The container port is checked first, so `15432:5432` is still postgres. It's `⚠` instead when the `DOCKER-USER` chain has rules, which sq can't evaluate (a `·` line then says how many).
       - `⚠` for any other port.
     - `·` web ports 80 / 443 (`web ports open to everyone: caddy 80 443`) and ports public on purpose (`public on purpose (sq-firewall-exception): alist 5244`). `✓` when no running container publishes on all interfaces.
-    - Fix `sq linux docker update --bind local` when the flagged ports were published without an address (they follow the default bind). It isn't offered when a web port or a port public on purpose also follows the default bind, because `--bind local` would take it off the internet. That update also asks for the log limits, so the fix line names one command.
+    - Fix `sq linux docker update --bind local` when the flagged ports belong to `docker run` containers and were published without an address (they follow the default bind). It isn't offered when a web port or a port public on purpose also follows the default bind, because `--bind local` would take it off the internet. A compose project keeps what its network was created with, so its fix is the compose line. That update also asks for the log limits, so the fix line names one command.
+    - With a default bind of `127.0.0.1`, a port that has to be public needs an address of its own. `⚠` for a port written without one that is public now but binds to loopback at the container's next start (or the next time its network is created), and for a port marked `# sq-firewall-exception` that the default bind already hides. The details give the line: `keep it public → - "0.0.0.0:443:443"`.
+    - The default bind itself: `✓` when it covers `docker run` and compose networks; `⚠` when `"ip"` is set but `default-network-opts` is not (what older sq versions wrote: compose projects still publish on all interfaces), fix: `sq linux docker update --bind local`; `·` on Docker before 24, which has no such default for compose.
+    - `·` on Docker before 28: a port bound to `127.0.0.1` can still be reached by another machine on the same network segment, which routes to the container itself. It matters when the server shares a network with machines you don't control.
+    - With `"iptables": false`, Docker writes no firewall rules: one `·` line says that published ports pass through the host firewall like any other port (see `sq linux firewall`), and the per-container findings are left out.
     - `⚠` privileged containers, or `cap_add` ALL / SYS_ADMIN.
     - `⚠` the Docker socket mounted in a container that is reachable from the internet (a flaw in it means root on the host); `·` when that container isn't published.
     - `·` host network (its ports follow the host firewall), host PID namespace.
     - `✗` Docker API on TCP without TLS (daemon.json `hosts` with `tcp://…`, or a `dockerd` TCP listener); `⚠` with `tlsverify`; `·` on loopback.
-    - `·` docker group members (root without a password); `⚠` members who aren't sudo users, fix: `sudo gpasswd -d <user> docker`.
+    - `·` docker group members (root without a password); `⚠` members who aren't sudo users, fix: `sudo gpasswd -d <user> docker`. When sudoers can't be read (`--no-sudo`), nobody is known to lack sudo: the members are named, not flagged.
 - **`update [--max-size <size>] [--max-file 1-100] [--bind all|local] [--restart yes|no]`:**
   1. Merges `log-opts.max-size` (written lowercase, e.g. `10m`) and `max-file` (as strings, as dockerd requires) into `daemon.json`. Other keys are kept and the previous file is saved as `daemon.json.sq-bak`.
-     - `--bind local` sets `"ip": "127.0.0.1"`; `all` removes it (Docker's default: every interface). Default: the current setting. Ports published without an address then bind to loopback when a container (re)starts: after `systemctl restart docker`, `docker start` rebinds `-p 5432:80` to `127.0.0.1:5432`. Ports published with an address (`"0.0.0.0:443:443"`, `"127.0.0.1:5432:5432"`) keep it.
+     - `--bind local` sets `"ip": "127.0.0.1"`, which covers the default bridge (`docker run`). On Docker 24+ it also sets `default-network-opts.bridge` → `com.docker.network.bridge.host_binding_ipv4: "127.0.0.1"`, the default for bridge networks created afterwards, which is what compose projects use. Older daemons refuse to start with that key, so sq leaves it out there and says that compose isn't covered. `all` removes both (Docker's default: every interface). Default: the current setting.
+     - When it takes effect: a `docker run` container follows the default bind when it (re)starts (after `systemctl restart docker`, `docker start` rebinds `-p 5432:80` to `127.0.0.1:5432`). A compose project follows it when its network is created: `docker compose down`, then `docker compose up -d`. Ports published with an address (`"0.0.0.0:443:443"`, `"127.0.0.1:5432:5432"`) keep it.
      - Before writing, sq lists the running containers whose ports would become reachable from this host only, so you can publish the public ones explicitly first. Web ports and ports public on purpose among them get their own line: publish them as `0.0.0.0:<port>:<port>` first.
+     - The other direction is warned about too: with `--bind all`, ports that are private **only** through the default bind open to everyone, past ufw, when their container next starts. sq names them in the question and again as a `⚠` before the file is written: publish them as `127.0.0.1:<port>:<port>` first.
      - A non-loopback address already in `"ip"` was set on purpose: it's kept and not asked.
   2. Validates with `dockerd --validate` (Docker ≥ 23; skipped on older versions). If validation fails, the previous file is restored.
-  3. Restarts docker only if you say so (default `no`). Without live-restore, running containers restart with it.
+  3. Restarts docker only if you say so (default `no`). The question says what the restart does on this server: with live-restore on, containers keep running; otherwise they stop, and only those with the restart policy `always` / `unless-stopped` come back by themselves (the ones that would stay stopped are named). After a restart sq checks that the containers that ran before are running again.
   - Refused for drivers other than json-file / local.
 - **`clean [--larger-than <size>]`:** `truncate -s 0` on every container log bigger than the threshold (default `100M`), then reports the space freed. Logs whose size can't be read are listed as `skipped`; when that's because root reads are unavailable, `clean` stops with an error instead.
 
@@ -640,12 +927,12 @@ Publishing a port on all interfaces (`- 5244:5244`, `-p 5244:5244`) opens it to 
 
 ## 14. Adding a New Topic
 
-1. Create `src/cli/linux/<topic>.rs` with `run(args)` (routing `show` / `review` / `update` / `clean` via `sys::unknown_action` for the rest), a pure `review(&State) -> Vec<Finding>`, a `render_show(&State)`, and `collect_review() -> Vec<Finding>`. A `Finding` is a level and a one-line message. `.with_fix(cmd)` adds a command: commands are deduplicated and joined into one `fix:` line, so use it only for a command that is safe to run as is. `.with_details(lines)` adds lines indented under the message, for explanations and commands that need a value chosen first. `collect_review` must **never exit**: a topic that doesn't apply returns one `sys::info("… (skipped)")`.
+1. Create `src/cli/linux/<topic>.rs` with `run(args)` (routing `show` / `review` / `update` / `clean`, options without an action to `show`, and `sys::unknown_action` for the rest), a pure `review(&State) -> Vec<Finding>`, a `render_show(&State)`, and `collect_review() -> Vec<Finding>`. A `Finding` is a level and a one-line message. `.with_fix(cmd)` adds a command: commands are deduplicated and joined into one `fix:` line, so use it only for a command that is safe to run as is. `.with_details(lines)` adds lines indented under the message, for explanations and commands that need a value chosen first. `collect_review` must **never exit**: a topic that doesn't apply returns one `sys::info("… (skipped)")`.
 2. Register it in `TOPICS` in `src/cli/linux/mod.rs` (name, group, actions, description, review collector, runner).
 3. Reuse the `sys.rs` helpers:
-   - Host and privileges: `require_linux`, `find_bin` / `command_exists`, `prepare_root_reads` / `exec_root_noninteractive` / `read_file_maybe_root`, `sudo` / `sudo_validate`, `read_passwd` / `read_group` / `group_members`.
+   - Host and privileges: `require_linux`, `container_guest`, `find_bin` / `command_exists`, `prepare_root_reads` / `exec_root_noninteractive` / `read_file_maybe_root`, `sudo` / `sudo_validate`, `read_passwd` / `read_group` / `group_members`.
    - Journal: `read_journal` (root, else the user with a `complete` flag; use `-t` / `-u` filters, since `--grep` exits 1 when nothing matches) and `parse_journal_line` for `-o short-iso`.
-   - Writes: `write_root_file`, `FileBackup`, and `guarded_apply` when a change can lock you out.
+   - Writes: `write_root_file` (atomic: temporary file plus rename), `FileBackup`, and `guarded_apply` when a change can lock you out. Append to a file sq doesn't own with a root script instead of reading and rewriting it.
    - Flags and questions: `parse_or_exit`, `resolve_value` + `PromptSpec` (with `now` / `why` / `breaks` / `advice` / `ask`, rendered by `render_question`) + `ValueKind`, `begin_questions` (the `[i/n]` numbering) and `print_answers` (the `your answers:` summary), `confirm_apply`.
    - Output: `ok` / `info` / `warn` / `fail`, `print_review`, `row` / `table`.
 
@@ -657,8 +944,8 @@ Publishing a port on all interfaces (`- 5244:5244`, `-p 5244:5244`) opens it to 
 ## 15. Testing
 
 - **Unit tests (any OS):**
-  - **Parsers:** sshd config (first-value-wins, includes, ports, Match), `sshd -T`, `ss`, `ufw status` / `ufw show added`, shadow / passwd / group / sudoers (`%group`, user lists, `google-sudoers`), sysctl files, `apt-get -s` simulations, `apt-config dump`, `df`, `docker system df` (incl. `-v` unique image sizes) / full `docker inspect` JSON / `iptables -S DOCKER-USER` / compose `ports:` entries (short & long syntax, flow lists, IPv6, ranges, `${VAR:-default}`, the `# sq-firewall-exception` marker), the journal `cat-config` / disk usage, sshd / sudo journal lines, `who`, `timedatectl` / `chronyc tracking` / `timesync-status`, `/proc/meminfo` / `swaps` / `vmstat` / `pressure`, OOM kill reports (kernel 6.x lines captured from real container and service OOMs, plus a server-wide one) and cgroup paths, and `ps`.
+  - **Parsers:** sshd config (first-value-wins, includes, ports, Match blocks, trailing comments, values read before sq's drop-in), `sshd -T`, `sshd -V`, `ss`, `ufw status` / `ufw show added`, `iptables -S INPUT`, shadow / passwd / group / sudoers (`%group`, user lists, aliases, `Defaults !authenticate`, rules for some commands, `google-sudoers`, OS Login), sysctl files (boot order, patterns, interface gaps), `apt-get -s` simulations with versions and origins, `apt-cache policy` sources, `apt-config dump`, `dpkg-query` states, processes that still map replaced files, distro-info CSV files, `df`, `docker system df` (incl. `-v` unique image sizes) / full `docker inspect` JSON / `iptables -S DOCKER-USER` / compose `ports:` entries (short & long syntax, flow lists, IPv6, ranges, `${VAR:-default}`, the `# sq-firewall-exception` marker), the journal `cat-config` / disk usage and the values journald skips, sshd / sudo journal lines, `who`, `timedatectl` / `chronyc tracking` / `timesync-status` / `systemctl list-unit-files`, `/proc/meminfo` / `swaps` / `vmstat` / `pressure`, OOM kill reports (kernel 6.x lines captured from real container and service OOMs, plus a server-wide one) and cgroup paths, `systemctl show` of a unit (incl. one that no longer exists), container detection, and `ps`.
   - **Review logic:** findings and fixes for every topic.
-  - **Guards and planning:** lockout guards, the port plan, ufw command planning, and Debian release support dates.
-  - **Output:** drop-in rendering, `daemon.json` merging (log limits, default bind), the swapfile plan and `/etc/fstab` line, value validation (incl. timezones), dates, and the revert backup scripts.
-- **On a real host:** build with `./.taskfile release-linux` (x86_64 and aarch64 musl, or pass `x86_64` / `aarch64`), copy `.releases/sq-linux-<arch>` to the server, and run `sq linux review`. For a local end-to-end check on an Apple Silicon Mac, compile in a `rust:1-bookworm` container and run the binary in a disposable Debian container booted with systemd (`--privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock`, `CMD /lib/systemd/systemd`, plus `openssh-server` and `iproute2`). Note that global `kernel.*` / `fs.*` sysctls in a privileged container change the Docker VM's kernel, so exclude them there.
+  - **Guards and planning:** lockout guards, the port plan, ufw command planning and the per-port questions, the upgrade preview (version changes and what the upgrade does), release support dates and their merge with distro-info data, the release briefing (advice, version rows, notes per host, readiness checks, steps), and the time sync plan.
+  - **Output:** drop-in rendering, `daemon.json` merging (log limits, default bind for `docker run` and compose networks), the swapfile plan and the `/etc/fstab` append script, the atomic root write script, value validation (incl. timezones), dates, and the revert backup scripts.
+- **On a real host:** build with `./.taskfile release-linux` (x86_64 and aarch64 musl, or pass `x86_64` / `aarch64`), copy `.releases/sq-linux-<arch>` to the server, and run `sq linux review`. For a local end-to-end check on an Apple Silicon Mac, compile in a `rust:1-bookworm` container and run the binary in a disposable Debian container booted with systemd (`--privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock`, `CMD /lib/systemd/systemd`, plus `openssh-server` and `iproute2`). Note that a privileged container shares the Docker VM's kernel: global `kernel.*` / `fs.*` / `vm.*` sysctls written there change the VM itself (exclude them, and don't run a real `memory update`), and `swapon` would switch swap on for the whole VM.

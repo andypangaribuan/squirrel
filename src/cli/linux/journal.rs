@@ -27,7 +27,13 @@ const DEFAULT_VACUUM_TIME: &str = "7d";
 /// journald's built-in `SystemMaxUse` default: 10% of the filesystem, capped at 4G
 const DEFAULT_CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+const YES_NO: &[&str] = &["yes", "no"];
+const MIB: u64 = 1024 * 1024;
+
 const PERSISTENT_DIR: &str = "/var/log/journal";
+const RUNTIME_DIR: &str = "/run/log/journal";
+/// What to do about a value a later file sets: sq's drop-in can't have the last word there.
+const OVERRIDE_HINT: &str = "change or remove the line there, then: sudo systemctl restart systemd-journald";
 const SHOWN_KEYS: &[&str] = &["Storage", "SystemMaxUse", "SystemKeepFree", "MaxRetentionSec"];
 
 const MAIN_CONF_DIRS: &[&str] = &["/etc/systemd", "/run/systemd", "/usr/local/lib/systemd", "/usr/lib/systemd"];
@@ -46,6 +52,12 @@ pub struct Setting {
 pub struct JournalConfig {
     pub settings: BTreeMap<String, Setting>,
     pub files: Vec<String>,
+    /// Lines journald skips because it can't read the value: (key, value, file). What an earlier file set stays.
+    pub ignored: Vec<(String, String, String)>,
+    /// The settings as they would be without sq's drop-in.
+    pub outside: BTreeMap<String, Setting>,
+    /// What sq's drop-in asks for (the values journald accepts).
+    pub own: BTreeMap<String, String>,
 }
 
 impl JournalConfig {
@@ -64,6 +76,8 @@ pub struct DiskUsage {
 pub struct JournalState {
     pub config: JournalConfig,
     pub usage: Option<DiskUsage>,
+    /// What the journal in RAM (`/run/log/journal`) holds: all of it while storage is volatile.
+    pub runtime_usage: Option<u64>,
     pub fs_size: Option<u64>,
     pub persistent_dir_exists: bool,
 }
@@ -91,8 +105,69 @@ impl JournalState {
     }
 }
 
+/// A size the way journald reads it: a number (`1.5` is fine) and one of `B K M G T P E` in capitals, or plain bytes.
+/// `500MB`, `200m` and `1G 500M` are not sizes to journald.
+pub fn journald_size(value: &str) -> Option<u64> {
+    let v = value.trim();
+    let split = v.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(v.len());
+    let (num, unit) = (&v[..split], v[split..].trim_start());
+    let power = match unit {
+        "" | "B" => 0,
+        "K" => 1,
+        "M" => 2,
+        "G" => 3,
+        "T" => 4,
+        "P" => 5,
+        "E" => 6,
+        _ => return None,
+    };
+    let n: f64 = num.parse().ok().filter(|_| num.starts_with(|c: char| c.is_ascii_digit()))?;
+    Some((n * 1024f64.powi(power)) as u64)
+}
+
+/// `MaxRetentionSec` values that switch the age limit off.
+fn retention_off(value: &str) -> bool {
+    value == "infinity" || sys::parse_timespan(value) == Some(0)
+}
+
+/// Whether journald takes `value` for `key`. A value it can't read is skipped with a warning in its own log, and
+/// the value from an earlier file (or the built-in default) stays in force: that goes for an empty `Key=` too.
+fn accepted(key: &str, value: &str) -> bool {
+    match key {
+        "SystemMaxUse" | "SystemKeepFree" | "SystemMaxFileSize" | "RuntimeMaxUse" | "RuntimeKeepFree" | "RuntimeMaxFileSize" => {
+            journald_size(value).is_some()
+        }
+        "MaxRetentionSec" | "MaxFileSec" => value == "infinity" || sys::parse_timespan(value).is_some(),
+        "Storage" => matches!(value, "volatile" | "persistent" | "auto" | "none"),
+        _ => !value.is_empty(),
+    }
+}
+
+/// `bytes` as a size both journald and `--max-use` take: `1G`, `1536M`, `100K`.
+fn size_arg(bytes: u64) -> String {
+    let gib = 1024 * MIB;
+    if bytes >= gib && bytes.is_multiple_of(gib) {
+        format!("{}G", bytes / gib)
+    } else if bytes >= MIB && bytes.is_multiple_of(MIB) {
+        format!("{}M", bytes / MIB)
+    } else {
+        format!("{}K", bytes.div_ceil(1024).max(1))
+    }
+}
+
+/// Seconds as a timespan `--max-age` takes: `7d`, `36h`, `90s`.
+fn time_arg(secs: u64) -> String {
+    if secs.is_multiple_of(86_400) {
+        format!("{}d", secs / 86_400)
+    } else if secs.is_multiple_of(3_600) {
+        format!("{}h", secs / 3_600)
+    } else {
+        format!("{}s", secs)
+    }
+}
+
 /// Parse `systemd-analyze cat-config systemd/journald.conf` output (each file introduced by a `# /path` line).
-/// Later files override earlier ones; an empty assignment (`Key=`) resets the key to its default.
+/// Later files override earlier ones; a value journald can't read (`Key=` included) changes nothing.
 pub fn parse_cat_config(text: &str) -> JournalConfig {
     let mut cfg = JournalConfig::default();
     let mut current_file = String::new();
@@ -121,11 +196,17 @@ pub fn parse_cat_config(text: &str) -> JournalConfig {
         }
         if let Some((key, value)) = t.split_once('=') {
             let (key, value) = (key.trim(), value.trim());
-            if value.is_empty() {
-                cfg.settings.remove(key);
-            } else {
-                cfg.settings.insert(key.to_string(), Setting { value: value.to_string(), source: current_file.clone() });
+            if !accepted(key, value) {
+                cfg.ignored.push((key.to_string(), value.to_string(), current_file.clone()));
+                continue;
             }
+            let setting = Setting { value: value.to_string(), source: current_file.clone() };
+            if current_file == DROPIN_PATH {
+                cfg.own.insert(key.to_string(), value.to_string());
+            } else {
+                cfg.outside.insert(key.to_string(), setting.clone());
+            }
+            cfg.settings.insert(key.to_string(), setting);
         }
     }
     cfg
@@ -191,7 +272,7 @@ pub fn read_disk_usage() -> Option<DiskUsage> {
         return Some(DiskUsage { bytes, source: "journalctl --disk-usage" });
     }
 
-    let dirs: Vec<&str> = [PERSISTENT_DIR, "/run/log/journal"].into_iter().filter(|d| Path::new(d).is_dir()).collect();
+    let dirs: Vec<&str> = [PERSISTENT_DIR, RUNTIME_DIR].into_iter().filter(|d| Path::new(d).is_dir()).collect();
     if dirs.is_empty() {
         return None;
     }
@@ -220,10 +301,29 @@ fn fs_size(path: &str) -> Option<u64> {
     }
 }
 
+/// The size of the journal kept in RAM.
+fn read_runtime_usage() -> Option<u64> {
+    if !Path::new(RUNTIME_DIR).is_dir() {
+        return None;
+    }
+    // the directory of the machine is closed to other users (root and the systemd-journal group only)
+    let cmd = format!("du -sk {}", RUNTIME_DIR);
+    let out = sys::exec_root_noninteractive(&cmd).unwrap_or_else(|| util::exec(&format!("{} 2>/dev/null", cmd), false, false).1);
+    let kib = out.split_whitespace().next()?.parse::<u64>().ok()?;
+    // a few KiB is the empty directory seen from outside: not known
+    (kib > 16).then_some(kib * 1024)
+}
+
 pub fn load_state() -> JournalState {
     let persistent_dir_exists = Path::new(PERSISTENT_DIR).is_dir();
     let fs_path = if persistent_dir_exists { PERSISTENT_DIR } else { "/var/log" };
-    JournalState { config: load_config(), usage: read_disk_usage(), fs_size: fs_size(fs_path), persistent_dir_exists }
+    JournalState {
+        config: load_config(),
+        usage: read_disk_usage(),
+        runtime_usage: read_runtime_usage(),
+        fs_size: fs_size(fs_path),
+        persistent_dir_exists,
+    }
 }
 
 fn require_journalctl() {
@@ -264,7 +364,12 @@ pub fn render_show(state: &JournalState) -> String {
     } else {
         configured
     };
-    lines.push(row("storage", storage));
+    let lost = match effective.as_str() {
+        "volatile" => color::yellow("  in RAM: empty after every reboot"),
+        "none" => color::yellow("  no logs are kept"),
+        _ => String::new(),
+    };
+    lines.push(row("storage", format!("{}{}", storage, lost)));
 
     for key in SHOWN_KEYS.iter().filter(|k| **k != "Storage") {
         let value = match state.config.get(key) {
@@ -275,6 +380,14 @@ pub fn render_show(state: &JournalState) -> String {
             None => color::gray("not set"),
         };
         lines.push(row(key, value));
+    }
+
+    for (i, (key, value, source)) in state.config.ignored.iter().filter(|(k, _, _)| SHOWN_KEYS.contains(&k.as_str())).enumerate() {
+        let line = format!("{}={}", key, value);
+        lines.push(row(
+            if i == 0 { "skipped" } else { "" },
+            format!("{}   {}", color::yellow(&line), color::gray(&format!("({}: not a value journald accepts)", source))),
+        ));
     }
 
     if state.config.files.is_empty() {
@@ -297,16 +410,122 @@ fn summary_line(state: &JournalState) -> String {
     format!("{}  usage {} · {}", color::bold_green("journal"), color::cyan(&usage), limit)
 }
 
+/// How far above its limit the journal may be without anything being wrong: journald only deletes old files when it
+/// rotates, and the files being written (up to an eighth of the limit each) are never deleted.
+fn slack(limit: u64) -> u64 {
+    (limit / 4).max(16 * MIB)
+}
+
+/// The accepted value of `key` that is in force although `source` holds a line journald skips: one from the same
+/// file or from a file read after it. `None`: nothing took the skipped line's place, what was set before it stays.
+fn superseding<'a>(cfg: &'a JournalConfig, key: &str, source: &str) -> Option<&'a Setting> {
+    let setting = cfg.get(key)?;
+    let pos = |file: &str| cfg.files.iter().position(|f| f == file);
+    (pos(&setting.source)? >= pos(source)?).then_some(setting)
+}
+
+/// What sq's drop-in asks for and a file read after it replaces: that file has the last word, and an update of the
+/// drop-in changes nothing there.
+fn overridden_findings(cfg: &JournalConfig) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (key, want) in &cfg.own {
+        let Some(setting) = cfg.get(key) else { continue };
+        if setting.source == DROPIN_PATH || &setting.value == want {
+            continue;
+        }
+        out.push(
+            Finding::new(
+                Level::Warn,
+                format!(
+                    "{} is {} from {}, which is read after sq's drop-in and has the last word (sq's says {})",
+                    key, setting.value, setting.source, want
+                ),
+            )
+            .with_details(vec![color::gray(OVERRIDE_HINT)]),
+        );
+    }
+    out
+}
+
+/// A line journald skips: what was meant, when that is clear. Once a later file sets the key (sq's drop-in after an
+/// update), the line is only noise in journald's log.
+fn ignored_finding(key: &str, value: &str, source: &str, in_force: Option<&Setting>) -> Finding {
+    let meant = match key {
+        "SystemMaxUse" => sys::parse_size(value).map(|b| format!(": write it as {}", size_arg(b))),
+        _ => None,
+    };
+    let shown = if value.is_empty() { format!("{}= (empty)", key) } else { format!("{}={}", key, value) };
+    if let Some(setting) = in_force {
+        return Finding::new(
+            Level::Info,
+            format!(
+                "{} in {} is not a value journald accepts, so it skips the line: {}={} from {} is in force",
+                shown, source, key, setting.value, setting.source
+            ),
+        );
+    }
+    let f = Finding::new(
+        Level::Warn,
+        format!(
+            "{} in {} is not a value journald accepts: it skips the line and keeps what was set before{}",
+            shown,
+            source,
+            meant.unwrap_or_default()
+        ),
+    );
+    if matches!(key, "SystemMaxUse" | "MaxRetentionSec") { f.with_fix("sq linux journal update") } else { f }
+}
+
 pub fn review(state: &JournalState) -> Vec<Finding> {
     let mut findings = Vec::new();
     let usage = state.usage.as_ref().map(|u| u.bytes);
     let recommended = sys::parse_size(DEFAULT_MAX_USE).unwrap_or(u64::MAX);
+    findings.extend(
+        state
+            .config
+            .ignored
+            .iter()
+            .filter(|(k, _, _)| SHOWN_KEYS.contains(&k.as_str()))
+            .map(|(k, v, src)| ignored_finding(k, v, src, superseding(&state.config, k, src))),
+    );
+
+    let overridden = overridden_findings(&state.config);
+
+    // not on disk: there is nothing for SystemMaxUse to limit
+    let storage = state.storage().1;
+    if storage != "persistent" {
+        // what is in RAM, not `usage`: that counts files an earlier persistent journal left on the disk too
+        let held = state.runtime_usage.map(|u| format!(" (it holds {} now)", sys::format_size(u))).unwrap_or_default();
+        findings.push(if storage == "none" {
+            Finding::new(Level::Info, "Storage=none: journald keeps no logs at all (logins and OOM kills leave no trace to read)")
+        } else {
+            Finding::new(
+                Level::Info,
+                format!(
+                    "storage is volatile: the journal is kept in RAM{} and starts empty after every reboot; SystemMaxUse does not \
+                     apply (RuntimeMaxUse does). To keep logs on disk: sq linux journal update",
+                    held
+                ),
+            )
+        });
+        // a later file that switched the disk off again is the thing to change, not sq's drop-in
+        findings.extend(overridden.into_iter().filter(|f| f.message.starts_with("Storage ")));
+        return findings;
+    }
 
     match state.config.get("SystemMaxUse") {
-        Some(setting) => match sys::parse_size(&setting.value) {
+        Some(setting) => match journald_size(&setting.value) {
             Some(limit) => {
                 findings.push(Finding::new(Level::Ok, format!("SystemMaxUse={} ({})", setting.value, setting.source)));
                 match usage {
+                    Some(u) if u > limit && u <= limit + slack(limit) => findings.push(Finding::new(
+                        Level::Ok,
+                        format!(
+                            "disk usage {} is at the {} limit (journald deletes the oldest entries to stay there)",
+                            sys::format_size(u),
+                            setting.value
+                        ),
+                    )),
                     Some(u) if u > limit => findings.push(
                         Finding::new(
                             Level::Warn,
@@ -349,27 +568,28 @@ pub fn review(state: &JournalState) -> Vec<Finding> {
         findings.push(Finding::new(Level::Info, "disk usage unknown (journalctl and du gave no result)"));
     }
 
-    match state.config.get("MaxRetentionSec") {
+    match state.config.get("MaxRetentionSec").filter(|s| !retention_off(&s.value)) {
         Some(s) => findings.push(Finding::new(Level::Ok, format!("MaxRetentionSec={} ({})", s.value, s.source))),
         None => findings.push(Finding::new(Level::Info, "MaxRetentionSec not set (optional: only the size limit applies)")),
     }
-
-    if state.storage().1 == "volatile" {
-        findings.push(Finding::new(
-            Level::Info,
-            "storage is volatile (RAM): logs are lost on reboot and RuntimeMaxUse applies instead of SystemMaxUse",
-        ));
-    }
+    findings.extend(overridden);
 
     findings
 }
 
-pub fn render_dropin(max_use: &str, max_age: &str) -> String {
+/// What `update` writes. `persistent`: keep the journal on disk. `reset_age`: another file sets an age limit that
+/// "no age limit" has to switch off (leaving the line out would leave that limit in force; `0` is off).
+pub fn render_dropin(max_use: &str, max_age: &str, persistent: bool, reset_age: bool) -> String {
     let mut out =
         String::from("# managed by sq: `sq linux journal update` rewrites this file, delete it to revert to defaults\n[Journal]\n");
+    if persistent {
+        out.push_str("Storage=persistent\n");
+    }
     out.push_str(&format!("SystemMaxUse={}\n", max_use));
     if max_age != "-" {
         out.push_str(&format!("MaxRetentionSec={}\n", max_age));
+    } else if reset_age {
+        out.push_str("MaxRetentionSec=0\n");
     }
     out
 }
@@ -405,6 +625,8 @@ pub fn run(args: &[String]) {
         Some("review") => run_review(&args[1..]),
         Some("update") => run_update(&args[1..]),
         Some("clean") => run_clean(&args[1..]),
+        // options without an action belong to the default one: `sq linux journal --no-sudo`
+        Some(a) if a.starts_with('-') => run_show(args),
         Some(other) => sys::unknown_action(CMD, other),
     }
 }
@@ -439,7 +661,7 @@ fn run_review(args: &[String]) {
 }
 
 fn run_update(args: &[String]) {
-    let opts = parse_or_exit(args, &["--max-use", "--max-age"]);
+    let opts = parse_or_exit(args, &["--max-use", "--max-age", "--persistent"]);
     if opts.help {
         print_help();
         return;
@@ -449,14 +671,70 @@ fn run_update(args: &[String]) {
         require_journalctl();
         load_state()
     } else {
-        JournalState::default()
+        JournalState { persistent_dir_exists: true, ..Default::default() }
     };
 
     println!("{}", summary_line(&state));
 
-    let current = |key: &str, fallback: &str| state.config.get(key).map(|s| s.value.clone()).unwrap_or_else(|| fallback.to_string());
+    // the values in force, in a form the questions take back (`-y` uses them as they are): 104857600 → 100M
+    let size_default = state
+        .config
+        .get("SystemMaxUse")
+        .and_then(|s| sys::normalize_size_input(&s.value).ok().or_else(|| journald_size(&s.value).map(size_arg)))
+        .unwrap_or_else(|| DEFAULT_MAX_USE.to_string());
+    let age_default = state
+        .config
+        .get("MaxRetentionSec")
+        .filter(|s| !retention_off(&s.value))
+        .and_then(|s| sys::normalize_time_input(&s.value).ok().or_else(|| sys::parse_timespan(&s.value).map(time_arg)))
+        .unwrap_or_else(|| DEFAULT_MAX_AGE.to_string());
     let now = |key: &str, unset: &str| state.config.get(key).map(|s| s.value.clone()).unwrap_or_else(|| unset.to_string());
-    sys::begin_questions(&opts, &["--max-use", "--max-age"]);
+
+    // in RAM (or nowhere): the size limit below only means something once the journal is on disk
+    let (configured, effective) = state.storage();
+    let on_disk = effective == "persistent";
+    let ours = |key: &str, value: &str| state.config.get(key).is_some_and(|s| s.source == DROPIN_PATH && s.value == value);
+    let mut persistent = ours("Storage", "persistent");
+    sys::begin_questions(&opts, if on_disk { &["--max-use", "--max-age"] } else { &["--persistent", "--max-use", "--max-age"] });
+    if on_disk {
+        if opts.value("--persistent").is_some() {
+            println!("{} the journal is on disk already: --persistent ignored", color::gray("·"));
+        }
+    } else {
+        let Some(answer) = sys::resolve_value(
+            &opts,
+            &PromptSpec {
+                flag: "--persistent",
+                label: "Storage",
+                about: "keep the journal on disk (/var/log/journal) instead of in RAM",
+                hint: "yes, no",
+                // `auto` without the directory is nobody's decision; `volatile` / `none` in a file is
+                default: if configured == "auto" { "yes" } else { "no" }.to_string(),
+                kind: ValueKind::Choice(YES_NO),
+                optional: false,
+                now: if effective == "none" {
+                    "none (no logs are kept)".into()
+                } else {
+                    "volatile (in RAM: empty after every reboot)".into()
+                },
+                why: "logs that outlive a reboot: what happened before a crash, who logged in last week, which process the \
+                      kernel killed",
+                breaks: "the journal then takes disk space, up to the size limit asked next",
+                advice: "yes, unless the disk must stay untouched",
+                ask: "keep the journal on disk?",
+            },
+        ) else {
+            println!("{}", color::gray("cancelled: nothing changed"));
+            return;
+        };
+        persistent = answer == "yes";
+        if !persistent {
+            println!(
+                "{} the journal stays off the disk: the size limit is written, but applies only once it is kept there",
+                color::gray("·")
+            );
+        }
+    }
     let Some(max_use) = sys::resolve_value(
         &opts,
         &PromptSpec {
@@ -464,7 +742,7 @@ fn run_update(args: &[String]) {
             label: "SystemMaxUse",
             about: "the most disk space the journal may use; the oldest entries are deleted to stay below it",
             hint: "200M, 500M, 1G   (units: K M G T)",
-            default: current("SystemMaxUse", DEFAULT_MAX_USE),
+            default: size_default,
             kind: ValueKind::Size,
             optional: false,
             now: now("SystemMaxUse", "default (10% of the filesystem, at most 4G)"),
@@ -484,7 +762,7 @@ fn run_update(args: &[String]) {
             label: "MaxRetentionSec",
             about: "also delete entries older than this, whatever the size",
             hint: "7d, 2w, 1month   ('-' = no age limit)",
-            default: current("MaxRetentionSec", DEFAULT_MAX_AGE),
+            default: age_default,
             kind: ValueKind::Time,
             optional: true,
             now: now("MaxRetentionSec", "none"),
@@ -499,8 +777,11 @@ fn run_update(args: &[String]) {
     };
 
     sys::print_answers();
-    let content = render_dropin(&max_use, &max_age);
-    if real && std::fs::read_to_string(DROPIN_PATH).is_ok_and(|c| c == content) && is_applied(&state.config, &max_use, &max_age) {
+    // "no age limit" has to switch off a limit that another file sets
+    let reset_age = state.config.outside.get("MaxRetentionSec").is_some_and(|s| !retention_off(&s.value));
+    let content = render_dropin(&max_use, &max_age, persistent, reset_age);
+    if real && std::fs::read_to_string(DROPIN_PATH).is_ok_and(|c| c == content) && is_applied(&state.config, &max_use, &max_age, persistent)
+    {
         println!();
         println!("{} already up to date ({})", color::green("✓"), DROPIN_PATH);
         return;
@@ -510,6 +791,10 @@ fn run_update(args: &[String]) {
     println!("will write {}:", color::cyan(DROPIN_PATH));
     println!("{}", color::gray(&sys::indent(content.trim_end())));
     println!("then: {}", color::yellow(&sys::sudo("systemctl restart systemd-journald")));
+    let to_disk = persistent && !on_disk;
+    if to_disk {
+        println!("      {} {}", color::yellow(&sys::sudo("journalctl --flush")), color::gray("(moves what is in RAM to the disk)"));
+    }
 
     if opts.dry_run {
         println!("{}", color::gray("dry run: nothing changed"));
@@ -534,16 +819,29 @@ fn run_update(args: &[String]) {
         std::process::exit(1);
     }
     println!("{} restarted systemd-journald", color::green("✓"));
+    if to_disk {
+        // without this the entries of this boot stay in RAM until the next reboot
+        if util::exec(&sys::sudo("journalctl --flush"), false, true).0 {
+            println!("{} journalctl --flush failed: the entries of this boot stay in RAM until the next reboot", color::yellow("⚠"));
+        } else {
+            println!("{} the journal is on disk now ({})", color::green("✓"), PERSISTENT_DIR);
+        }
+    }
 
     let after = load_state();
-    for warning in override_warnings(&after.config, &max_use, &max_age) {
+    let warnings = override_warnings(&after.config, &max_use, &max_age, persistent);
+    for warning in &warnings {
         println!("{} {}", color::yellow("⚠"), warning);
+    }
+    if warnings.iter().any(|w| w.contains("(overrides ") || w.contains("is still set by")) {
+        println!("    {}", color::gray(&format!("a file read after sq's drop-in has the last word: {}", OVERRIDE_HINT)));
     }
     println!();
     util::print(render_show(&after));
 
     if let (Some(u), Some(limit)) = (after.usage.as_ref(), sys::parse_size(&max_use))
-        && u.bytes > limit
+        && after.storage().1 == "persistent"
+        && u.bytes > limit + slack(limit)
     {
         println!();
         println!(
@@ -556,19 +854,27 @@ fn run_update(args: &[String]) {
 }
 
 /// True when the effective config already comes from our drop-in with the requested values.
-fn is_applied(cfg: &JournalConfig, max_use: &str, max_age: &str) -> bool {
-    override_warnings(cfg, max_use, max_age).is_empty()
+fn is_applied(cfg: &JournalConfig, max_use: &str, max_age: &str, persistent: bool) -> bool {
+    override_warnings(cfg, max_use, max_age, persistent).is_empty()
 }
 
 /// Effective values that differ from what the drop-in requests (e.g. a later-sorting drop-in overrides ours).
-pub fn override_warnings(cfg: &JournalConfig, max_use: &str, max_age: &str) -> Vec<String> {
+pub fn override_warnings(cfg: &JournalConfig, max_use: &str, max_age: &str, persistent: bool) -> Vec<String> {
     let mut warnings = Vec::new();
+    if persistent {
+        match cfg.get("Storage") {
+            Some(s) if s.value == "persistent" => {}
+            Some(s) => warnings.push(format!("Storage is {} from {} (overrides {})", s.value, s.source, DROPIN_PATH)),
+            None => warnings.push(format!("Storage=persistent is not active (expected from {})", DROPIN_PATH)),
+        }
+    }
     match cfg.get("SystemMaxUse") {
         Some(s) if s.value == max_use && s.source == DROPIN_PATH => {}
         Some(s) => warnings.push(format!("SystemMaxUse is {} from {} (overrides {})", s.value, s.source, DROPIN_PATH)),
         None => warnings.push(format!("SystemMaxUse is not active (expected {} from {})", max_use, DROPIN_PATH)),
     }
-    match (cfg.get("MaxRetentionSec"), max_age) {
+    // an age limit of 0 is no age limit
+    match (cfg.get("MaxRetentionSec").filter(|s| !retention_off(&s.value)), max_age) {
         (None, "-") => {}
         (Some(s), "-") => warnings.push(format!("MaxRetentionSec={} is still set by {}", s.value, s.source)),
         (Some(s), want) if s.value == want && s.source == DROPIN_PATH => {}
@@ -695,14 +1001,18 @@ usage: sq linux journal [show|review|update|clean] [options]
 
 {actions}
   show      (default) disk usage, storage mode & effective journald settings with their source files
-  review    check SystemMaxUse & disk usage against recommended values and print the fix
+  review    check SystemMaxUse & disk usage against recommended values and print the fix; lines journald
+            skips because it can't read the value (500MB, 200m); a journal kept in RAM (volatile)
   update    write SystemMaxUse (+ optional MaxRetentionSec) to {DROPIN_PATH}
-            and restart systemd-journald; prompts for each value with a hint
+            and restart systemd-journald; prompts for each value with a hint. When the journal is kept
+            in RAM, it first asks whether to keep it on disk (Storage=persistent)
   clean     sudo journalctl --rotate, --vacuum-size=<size>, --vacuum-time=<time>; prompts for each value
 
 {update_opts}
-  --max-use <size>   SystemMaxUse, e.g. 200M, 500M, 1G                   (default: current value or 200M)
-  --max-age <time>   MaxRetentionSec, e.g. 7d, 2w, 1month; '-' = unset    (default: current value or '-')
+  --max-use <size>      SystemMaxUse, e.g. 200M, 500M, 1G                   (default: current value or 200M)
+  --max-age <time>      MaxRetentionSec, e.g. 7d, 2w, 1month; '-' = unset    (default: current value or '-')
+  --persistent <yes|no> only asked while the journal is not on disk: keep it there (default: yes; no when
+                        a config file says Storage=volatile / none)
 
 {clean_opts}
   --size <size>      vacuum archived journals down to this size; '-' = skip (default: 100M)
@@ -746,15 +1056,16 @@ SystemMaxUse=1G
 # managed by sq
 [Journal]
 SystemMaxUse=200M
-MaxRetentionSec=
+MaxRetentionSec=0
 ";
 
     fn state_with(cat: &str, usage: Option<u64>) -> JournalState {
         JournalState {
             config: parse_cat_config(cat),
             usage: usage.map(|bytes| DiskUsage { bytes, source: "journalctl --disk-usage" }),
-            fs_size: Some(100 * 1024 * 1024 * 1024),
+            fs_size: Some(100 * 1024 * MIB),
             persistent_dir_exists: true,
+            ..Default::default()
         }
     }
 
@@ -765,8 +1076,79 @@ MaxRetentionSec=
         let max_use = cfg.get("SystemMaxUse").unwrap();
         assert_eq!((max_use.value.as_str(), max_use.source.as_str()), ("200M", DROPIN_PATH));
         assert_eq!(cfg.get("SystemKeepFree").unwrap().source, "/etc/systemd/journald.conf");
-        assert!(cfg.get("MaxRetentionSec").is_none(), "empty assignment resets to default");
+        assert_eq!(cfg.get("MaxRetentionSec").unwrap().value, "0", "0 switches the age limit of the main file off");
         assert!(cfg.get("Storage").is_none(), "commented-out keys are ignored");
+        // what the config would be without sq's file
+        assert_eq!(cfg.outside.get("SystemMaxUse").unwrap().value, "1G");
+        assert_eq!(cfg.outside.get("MaxRetentionSec").unwrap().value, "1month");
+        assert!(cfg.ignored.is_empty());
+    }
+
+    #[test]
+    fn test_values_journald_skips() {
+        // journald reads sizes its own way: these lines are skipped, and what an earlier file set stays
+        assert_eq!(journald_size("200M"), Some(200 * MIB));
+        assert_eq!(journald_size("1.5G"), Some(1536 * MIB));
+        assert_eq!(journald_size("104857600"), Some(100 * MIB));
+        assert_eq!(journald_size("512B"), Some(512));
+        for bad in ["500MB", "200m", "204800k", "100M 50M", "", "1GiB", "G"] {
+            assert_eq!(journald_size(bad), None, "{}", bad);
+        }
+        let cfg = parse_cat_config(
+            "# /etc/systemd/journald.conf\n[Journal]\nSystemMaxUse=300M\nMaxRetentionSec=1week\nStorage=persistent\n\n\
+             # /etc/systemd/journald.conf.d/95-x.conf\n[Journal]\nSystemMaxUse=500MB\nMaxRetentionSec=\nStorage=disk\n",
+        );
+        assert_eq!(cfg.get("SystemMaxUse").unwrap().value, "300M", "the unreadable 500MB changes nothing");
+        assert_eq!(cfg.get("MaxRetentionSec").unwrap().value, "1week", "an empty value is no reset");
+        assert_eq!(cfg.get("Storage").unwrap().value, "persistent");
+        assert_eq!(cfg.ignored.len(), 3);
+        let state = JournalState { config: cfg, fs_size: Some(100 * 1024 * MIB), persistent_dir_exists: true, ..Default::default() };
+        let f = review(&state);
+        let bad = f.iter().find(|x| x.message.starts_with("SystemMaxUse=500MB in /etc/systemd/journald.conf.d/95-x.conf")).unwrap();
+        assert_eq!((bad.level, bad.fix.as_deref()), (Level::Warn, Some("sq linux journal update")));
+        assert!(bad.message.ends_with("keeps what was set before: write it as 500M"), "{}", bad.message);
+        assert!(f.iter().any(|x| x.message.starts_with("MaxRetentionSec= (empty) in ")));
+        assert!(f.iter().any(|x| x.level == Level::Ok && x.message.starts_with("SystemMaxUse=300M (")));
+        assert!(render_show(&state).contains("SystemMaxUse=500MB"));
+
+        // a file read after the skipped line sets the key (sq's drop-in, after the update the warning asks for): the
+        // line is noise then, and nothing sends the reader to an update that would not remove it
+        let cfg = parse_cat_config(
+            "# /etc/systemd/journald.conf\n[Journal]\nMaxRetentionSec=1week\n\n\
+             # /etc/systemd/journald.conf.d/50-x.conf\n[Journal]\nSystemMaxUse=500MB\nMaxRetentionSec=\n\n\
+             # /etc/systemd/journald.conf.d/90-sq.conf\n[Journal]\nSystemMaxUse=200M\n",
+        );
+        let state = JournalState { config: cfg, fs_size: Some(100 * 1024 * MIB), persistent_dir_exists: true, ..Default::default() };
+        let f = review(&state);
+        let noise = f.iter().find(|x| x.message.starts_with("SystemMaxUse=500MB in ")).unwrap();
+        assert_eq!((noise.level, noise.fix.as_deref()), (Level::Info, None));
+        assert!(
+            noise.message.ends_with("so it skips the line: SystemMaxUse=200M from /etc/systemd/journald.conf.d/90-sq.conf is in force")
+        );
+        // the retention still comes from the file before the skipped line: that one stays a warning
+        let kept = f.iter().find(|x| x.message.starts_with("MaxRetentionSec= (empty) in ")).unwrap();
+        assert_eq!(kept.level, Level::Warn);
+
+        // seconds and bytes come back in a form the questions take
+        assert_eq!(
+            (size_arg(100 * MIB), size_arg(1536 * MIB), size_arg(1024 * MIB), size_arg(1500)),
+            ("100M".into(), "1536M".into(), "1G".into(), "2K".into())
+        );
+        assert_eq!((time_arg(604_800), time_arg(129_600), time_arg(90)), ("7d".into(), "36h".into(), "90s".into()));
+        assert_eq!(sys::normalize_size_input(&size_arg(100 * MIB)), Ok("100M".into()));
+        assert_eq!(sys::normalize_time_input(&time_arg(604_800)), Ok("7d".into()));
+        assert!(retention_off("0") && retention_off("infinity") && !retention_off("7d"));
+    }
+
+    #[test]
+    fn test_usage_around_the_limit() {
+        // journald trims when it rotates: a little above the limit is how it looks when the limit works
+        let at = review(&state_with(CAT_CONFIG, Some(208 * MIB)));
+        assert_eq!(sys::worst_level(&at), Level::Info, "{:#?}", at);
+        assert!(at.iter().any(|f| f.level == Level::Ok && f.message.starts_with("disk usage 208.0M is at the 200M limit")));
+        let over = review(&state_with(CAT_CONFIG, Some(251 * MIB)));
+        assert!(over.iter().any(|f| f.level == Level::Warn && f.message.contains("above the 200M limit")));
+        assert_eq!((slack(200 * MIB), slack(16 * MIB)), (50 * MIB, 16 * MIB));
     }
 
     #[test]
@@ -816,11 +1198,22 @@ MaxRetentionSec=
 
     #[test]
     fn test_review_volatile_storage_and_unknown_usage() {
-        let mut state = state_with("# /etc/systemd/journald.conf\n[Journal]\nSystemMaxUse=200M\n", None);
-        state.persistent_dir_exists = false;
-        let findings = review(&state);
-        assert!(findings.iter().any(|f| f.message.contains("volatile")));
+        let findings = review(&state_with("# /etc/systemd/journald.conf\n[Journal]\nSystemMaxUse=200M\n", None));
         assert!(findings.iter().any(|f| f.message.contains("disk usage unknown")));
+
+        // in RAM: nothing on disk to limit, so no "SystemMaxUse not set" failure and no size checks
+        // (what it holds is what is in RAM: the disk may still carry the files of an earlier, persistent journal)
+        let mut state = state_with("# /etc/systemd/journald.conf\n[Journal]\n", Some(80 * MIB));
+        state.persistent_dir_exists = false;
+        state.runtime_usage = Some(8 * MIB);
+        let findings = review(&state);
+        assert_eq!(findings.len(), 1, "{:#?}", findings);
+        assert_eq!(findings[0].level, Level::Info);
+        assert!(findings[0].message.starts_with("storage is volatile: the journal is kept in RAM (it holds 8.0M now)"), "{:?}", findings);
+        assert!(findings[0].message.ends_with("To keep logs on disk: sq linux journal update"));
+        assert!(render_show(&state).contains("in RAM: empty after every reboot"));
+        let none = state_with("# /etc/systemd/journald.conf\n[Journal]\nStorage=none\n", None);
+        assert!(review(&none)[0].message.starts_with("Storage=none: journald keeps no logs at all"));
     }
 
     #[test]
@@ -833,25 +1226,58 @@ MaxRetentionSec=
 
     #[test]
     fn test_render_dropin() {
-        let with_age = render_dropin("200M", "7d");
+        let with_age = render_dropin("200M", "7d", false, true);
         assert!(with_age.starts_with("# managed by sq"));
         assert!(with_age.contains("[Journal]\nSystemMaxUse=200M\nMaxRetentionSec=7d\n"));
-        let without_age = render_dropin("500M", "-");
+        let without_age = render_dropin("500M", "-", false, false);
         assert!(without_age.contains("SystemMaxUse=500M\n"));
-        assert!(!without_age.contains("MaxRetentionSec"));
+        assert!(!without_age.contains("MaxRetentionSec") && !without_age.contains("Storage"));
+        // "no age limit" while another file sets one: leaving the line out would leave that limit in force
+        assert!(render_dropin("500M", "-", false, true).ends_with("SystemMaxUse=500M\nMaxRetentionSec=0\n"));
+        assert!(render_dropin("200M", "-", true, false).contains("[Journal]\nStorage=persistent\nSystemMaxUse=200M\n"));
     }
 
     #[test]
     fn test_override_warnings() {
         let cfg = parse_cat_config(CAT_CONFIG);
-        assert!(override_warnings(&cfg, "200M", "-").is_empty());
-        assert!(override_warnings(&cfg, "300M", "-")[0].contains("SystemMaxUse is 200M"));
-        assert!(override_warnings(&cfg, "200M", "7d")[0].contains("MaxRetentionSec is not active"));
+        assert!(override_warnings(&cfg, "200M", "-", false).is_empty());
+        assert!(override_warnings(&cfg, "300M", "-", false)[0].contains("SystemMaxUse is 200M"));
+        assert!(override_warnings(&cfg, "200M", "7d", false)[0].contains("MaxRetentionSec is not active"));
+        assert!(override_warnings(&cfg, "200M", "-", true)[0].contains("Storage=persistent is not active"));
+        let volatile =
+            parse_cat_config(&format!("{}\n# /etc/systemd/journald.conf.d/99-ram.conf\n[Journal]\nStorage=volatile\n", CAT_CONFIG));
+        assert!(
+            override_warnings(&volatile, "200M", "-", true)[0]
+                .contains("Storage is volatile from /etc/systemd/journald.conf.d/99-ram.conf")
+        );
 
         let overridden =
             parse_cat_config(&format!("{}\n# /etc/systemd/journald.conf.d/99-other.conf\n[Journal]\nSystemMaxUse=2G\n", CAT_CONFIG));
-        let w = override_warnings(&overridden, "200M", "-");
+        let w = override_warnings(&overridden, "200M", "-", false);
         assert!(w[0].contains("99-other.conf") && w[0].contains("overrides"), "{:?}", w);
+
+        // the review says it too: the limit asked of sq is not the one in force, and the update can't change that
+        assert_eq!(overridden.own.get("SystemMaxUse").map(String::as_str), Some("200M"));
+        let state = JournalState { config: overridden, persistent_dir_exists: true, ..Default::default() };
+        let f = review(&state);
+        let over = f.iter().find(|x| x.message.starts_with("SystemMaxUse is 2G from /etc/systemd/journald.conf.d/99-other.conf")).unwrap();
+        assert!(over.message.ends_with("which is read after sq's drop-in and has the last word (sq's says 200M)"), "{}", over.message);
+        assert_eq!((over.level, over.fix.as_deref(), over.details.len()), (Level::Warn, None, 1));
+        assert!(over.details[0].contains("change or remove the line there, then: sudo systemctl restart systemd-journald"));
+        assert!(overridden_findings(&parse_cat_config(CAT_CONFIG)).is_empty(), "sq's drop-in is the last file");
+        // the same value from a later file is no conflict
+        let same =
+            parse_cat_config(&format!("{}\n# /etc/systemd/journald.conf.d/99-other.conf\n[Journal]\nSystemMaxUse=200M\n", CAT_CONFIG));
+        assert!(overridden_findings(&same).is_empty());
+        // a later file that takes the journal off the disk again: named next to the volatile note
+        let ram = parse_cat_config(
+            "# /etc/systemd/journald.conf\n[Journal]\n\n# /etc/systemd/journald.conf.d/90-sq.conf\n[Journal]\nStorage=persistent\n\
+             SystemMaxUse=200M\n\n# /etc/systemd/journald.conf.d/99-ram.conf\n[Journal]\nStorage=volatile\n",
+        );
+        let f = review(&JournalState { config: ram, persistent_dir_exists: true, ..Default::default() });
+        assert_eq!(f.len(), 2, "{:#?}", f);
+        assert!(f[0].message.starts_with("storage is volatile"));
+        assert!(f[1].message.starts_with("Storage is volatile from /etc/systemd/journald.conf.d/99-ram.conf"), "{}", f[1].message);
     }
 
     #[test]

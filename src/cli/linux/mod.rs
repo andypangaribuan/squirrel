@@ -9,8 +9,8 @@
 
 //! `sq linux` — show, review & update Linux host configuration (Debian / Ubuntu), e.g. a VPS.
 //!
-//! Each topic exposes `show` / `review` and, where it makes sense, `update` / `clean` (+ `upgrade` for updates),
-//! and contributes its findings to the all-topics `sq linux review`.
+//! Each topic exposes `show` / `review` and, where it makes sense, `update` / `clean` (+ `upgrade` and the
+//! read-only `release` briefing for updates), and contributes its findings to the all-topics `sq linux review`.
 
 mod disk;
 mod docker;
@@ -23,6 +23,7 @@ mod sys;
 mod sysctl;
 mod time;
 mod updates;
+mod updates_release;
 mod users;
 
 use crate::{color, util};
@@ -81,8 +82,8 @@ const TOPICS: &[Topic] = &[
     Topic {
         name: "updates",
         group: "maintenance",
-        actions: "show review update upgrade clean",
-        about: "pending & security updates, reboot needed, unattended-upgrades",
+        actions: "show review release update upgrade clean",
+        about: "pending & security updates, reboot needed, unattended-upgrades, release briefing",
         review: updates::collect_review,
         run: updates::run,
     },
@@ -129,6 +130,7 @@ const TOPICS: &[Topic] = &[
 ];
 
 pub fn run(args: &[String]) {
+    sys::init_env();
     match args.first().map(String::as_str) {
         None | Some("-h" | "--help" | "help") => print_help(),
         Some("review") => run_review_all(&args[1..]),
@@ -261,13 +263,16 @@ usage: sq linux review [topic ...] [--no-sudo]
   <topic> review     check the topic against recommended values and print the fix
   <topic> update     write recommended configuration (prompts for each value with a hint)
   <topic> clean      one-off cleanup (prompts for each step)
+  updates upgrade    install this release's pending updates: every version change is shown before you decide
+  updates release    read-only briefing for the upgrade to the next Debian release (sq never runs that one)
 
 {examples}
   sq linux review
   sq linux review ssh firewall
   sq linux ssh update
   sq linux firewall update --allow 80/tcp,443/tcp
-  sq linux updates upgrade
+  sq linux updates upgrade --dry-run
+  sq linux updates release
   sq linux docker review
   sq linux memory update --swap 2G
   sq linux disk clean
@@ -320,5 +325,9 @@ mod tests {
         assert_eq!(names, vec!["ssh", "firewall", "users", "logins", "sysctl", "updates", "time", "memory", "disk", "journal", "docker"]);
         assert!(TOPICS.iter().all(|t| t.group == "security" || t.group == "maintenance"));
         assert!(TOPICS.iter().all(|t| t.actions.starts_with("show review")));
+        // every action the help lists for a topic is one its runner knows (updates: the release briefing too)
+        let updates = TOPICS.iter().find(|t| t.name == "updates").unwrap();
+        assert_eq!(updates.actions, "show review release update upgrade clean");
+        assert!(topic_lines("maintenance").contains("[show|review|release|update|upgrade|clean]"));
     }
 }

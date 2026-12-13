@@ -11,12 +11,15 @@
 //!
 //! TLS certificates, TOTP codes, log timestamps and cron all depend on a correct clock. Debian runs one of
 //! systemd-timesyncd (the default on most images) or chrony (cloud images, e.g. Google Cloud, which syncs from the
-//! metadata server). `update` sets the timezone, keeps the hardware clock in UTC, and turns sync on: it starts an
-//! installed chrony / timesyncd, or installs systemd-timesyncd when neither is there.
+//! metadata server). `update` sets the timezone, keeps the hardware clock in UTC, and turns sync on: it starts the
+//! time daemon that is installed (chrony, timesyncd, ntpsec, …), or installs systemd-timesyncd when there is none.
+//!
+//! The daemons exclude each other as packages (`time-daemon`): installing systemd-timesyncd next to a stopped ntpsec
+//! would remove ntpsec, so sq never installs one while another is there. A daemon also answers to other names
+//! (`ntp.service` and `ntpd.service` are ntpsec's): those are not a second daemon.
 
 use super::sys::{self, Finding, PromptSpec, ValueKind};
 use crate::{color, util};
-use std::path::Path;
 
 const CMD: &str = "sq linux time";
 const FIX: &str = "sq linux time update";
@@ -25,7 +28,7 @@ const YES_NO: &[&str] = &["yes", "no"];
 /// (systemd unit, label) of the time sync daemons sq recognizes, preferred first.
 const SYNC_UNITS: &[(&str, &str)] =
     &[("chrony", "chrony"), ("systemd-timesyncd", "systemd-timesyncd"), ("ntpsec", "ntpsec"), ("ntp", "ntp"), ("openntpd", "openntpd")];
-const TIMESYNCD_BINS: &[&str] = &["/usr/lib/systemd/systemd-timesyncd", "/lib/systemd/systemd-timesyncd"];
+const TIMESYNCD: &str = "systemd-timesyncd";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TimeState {
@@ -40,8 +43,10 @@ pub struct TimeState {
     pub services: Vec<String>,
     pub server: Option<String>,
     pub offset: Option<String>,
-    pub chrony_installed: bool,
-    pub timesyncd_installed: bool,
+    /// Installed sync daemons, running or not (labels from `SYNC_UNITS`, preferred first).
+    pub installed: Vec<String>,
+    /// Active daemons that are not enabled: they run now, but not after a reboot.
+    pub not_enabled: Vec<String>,
     /// `systemd-detect-virt --container` (docker, lxc, openvz, …): the host keeps the clock, sync daemons skip.
     pub container: Option<String>,
 }
@@ -67,6 +72,24 @@ pub fn parse_timesync_status(out: &str) -> (Option<String>, Option<String>) {
     (field("Server:").filter(|s| !s.is_empty() && s != "n/a"), field("Offset:"))
 }
 
+/// `systemctl list-unit-files --no-legend <units>` → the daemons of `SYNC_UNITS` that are installed, preferred first.
+/// A name that is only another name of a daemon (`ntp.service  alias`) is not a daemon of its own; a masked one was
+/// switched off for good by the admin.
+pub fn parse_installed_units(out: &str) -> Vec<String> {
+    let listed: Vec<(&str, &str)> = out
+        .lines()
+        .filter_map(|l| {
+            let mut c = l.split_whitespace();
+            Some((c.next()?.strip_suffix(".service")?, c.next()?))
+        })
+        .collect();
+    SYNC_UNITS
+        .iter()
+        .filter(|(unit, _)| listed.iter().any(|(name, state)| name == unit && !matches!(*state, "alias" | "masked")))
+        .map(|(_, label)| label.to_string())
+        .collect()
+}
+
 pub fn load_state() -> TimeState {
     let mut s = TimeState::default();
     let (is_err, out) = util::exec("timedatectl show 2>/dev/null", false, false);
@@ -77,17 +100,22 @@ pub fn load_state() -> TimeState {
         s.synced = kv(&out, "NTPSynchronized") == Some("yes");
         s.now = kv(&out, "TimeUSec").unwrap_or("").to_string();
     }
-    s.services = SYNC_UNITS.iter().filter(|(unit, _)| sys::unit_active(unit)).map(|(_, label)| label.to_string()).collect();
+    let units: Vec<String> = SYNC_UNITS.iter().map(|(unit, _)| format!("{}.service", unit)).collect();
+    let listed = util::exec(&format!("systemctl list-unit-files --no-legend --no-pager {} 2>/dev/null", units.join(" ")), false, false).1;
+    // an older systemd lists another name of a unit as a unit: its Id tells (`ntp` → `ntpsec.service`)
+    let own_name = |unit: &String| {
+        let id = util::exec(&format!("systemctl show -p Id --value {} 2>/dev/null", unit), false, false).1;
+        id.trim().is_empty() || id.trim() == format!("{}.service", unit)
+    };
+    s.installed = parse_installed_units(&listed).into_iter().filter(own_name).collect();
+    s.services = s.installed.iter().filter(|unit| sys::unit_active(unit)).cloned().collect();
+    s.not_enabled = s.services.iter().filter(|unit| !sys::unit_enabled(unit)).cloned().collect();
     if s.services.iter().any(|x| x == "chrony") {
         (s.server, s.offset) = parse_chrony_tracking(&util::exec("chronyc -n tracking 2>/dev/null", false, false).1);
     } else if s.services.iter().any(|x| x == "systemd-timesyncd") {
         (s.server, s.offset) = parse_timesync_status(&util::exec("timedatectl timesync-status 2>/dev/null", false, false).1);
     }
-    s.chrony_installed = sys::command_exists("chronyd");
-    s.timesyncd_installed = TIMESYNCD_BINS.iter().any(|p| Path::new(p).exists());
-    let (not_container, virt) = util::exec("systemd-detect-virt --container 2>/dev/null", false, false);
-    let virt = virt.trim();
-    s.container = (!not_container && !virt.is_empty() && virt != "none").then(|| virt.to_string());
+    s.container = sys::container_guest();
     s
 }
 
@@ -95,17 +123,16 @@ pub fn load_state() -> TimeState {
 // Rendering & review (pure)
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// The commands that turn sync on, or `None` when a daemon already runs.
+/// The commands that turn sync on, or `None` when a daemon already runs. The daemon that is installed is started;
+/// systemd-timesyncd is installed only when there is none (its package would remove another time daemon).
 pub fn sync_plan(s: &TimeState) -> Option<Vec<String>> {
     if !s.services.is_empty() || s.container.is_some() {
         return None;
     }
-    Some(if s.chrony_installed {
-        vec![sys::sudo("systemctl enable --now chrony")]
-    } else if s.timesyncd_installed {
-        vec![sys::sudo("timedatectl set-ntp true")]
-    } else {
-        vec![sys::apt_install_cmd(&["systemd-timesyncd"]), sys::sudo("timedatectl set-ntp true")]
+    Some(match s.installed.first().map(String::as_str) {
+        Some(TIMESYNCD) => vec![sys::sudo("timedatectl set-ntp true")],
+        Some(unit) => vec![sys::sudo(&format!("systemctl enable --now {}", unit))],
+        None => vec![sys::apt_install_cmd(&[TIMESYNCD]), sys::sudo("timedatectl set-ntp true")],
     })
 }
 
@@ -120,9 +147,17 @@ pub fn review(s: &TimeState) -> Vec<Finding> {
             "{} container: the host keeps the clock (time sync services don't run in containers)",
             s.container.as_deref().unwrap_or("")
         ))),
-        [] => f.push(
-            sys::fail("no time sync service runs: the clock drifts (TLS, TOTP codes, log times and cron depend on it)").with_fix(FIX),
-        ),
+        [] => {
+            // a daemon that is there but stopped is one command away: say which, the update starts that one
+            let stopped = s.installed.first().map(|unit| format!(" ({} is installed but stopped)", unit)).unwrap_or_default();
+            f.push(
+                sys::fail(format!(
+                    "no time sync service runs{}: the clock drifts (TLS, TOTP codes, log times and cron depend on it)",
+                    stopped
+                ))
+                .with_fix(FIX),
+            )
+        }
         [one] if s.synced => {
             let server = s.server.as_ref().map(|x| format!(" from {}", x)).unwrap_or_default();
             f.push(sys::ok(format!("clock synchronized by {}{}", one, server)));
@@ -138,6 +173,12 @@ pub fn review(s: &TimeState) -> Vec<Finding> {
                     .with_fix(&fix),
             );
         }
+    }
+    if !s.not_enabled.is_empty() {
+        f.push(
+            sys::warn(format!("{} runs now but is not enabled: after a reboot nothing keeps the clock in sync", s.not_enabled.join(", ")))
+                .with_fix(&sys::sudo(&format!("systemctl enable {}", s.not_enabled.join(" ")))),
+        );
     }
     if s.local_rtc {
         f.push(
@@ -190,6 +231,8 @@ pub fn run(args: &[String]) {
         Some("show") => run_show(&args[1..]),
         Some("review") => run_review(&args[1..]),
         Some("update") => run_update(&args[1..]),
+        // options without an action belong to the default one: `sq linux time --no-sudo`
+        Some(a) if a.starts_with('-') => run_show(args),
         Some(other) => sys::unknown_action(CMD, other),
     }
 }
@@ -226,7 +269,7 @@ fn run_update(args: &[String]) {
         }
         s
     } else {
-        TimeState { timedatectl: true, timezone: "Etc/UTC".into(), timesyncd_installed: true, ..Default::default() }
+        TimeState { timedatectl: true, timezone: "Etc/UTC".into(), installed: vec![TIMESYNCD.to_string()], ..Default::default() }
     };
     println!(
         "{}  timezone {} · sync {} · synchronized {}",
@@ -264,19 +307,16 @@ fn run_update(args: &[String]) {
         cmds.push(sys::sudo(&format!("timedatectl set-timezone {}", util::shell_single_quote(&timezone))));
     }
     if let Some(plan) = sync_plan(&state) {
-        let about = if state.chrony_installed {
-            "keep the clock synced: start chrony (installed, not running)"
-        } else if state.timesyncd_installed {
-            "keep the clock synced: start systemd-timesyncd (installed, not running)"
-        } else {
-            "keep the clock synced: install systemd-timesyncd (Debian's default NTP client)"
+        let about = match state.installed.first() {
+            Some(unit) => format!("keep the clock synced: start {} (installed, not running)", unit),
+            None => "keep the clock synced: install systemd-timesyncd (Debian's default NTP client)".to_string(),
         };
         let Some(sync) = sys::resolve_value(
             &opts,
             &PromptSpec {
                 flag: "--sync",
                 label: "time sync",
-                about,
+                about: &about,
                 hint: "yes, no",
                 default: "yes".into(),
                 kind: ValueKind::Choice(YES_NO),
@@ -299,6 +339,10 @@ fn run_update(args: &[String]) {
     } else if opts.value("--sync").is_some() {
         println!("{} time sync already runs ({}): --sync ignored", color::gray("·"), state.services.join(", "));
     }
+    if !state.not_enabled.is_empty() {
+        // it runs now: make it come back after a reboot
+        cmds.push(sys::sudo(&format!("systemctl enable {}", state.not_enabled.join(" "))));
+    }
     if state.local_rtc {
         cmds.push(sys::sudo("timedatectl set-local-rtc 0"));
     }
@@ -320,7 +364,7 @@ fn run_update(args: &[String]) {
         std::process::exit(1);
     }
     for c in &cmds {
-        let ok = if c.contains("apt-get install") { sys::apt_install(&["systemd-timesyncd"]) } else { sys::run_shown(c) };
+        let ok = if c.contains("apt-get install") { sys::apt_install(&[TIMESYNCD]) } else { sys::run_shown(c) };
         if !ok {
             eprintln!("{} failed: {}", color::bold_red("error:"), c);
             std::process::exit(1);
@@ -348,10 +392,11 @@ usage: sq linux time [show|review|update] [options]
 
 {actions}
   show      (default) local time, timezone, sync service and server, synchronized, offset, hardware clock
-  review    no sync service (fail), not synchronized, several services at once, hardware clock in local
-            time; the timezone (info)
-  update    set the timezone; turn sync on when nothing runs (start chrony or systemd-timesyncd, or
-            install systemd-timesyncd); keep the hardware clock in UTC
+  review    no sync service (fail), not synchronized, several services at once, a service that runs but
+            is not enabled at boot, hardware clock in local time; the timezone (info)
+  update    set the timezone; turn sync on when nothing runs (start the time daemon that is installed:
+            chrony, systemd-timesyncd, ntpsec, ntp, openntpd; install systemd-timesyncd only when there
+            is none); enable a running one at boot; keep the hardware clock in UTC
 
 {update_opts}
   --timezone <tz>    e.g. UTC, Asia/Jakarta (a name under /usr/share/zoneinfo)   (default: current)
@@ -362,8 +407,9 @@ usage: sq linux time [show|review|update] [options]
   --dry-run          preview and stop (also runs on macOS)
   -h, --help         show this help message
 
-note: a running chrony / timesyncd is kept as it is. In a container (docker, lxc, openvz) the host keeps
-      the clock: sync services don't run there, so sq doesn't flag or change it.
+note: a running time daemon is kept as it is, and sq never installs a second one (the packages exclude
+      each other: apt would remove the one that is there). In a container (docker, lxc, openvz) the host
+      keeps the clock: sync services don't run there, so sq doesn't flag or change it.
 
 {examples}
   sq linux time
@@ -429,16 +475,40 @@ mod tests {
     fn test_sync_plan() {
         assert_eq!(sync_plan(&state(&["chrony"], true)), None);
         let mut s = state(&[], false);
-        s.chrony_installed = true;
+        s.installed = vec!["chrony".into()];
         assert!(sync_plan(&s).unwrap()[0].ends_with("systemctl enable --now chrony"));
-        s.chrony_installed = false;
-        s.timesyncd_installed = true;
+        s.installed = vec!["systemd-timesyncd".into()];
         assert!(sync_plan(&s).unwrap()[0].ends_with("timedatectl set-ntp true"));
-        s.timesyncd_installed = false;
+        // a stopped ntpsec is started: installing systemd-timesyncd would make apt remove it
+        s.installed = vec!["ntpsec".into()];
+        assert_eq!(sync_plan(&s).unwrap(), vec![sys::sudo("systemctl enable --now ntpsec")]);
+        assert!(review(&s)[0].message.starts_with("no time sync service runs (ntpsec is installed but stopped): the clock drifts"));
+        assert!(review(&state(&[], false))[0].message.starts_with("no time sync service runs: the clock drifts"));
+        s.installed.clear();
         let plan = sync_plan(&s).unwrap();
         assert!(plan[0].contains("apt-get install -y systemd-timesyncd") && plan[1].ends_with("timedatectl set-ntp true"));
         s.container = Some("docker".into());
         assert_eq!(sync_plan(&s), None, "containers don't run sync services");
+    }
+
+    #[test]
+    fn test_installed_units_and_boot_state() {
+        // Debian 12 with ntpsec: `ntp.service` is only another name of it, not a second daemon
+        let listed = "ntp.service    alias   -\nntpsec.service enabled enabled\n";
+        assert_eq!(parse_installed_units(listed), vec!["ntpsec"]);
+        let listed = "systemd-timesyncd.service enabled enabled\nchrony.service disabled enabled\n";
+        assert_eq!(parse_installed_units(listed), vec!["chrony", "systemd-timesyncd"], "preferred first");
+        assert_eq!(parse_installed_units("systemd-timesyncd.service masked enabled\n"), Vec::<String>::new());
+        assert_eq!(parse_installed_units("ntp.service enabled enabled\n"), vec!["ntp"], "the real ntp of Debian 11");
+        assert!(parse_installed_units("").is_empty());
+
+        // running, but not coming back after a reboot
+        let mut s = state(&["chrony"], true);
+        s.not_enabled = vec!["chrony".into()];
+        let f = review(&s);
+        let boot = f.iter().find(|x| x.message.starts_with("chrony runs now but is not enabled")).unwrap();
+        assert_eq!(boot.level, sys::Level::Warn);
+        assert!(boot.fix.as_deref().unwrap_or("").ends_with("systemctl enable chrony"));
     }
 
     #[test]

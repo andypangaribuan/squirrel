@@ -68,39 +68,77 @@ impl AuthLog {
     }
 }
 
-/// `address port N` → (address, port), from the token before `port`.
+/// The same address and source port again within this time is the same connection; later than that, the port was
+/// reused by a new one (a busy scanner comes back to the same port within days).
+const SAME_CONNECTION_SECS: i64 = 600;
+
+/// The connections that failed from one (address, port): (user tried, time of the last line, the same in seconds).
+type FailedConns = Vec<(String, String, i64)>;
+
+/// `address port N` → (address, port), from the token before `port`. The last `port` of the line: an account tried
+/// may be called `port` too.
 fn endpoint(tokens: &[&str]) -> Option<(String, String)> {
-    let i = tokens.iter().position(|t| *t == "port")?;
+    let i = tokens.iter().rposition(|t| *t == "port")?;
     let port = tokens.get(i + 1)?.trim_end_matches(':');
     let addr = *tokens.get(i.checked_sub(1)?)?;
     (port.parse::<u16>().is_ok() && (addr.contains('.') || addr.contains(':'))).then(|| (addr.to_string(), port.to_string()))
 }
 
-/// The account in `… for root from …`, `Invalid user admin from …`, `… authenticating user root 1.2.3.4 …`.
-fn tried_user(tokens: &[&str]) -> String {
-    let after = |word: &str| tokens.iter().position(|t| *t == word).and_then(|i| tokens.get(i + 1)).copied();
-    let user = after("user").or_else(|| after("for")).unwrap_or("");
-    if user == "from" || user == "invalid" { String::new() } else { user.to_string() }
+/// What sshd writes in front of the account when a login did not get through: `<this><account> [from] <address> port <n>`.
+const FAILURE_PREFIXES: &[&str] = &[
+    "Invalid user ",
+    "Connection closed by authenticating user ",
+    "Connection closed by invalid user ",
+    "Connection reset by authenticating user ",
+    "Connection reset by invalid user ",
+    "Disconnected from authenticating user ",
+    "Disconnected from invalid user ",
+    "Disconnecting authenticating user ",
+    "Disconnecting invalid user ",
+];
+
+/// The account a failed login was for: `Failed password for [invalid user ]root from …`, `Invalid user admin from …`,
+/// `… authenticating user root 1.2.3.4 port …`. The name ends where the address starts, so an account called `user`,
+/// `from` or `a b` is read whole.
+fn tried_user(msg: &str, addr: &str, port: &str) -> String {
+    let m = msg.strip_prefix("error: ").unwrap_or(msg);
+    let (rest, has_from) = match FAILURE_PREFIXES.iter().find_map(|p| m.strip_prefix(p).map(|r| (r, *p == "Invalid user "))) {
+        Some(found) => found,
+        None => match m.split_once(" for ") {
+            Some((_, rest)) => (rest.strip_prefix("invalid user ").unwrap_or(rest), true),
+            None => return String::new(),
+        },
+    };
+    let Some(end) = rest.rfind(&format!("{} port {}", addr, port)) else {
+        return String::new();
+    };
+    let name = &rest[..end];
+    let name = if has_from { name.trim_end().strip_suffix("from").unwrap_or(name) } else { name };
+    name.trim().to_string()
 }
 
 fn is_auth_failure(msg: &str) -> bool {
     let m = msg.strip_prefix("error: ").unwrap_or(msg);
     m.starts_with("Failed ")
-        || m.starts_with("Invalid user ")
-        || m.starts_with("Connection closed by authenticating user ")
-        || m.starts_with("Connection closed by invalid user ")
-        || m.starts_with("Disconnected from authenticating user ")
-        || m.starts_with("Disconnected from invalid user ")
         || m.starts_with("maximum authentication attempts exceeded")
+        || FAILURE_PREFIXES.iter().any(|p| m.starts_with(p))
+}
+
+/// A login that a password alone opened (`password`, `keyboard-interactive/pam`); with a key as the first step
+/// (`publickey+keyboard-interactive/pam`) it is not.
+pub fn password_only(method: &str) -> bool {
+    method.split('+').all(|m| m == "password" || m.starts_with("keyboard-interactive"))
 }
 
 /// Parse `journalctl -o short-iso -t sshd -t sshd-session -t sudo` output.
 pub fn parse_auth_log(text: &str) -> AuthLog {
     // (user, from, method) → (count, last)
     let mut accepted: BTreeMap<(String, String, String), (usize, String)> = BTreeMap::new();
-    let mut accepted_conn: BTreeSet<(String, String)> = BTreeSet::new();
-    // (address, port) → (user tried, time)
-    let mut failed_conn: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    // (address, port) → times of the logins on it
+    let mut accepted_conn: BTreeMap<(String, String), Vec<i64>> = BTreeMap::new();
+    let mut failed_conn: BTreeMap<(String, String), FailedConns> = BTreeMap::new();
+    // (address, port) → (steps that passed so far, time): `Partial publickey for andy from …` with AuthenticationMethods
+    let mut partial: BTreeMap<(String, String), (String, i64)> = BTreeMap::new();
     let mut sudo: BTreeMap<String, SudoUse> = BTreeMap::new();
 
     for line in text.lines() {
@@ -110,24 +148,52 @@ pub fn parse_auth_log(text: &str) -> AuthLog {
         match ident {
             "sshd" | "sshd-session" => {
                 let tokens: Vec<&str> = msg.split_whitespace().collect();
-                if let Some(rest) = msg.strip_prefix("Accepted ") {
+                let at = sys::parse_iso_epoch(ts).unwrap_or(0);
+                if let Some(rest) = msg.strip_prefix("Partial ") {
+                    // Partial publickey for andy from 203.0.113.5 port 51234 ssh2: …: one step of several passed
+                    if let (Some(method), Some(conn)) = (rest.split_whitespace().next(), endpoint(&tokens)) {
+                        let e = partial.entry(conn).or_insert((String::new(), at));
+                        if at - e.1 > SAME_CONNECTION_SECS {
+                            e.0.clear();
+                        }
+                        if !e.0.is_empty() {
+                            e.0.push('+');
+                        }
+                        e.0.push_str(method);
+                        e.1 = at;
+                    }
+                } else if let Some(rest) = msg.strip_prefix("Accepted ") {
                     // Accepted publickey for andy from 203.0.113.5 port 51234 ssh2: ED25519 SHA256:…
-                    let method = rest.split_whitespace().next().unwrap_or("").to_string();
+                    let mut method = rest.split_whitespace().next().unwrap_or("").to_string();
                     if let (Some(user), Some((from, port))) = (tokens.get(3), endpoint(&tokens)) {
+                        // the last step after a key (a one-time code, a password): name the whole chain
+                        if let Some((steps, t)) = partial.get(&(from.clone(), port.clone()))
+                            && at - t <= SAME_CONNECTION_SECS
+                            && !steps.is_empty()
+                        {
+                            method = format!("{}+{}", steps, method);
+                        }
                         let e = accepted.entry((user.to_string(), from.clone(), method)).or_insert((0, String::new()));
                         e.0 += 1;
                         e.1 = ts.to_string();
-                        accepted_conn.insert((from, port));
+                        accepted_conn.entry((from, port)).or_default().push(at);
                     }
                 } else if is_auth_failure(msg)
                     && let Some(conn) = endpoint(&tokens)
                 {
-                    let user = tried_user(&tokens);
-                    let e = failed_conn.entry(conn).or_insert((String::new(), String::new()));
-                    if e.0.is_empty() {
-                        e.0 = user;
+                    let user = tried_user(msg, &conn.0, &conn.1);
+                    let list = failed_conn.entry(conn).or_default();
+                    match list.last_mut() {
+                        // another line of the same connection
+                        Some(last) if at - last.2 <= SAME_CONNECTION_SECS => {
+                            if last.0.is_empty() {
+                                last.0 = user;
+                            }
+                            last.1 = ts.to_string();
+                            last.2 = at;
+                        }
+                        _ => list.push((user, ts.to_string(), at)),
                     }
-                    e.1 = ts.to_string();
                 }
             }
             "sudo" => {
@@ -179,17 +245,20 @@ pub fn parse_auth_log(text: &str) -> AuthLog {
 
     // address → (attempts, user → count, last)
     let mut by_addr: BTreeMap<String, (usize, BTreeMap<String, usize>, String)> = BTreeMap::new();
-    for ((addr, port), (user, ts)) in failed_conn {
-        if accepted_conn.contains(&(addr.clone(), port)) {
-            continue; // a mistyped password, then a login on the same connection
-        }
-        let e = by_addr.entry(addr).or_default();
-        e.0 += 1;
-        if !user.is_empty() {
-            *e.1.entry(user).or_insert(0) += 1;
-        }
-        if ts > e.2 {
-            e.2 = ts;
+    for ((addr, port), attempts) in failed_conn {
+        let logins = accepted_conn.get(&(addr.clone(), port));
+        for (user, ts, at) in attempts {
+            if logins.is_some_and(|times| times.iter().any(|t| (t - at).abs() <= SAME_CONNECTION_SECS)) {
+                continue; // a mistyped password, then a login on the same connection
+            }
+            let e = by_addr.entry(addr.clone()).or_default();
+            e.0 += 1;
+            if !user.is_empty() {
+                *e.1.entry(user).or_insert(0) += 1;
+            }
+            if ts > e.2 {
+                e.2 = ts;
+            }
         }
     }
     log.failed = by_addr
@@ -226,21 +295,40 @@ pub struct LoginsState {
     pub days: u32,
     /// `None`: the journal can't be read; `Some(false)`: only part of it (no root, not in adm / systemd-journal).
     pub complete: Option<bool>,
+    /// There is no `journalctl` here (a system without systemd-journald): nothing to read, whoever asks.
+    pub no_journalctl: bool,
     pub log: AuthLog,
     pub now: Vec<String>,
-    /// sshd accepts passwords: failed attempts are then real password guessing.
+    /// sshd lets a password alone open a session (PasswordAuthentication, or keyboard-interactive through PAM):
+    /// failed attempts are then real password guessing.
     pub password_auth: bool,
+    /// The date of the journal's first entry, when that is later than the start of the period asked for: older
+    /// entries were rotated away (or the server is younger than that).
+    pub journal_from: Option<String>,
+}
+
+/// The timestamp of the journal's first entry when the journal starts after `now - days` (one hour of slack).
+pub fn journal_gap(first_line: &str, days: u32, now: i64) -> Option<String> {
+    let ts = first_line.split_whitespace().next()?;
+    let start = sys::parse_iso_epoch(ts)?;
+    (start > now - i64::from(days) * 86_400 + 3_600).then(|| sys::short_time(ts))
 }
 
 pub fn load_state(days: u32) -> LoginsState {
-    let mut s = LoginsState { days, ..Default::default() };
+    let mut s = LoginsState { days, no_journalctl: !sys::command_exists("journalctl"), ..Default::default() };
     if let Some((out, complete)) = sys::read_journal(&format!("-o short-iso --since=-{}d -t sshd -t sshd-session -t sudo", days)) {
         s.complete = Some(complete);
         s.log = parse_auth_log(&out);
+        // "nothing in 7 days" only means that when the journal goes back 7 days (head stops journalctl after one line)
+        if complete {
+            let first = "journalctl -q --no-pager -o short-iso 2>/dev/null | head -n 1";
+            s.journal_from = sys::exec_root_noninteractive(&format!("sh -c {}", util::shell_single_quote(first)))
+                .and_then(|line| journal_gap(&line, days, sys::epoch_now() as i64));
+        }
     }
     s.now = parse_who(&util::exec("who 2>/dev/null", false, false).1);
     let ssh_state = std::path::Path::new("/etc/ssh/sshd_config").exists().then(ssh::load_state);
-    s.password_auth = ssh_state.is_some_and(|st| st.installed && st.value("passwordauthentication") == "yes");
+    s.password_auth = ssh_state.is_some_and(|st| st.installed && st.password_logins());
     s
 }
 
@@ -271,7 +359,11 @@ fn top_addresses(failed: &[FailedFrom], n: usize) -> String {
 pub fn review(s: &LoginsState) -> Vec<Finding> {
     let mut f = Vec::new();
     let Some(complete) = s.complete else {
-        f.push(sys::info("the journal can't be read: logins need root or the adm group (run without --no-sudo)"));
+        f.push(sys::info(if s.no_journalctl {
+            "journalctl not found: this host does not use systemd-journald (skipped)"
+        } else {
+            "the journal can't be read: logins need root or the adm group (run without --no-sudo)"
+        }));
         return f;
     };
     let days = format!("{}d", s.days);
@@ -302,13 +394,7 @@ pub fn review(s: &LoginsState) -> Vec<Finding> {
             .collect();
         f.push(sys::info(format!("SSH logins ({}): {}", days, list.join("; "))));
     }
-    let mut password: Vec<String> = s
-        .log
-        .accepted
-        .iter()
-        .filter(|l| l.method == "password" || l.method == "keyboard-interactive/pam")
-        .map(|l| l.user.clone())
-        .collect();
+    let mut password: Vec<String> = s.log.accepted.iter().filter(|l| password_only(&l.method)).map(|l| l.user.clone()).collect();
     password.sort();
     password.dedup();
     if !password.is_empty() {
@@ -373,6 +459,12 @@ pub fn review(s: &LoginsState) -> Vec<Finding> {
     if !s.now.is_empty() {
         f.push(sys::info(format!("logged in now: {}", s.now.join("; "))));
     }
+    if let Some(from) = &s.journal_from {
+        f.push(sys::info(format!(
+            "the journal only goes back to {}: logins and attempts before that are gone (its size limit: sq linux journal)",
+            from
+        )));
+    }
     if !complete {
         f.push(sys::info("partial view: only root or members of adm / systemd-journal see every entry (run without --no-sudo)"));
     }
@@ -382,11 +474,16 @@ pub fn review(s: &LoginsState) -> Vec<Finding> {
 pub fn render_show(s: &LoginsState) -> String {
     let mut lines = vec![format!("{} {}", color::bold_green("logins"), color::gray(&format!("last {} days · journal", s.days)))];
     let Some(complete) = s.complete else {
-        lines.push(sys::row("journal", color::gray("unreadable (needs root or the adm group)")));
+        let why =
+            if s.no_journalctl { "journalctl not found (no systemd-journald here)" } else { "unreadable (needs root or the adm group)" };
+        lines.push(sys::row("journal", color::gray(why)));
         return lines.join("\n");
     };
     if !complete {
         lines.push(sys::row("journal", color::yellow("partial view (needs root or the adm / systemd-journal group)")));
+    }
+    if let Some(from) = &s.journal_from {
+        lines.push(sys::row("journal", color::yellow(&format!("starts {}: shorter than the {} days asked for", from, s.days))));
     }
     for (i, who) in s.now.iter().enumerate() {
         lines.push(sys::row(if i == 0 { "logged in now" } else { "" }, who));
@@ -402,7 +499,7 @@ pub fn render_show(s: &LoginsState) -> String {
             .accepted
             .iter()
             .map(|l| {
-                let method = if l.method == "publickey" { l.method.clone() } else { color::yellow(&l.method) };
+                let method = if l.method.split('+').any(|m| m == "publickey") { l.method.clone() } else { color::yellow(&l.method) };
                 vec![l.user.clone(), l.from.clone(), method, l.count.to_string(), sys::short_time(&l.last)]
             })
             .collect();
@@ -564,7 +661,7 @@ mod tests {
         assert_eq!(log.failed[0].address, "198.51.100.9");
         assert_eq!(log.failed[0].attempts, 3);
         assert_eq!(log.failed[0].users, vec!["root", "admin"]);
-        assert_eq!(log.failed[0].last, "2026-12-12T01:00:03+0000");
+        assert_eq!(log.failed[0].last, "2026-12-12T01:00:04+0000", "the Disconnecting line closes the same connection");
         assert_eq!((log.failed[1].address.as_str(), log.failed[1].users.clone()), ("2001:db8::7", vec!["ubuntu".to_string()]));
 
         assert_eq!(log.accepted.len(), 3);
@@ -602,10 +699,80 @@ mod tests {
         assert!(f.iter().any(|x| x.message.starts_with("partial view")));
         let full = LoginsState { complete: Some(true), ..quiet };
         assert!(review(&full).iter().any(|x| x.level == sys::Level::Ok && x.message == "no failed SSH login attempts (7d)"));
+
+        // nothing read: for lack of rights, or because there is no journal here (and then root would not help)
+        let unread = LoginsState { days: 7, ..Default::default() };
+        assert!(review(&unread)[0].message.starts_with("the journal can't be read: logins need root"));
+        let none = LoginsState { no_journalctl: true, ..unread };
+        assert_eq!(review(&none)[0].message, "journalctl not found: this host does not use systemd-journald (skipped)");
+        assert!(render_show(&none).contains("journalctl not found"));
         assert_eq!(review(&LoginsState::default())[0].level, sys::Level::Info);
 
         let show = render_show(&s);
         assert!(show.contains("198.51.100.9") && show.contains("root, admin") && show.contains("not in sudoers ×1"));
+    }
+
+    #[test]
+    fn test_port_reuse_and_journal_reach() {
+        // the same address and source port days apart are two connections; a login on that port later cancels neither
+        let log = parse_auth_log(
+            "2026-12-10T01:00:00+0000 vps sshd[1]: Invalid user admin from 198.51.100.9 port 40000\n\
+             2026-12-10T01:00:02+0000 vps sshd[1]: Connection closed by invalid user admin 198.51.100.9 port 40000 [preauth]\n\
+             2026-12-12T07:00:00+0000 vps sshd[2]: Failed password for root from 198.51.100.9 port 40000 ssh2\n\
+             2026-12-11T05:00:00+0000 vps sshd[3]: Failed password for andy from 203.0.113.5 port 51000 ssh2\n\
+             2026-12-13T09:00:00+0000 vps sshd[4]: Accepted publickey for andy from 203.0.113.5 port 51000 ssh2: ED25519 SHA256:abc\n\
+             2026-12-13T10:00:00+0000 vps sshd[5]: Failed password for invalid user port from 192.0.2.7 port 2222 ssh2\n",
+        );
+        let by = |addr: &str| log.failed.iter().find(|f| f.address == addr).map(|f| (f.attempts, f.users.clone()));
+        assert_eq!(by("198.51.100.9"), Some((2, vec!["admin".to_string(), "root".to_string()])));
+        assert_eq!(by("203.0.113.5"), Some((1, vec!["andy".to_string()])), "the login two days later was another connection");
+        assert_eq!(by("192.0.2.7"), Some((1, vec!["port".to_string()])), "an account called port");
+
+        let now = sys::parse_iso_epoch("2026-12-13T12:00:00+0000").unwrap();
+        let line = "2026-12-11T08:30:00+0000 vps systemd[1]: Started something.";
+        assert_eq!(journal_gap(line, 7, now).as_deref(), Some("2026-12-11 08:30"));
+        assert_eq!(journal_gap(line, 2, now), None, "2 days asked, the journal has more");
+        assert_eq!(journal_gap("", 7, now), None);
+        let s = LoginsState { days: 7, complete: Some(true), journal_from: Some("2026-12-11 08:30".into()), ..Default::default() };
+        assert!(
+            review(&s)
+                .iter()
+                .any(|x| x.level == sys::Level::Info && x.message.starts_with("the journal only goes back to 2026-12-11 08:30"))
+        );
+        assert!(render_show(&s).contains("starts 2026-12-11 08:30: shorter than the 7 days asked for"));
+    }
+
+    #[test]
+    fn test_failure_forms_and_login_steps() {
+        let log = parse_auth_log(
+            "2026-12-13T01:00:00+0000 vps sshd[1]: Connection reset by authenticating user root 198.51.100.9 port 40001 [preauth]\n\
+             2026-12-13T01:00:05+0000 vps sshd[2]: Connection reset by invalid user oracle 198.51.100.9 port 40002 [preauth]\n\
+             2026-12-13T01:00:09+0000 vps sshd[3]: Disconnecting authenticating user root 198.51.100.9 port 40003: Too many authentication failures [preauth]\n\
+             2026-12-13T01:00:12+0000 vps sshd[4]: Connection reset by 198.51.100.9 port 40004 [preauth]\n\
+             2026-12-13T02:00:00+0000 vps sshd[5]: Failed password for user from 192.0.2.7 port 1001 ssh2\n\
+             2026-12-13T02:00:01+0000 vps sshd[6]: Invalid user from from 192.0.2.7 port 1002\n\
+             2026-12-13T02:00:02+0000 vps sshd[7]: Failed password for invalid user a b from 192.0.2.7 port 1003 ssh2\n\
+             2026-12-13T02:00:03+0000 vps sshd[8]: Invalid user  from 192.0.2.7 port 1004\n\
+             2026-12-13T02:00:04+0000 vps sshd[9]: Connection closed by invalid user for 192.0.2.7 port 1005 [preauth]\n\
+             2026-12-13T03:00:00+0000 vps sshd[10]: Partial publickey for andy from 203.0.113.5 port 51000 ssh2: ED25519 SHA256:abc\n\
+             2026-12-13T03:00:08+0000 vps sshd[10]: Accepted keyboard-interactive/pam for andy from 203.0.113.5 port 51000 ssh2\n\
+             2026-12-13T04:00:00+0000 vps sshd[11]: Accepted keyboard-interactive/pam for ops from 203.0.113.6 port 52000 ssh2\n",
+        );
+        let by = |addr: &str| log.failed.iter().find(|f| f.address == addr).map(|f| (f.attempts, f.users.join(",")));
+        assert_eq!(by("198.51.100.9"), Some((3, "root,oracle".to_string())), "resets and disconnects count, a bare probe doesn't");
+        assert_eq!(by("192.0.2.7"), Some((5, "a b,for,from,user".to_string())), "odd account names are read whole");
+
+        // a key first, then a code: not a password login
+        let method = |user: &str| log.accepted.iter().find(|l| l.user == user).map(|l| l.method.clone());
+        assert_eq!(method("andy").as_deref(), Some("publickey+keyboard-interactive/pam"));
+        assert_eq!(method("ops").as_deref(), Some("keyboard-interactive/pam"));
+        assert!(
+            !password_only("publickey+keyboard-interactive/pam") && password_only("keyboard-interactive/pam") && password_only("password")
+        );
+        let s = LoginsState { days: 7, complete: Some(true), log, ..Default::default() };
+        let f = review(&s);
+        let pw = f.iter().find(|x| x.message.starts_with("password logins accepted")).unwrap();
+        assert!(pw.message.starts_with("password logins accepted: ops ("), "{}", pw.message);
     }
 
     #[test]

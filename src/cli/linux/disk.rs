@@ -20,7 +20,33 @@ const YES_NO: &[&str] = &["yes", "no"];
 const COREDUMP_DIR: &str = "/var/lib/systemd/coredump";
 const SKIP_TYPES: &[&str] =
     &["tmpfs", "devtmpfs", "squashfs", "efivarfs", "ramfs", "autofs", "proc", "sysfs", "cgroup", "cgroup2", "nsfs", "fuse.lxcfs"];
-const ROTATED_LOGS_FIND: &str = r"find /var/log -type f ( -name '*.gz' -o -name '*.[0-9]' -o -name '*.old' )";
+/// Rotated logs in /var/log, as a `find` expression (`(` `)` are escaped for the shell by `rotated_logs_find`):
+/// compressed (`.gz .xz .zst .bz2`), numbered (`.1` … `.99`), dated (`-20261213`) and `.old` files. `-xdev` stays on
+/// the filesystem of /var/log: a log archive or another disk mounted below it is never touched. The audit trail
+/// (auditd rotates and counts its own files) and the journal (binary, `sq linux journal clean`) are left out.
+const ROTATED_LOGS_FIND: &str = "find /var/log -xdev -type f ! -path '/var/log/audit/*' ! -path '/var/log/journal/*' \
+     ( -name '*.gz' -o -name '*.xz' -o -name '*.zst' -o -name '*.bz2' -o -name '*.[0-9]' -o -name '*.[0-9][0-9]' \
+     -o -name '*-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' -o -name '*.old' )";
+/// `df` gets this long: one mount that hangs (a network share whose server is gone) must not hang sq.
+const DF_TIMEOUT_SECS: u32 = 15;
+/// Directories of Docker's data directory that hold its own mounts, one per container or image layer.
+const DOCKER_INTERNAL: &[&str] = &["overlay2", "containers", "devicemapper", "zfs", "btrfs", "aufs", "fuse-overlayfs", "netns", "rootfs"];
+/// What a full filesystem here can be freed of by `sq linux disk clean` (apt, logs, the journal, Docker, old kernels).
+const CLEANABLE: &[&str] = &["/", "/var", "/usr", "/boot"];
+
+fn rotated_logs_find() -> String {
+    ROTATED_LOGS_FIND.replace('(', "\\(").replace(')', "\\)")
+}
+
+/// A mount Docker made for a container or an image layer (never a disk of its own). A disk mounted on one of those
+/// directories itself, or anywhere else below /var/lib/docker (`volumes`), is a real filesystem.
+fn docker_internal(mount: &str) -> bool {
+    mount.strip_prefix("/var/lib/docker/").is_some_and(|rest| DOCKER_INTERNAL.iter().any(|d| rest.starts_with(&format!("{}/", d))))
+}
+
+fn cleanable(mount: &str) -> bool {
+    CLEANABLE.iter().any(|c| mount == *c || (*c != "/" && mount.starts_with(&format!("{}/", c))))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Filesystem {
@@ -63,7 +89,7 @@ pub fn parse_df(df_tk: &str, df_i: &str) -> Vec<Filesystem> {
         if SKIP_TYPES.contains(&fstype.as_str())
             || (fstype == "overlay" && mount != "/")
             || mount.starts_with("/snap/")
-            || mount.starts_with("/var/lib/docker/")
+            || docker_internal(&mount)
         {
             continue;
         }
@@ -89,11 +115,33 @@ pub fn parse_df(df_tk: &str, df_i: &str) -> Vec<Filesystem> {
     list
 }
 
-pub fn read_filesystems() -> Vec<Filesystem> {
-    let tk = util::exec("df -PTk 2>/dev/null", false, false).1;
-    let i = util::exec("df -Pi 2>/dev/null", false, false).1;
-    // bind-mounted files (e.g. /etc/hosts inside a container) are not filesystems worth listing
-    parse_df(&tk, &i).into_iter().filter(|f| std::path::Path::new(&f.mount).is_dir()).collect()
+/// `df` over the local filesystems (`-l`: a network share is the other server's disk, and the one mount that can
+/// hang for good). As root when that works: root reaches mount points below a directory the login user can't enter,
+/// which `df` otherwise leaves out. `None`: no answer in time.
+fn df(flags: &str) -> Option<String> {
+    let cmd = format!("timeout {} df {}", DF_TIMEOUT_SECS, flags);
+    let listed = |out: &String| out.lines().count() > 1;
+    if let Some(out) = sys::exec_root_noninteractive(&cmd).filter(listed) {
+        return Some(out);
+    }
+    // df exits 1 when one mount point can't be read: the others are still listed
+    Some(util::exec(&format!("{} 2>/dev/null", cmd), false, false).1).filter(listed)
+}
+
+/// A mount point that is a directory. A bind-mounted file (/etc/hosts inside a container) is not a filesystem worth
+/// listing; one that can't be looked at (no permission) is kept: a disk is far more likely there than a file.
+fn dir_mount(mount: &str) -> bool {
+    match std::fs::metadata(mount) {
+        Ok(m) => m.is_dir(),
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
+
+/// The local filesystems; `None` when `df` gave no answer.
+pub fn read_filesystems() -> Option<Vec<Filesystem>> {
+    let tk = df("-PTkl")?;
+    let i = df("-Pil").unwrap_or_default();
+    Some(parse_df(&tk, &i).into_iter().filter(|f| dir_mount(&f.mount)).collect())
 }
 
 fn sum_sizes(out: &str) -> u64 {
@@ -101,7 +149,7 @@ fn sum_sizes(out: &str) -> u64 {
 }
 
 fn rotated_logs_bytes() -> u64 {
-    let cmd = format!("{} -printf '%s\\n'", ROTATED_LOGS_FIND.replace('(', "\\(").replace(')', "\\)"));
+    let cmd = format!("{} -printf '%s\\n'", rotated_logs_find());
     let out = sys::exec_root_noninteractive(&cmd).unwrap_or_else(|| util::exec(&format!("{} 2>/dev/null", cmd), false, false).1);
     sum_sizes(&out)
 }
@@ -109,6 +157,8 @@ fn rotated_logs_bytes() -> u64 {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DiskState {
     pub filesystems: Vec<Filesystem>,
+    /// `df` did not answer in time (a mount that hangs).
+    pub df_timed_out: bool,
     pub journal: Option<u64>,
     pub apt_cache: Option<u64>,
     pub unused_packages: Vec<String>,
@@ -121,8 +171,10 @@ pub struct DiskState {
 
 pub fn load_state() -> DiskState {
     let docker_installed = docker::installed();
+    let filesystems = read_filesystems();
     DiskState {
-        filesystems: read_filesystems(),
+        df_timed_out: filesystems.is_none(),
+        filesystems: filesystems.unwrap_or_default(),
         journal: journal::read_disk_usage().map(|u| u.bytes),
         apt_cache: updates::apt_cache_bytes(),
         unused_packages: if sys::command_exists("apt-get") { updates::autoremove_candidates() } else { Vec::new() },
@@ -209,16 +261,34 @@ pub fn review(s: &DiskState) -> Vec<Finding> {
             sys::format_size(fs.size),
             sys::format_size(fs.avail)
         );
+        // the cleanup frees apt, logs, the journal and Docker: on a data disk it has nothing to delete
+        let filling = |finding: Finding| {
+            let finding = finding.with_details(vec![color::gray(&format!(
+                "what fills it: sudo du -xh --max-depth=2 {} | sort -h | tail -n 15",
+                util::shell_single_quote(&fs.mount)
+            ))]);
+            if cleanable(&fs.mount) { finding.with_fix(FIX) } else { finding }
+        };
         if pct >= 90 {
-            f.push(sys::fail(msg).with_fix(FIX));
+            f.push(filling(sys::fail(msg)));
         } else if pct >= 80 {
-            f.push(sys::warn(msg).with_fix(FIX));
+            f.push(filling(sys::warn(msg)));
         } else {
             f.push(sys::ok(msg));
         }
+        // a filesystem out of inodes is as full as one out of space ("No space left on device"), whatever df -h shows
+        let counting = |finding: Finding| {
+            finding.with_details(vec![color::gray(&format!(
+                "where the files are: sudo du --inodes -x --max-depth=2 {} | sort -n | tail -n 15",
+                util::shell_single_quote(&fs.mount)
+            ))])
+        };
         match fs.inode_pct {
-            Some(p) if p >= 90 => f.push(sys::fail(format!("{} inodes {}% used: too many small files", fs.mount, p))),
-            Some(p) if p >= 80 => f.push(sys::warn(format!("{} inodes {}% used", fs.mount, p))),
+            Some(p) if p >= 90 => f.push(counting(sys::fail(format!(
+                "{} inodes {}% used: too many small files (new files fail with \"No space left on device\")",
+                fs.mount, p
+            )))),
+            Some(p) if p >= 80 => f.push(counting(sys::warn(format!("{} inodes {}% used: many small files", fs.mount, p)))),
             _ => {}
         }
     }
@@ -260,7 +330,12 @@ pub fn review(s: &DiskState) -> Vec<Finding> {
             )));
         }
     }
-    if s.filesystems.is_empty() {
+    if s.df_timed_out {
+        f.push(sys::warn(format!(
+            "df gave no answer within {}s: a mount that hangs? (look for it: findmnt -t nfs,nfs4,cifs,fuse.sshfs)",
+            DF_TIMEOUT_SECS
+        )));
+    } else if s.filesystems.is_empty() {
         f.push(sys::info("df returned no filesystems"));
     }
     f
@@ -282,6 +357,8 @@ pub fn run(args: &[String]) {
         Some("show") => run_show(&args[1..]),
         Some("review") => run_review(&args[1..]),
         Some("clean") => run_clean(&args[1..]),
+        // options without an action belong to the default one: `sq linux disk --no-sudo`
+        Some(a) if a.starts_with('-') => run_show(args),
         Some(other) => sys::unknown_action(CMD, other),
     }
 }
@@ -352,9 +429,13 @@ fn plan_steps(s: &DiskState) -> Vec<Step> {
         steps.push(Step {
             flag: "--rotated-logs",
             label: "rotated logs",
-            about: format!("delete old rotated logs in /var/log: *.gz, *.1 … ({})", sys::format_size(s.rotated_logs)),
+            about: format!(
+                "delete old rotated logs in /var/log: *.gz, *.xz, *.1, *-20261213, *.old … ({}); the audit trail (/var/log/audit) \
+                 and other disks mounted below /var/log are left alone",
+                sys::format_size(s.rotated_logs)
+            ),
             default: "no",
-            cmds: vec![sys::sudo(&format!("{} -delete", ROTATED_LOGS_FIND.replace('(', "\\(").replace(')', "\\)")))],
+            cmds: vec![sys::sudo(&format!("{} -delete", rotated_logs_find()))],
             why: "old logs only matter when you look into something that happened back then",
             breaks: "you can no longer read those older logs (logrotate deletes them anyway after its rotate count)",
             advice: "no, unless the disk is nearly full",
@@ -487,6 +568,13 @@ fn run_clean(args: &[String]) {
     }
 
     sys::print_answers();
+    // a step asked for by flag that has (next to) nothing to free is not planned: say so, a flag is not ignored in silence
+    for flag in ["--apt-cache", "--autoremove", "--rotated-logs", "--coredumps", "--docker"] {
+        if opts.value(flag).is_some_and(|v| v == "yes") && !keys.contains(&flag) {
+            let why = if flag == "--autoremove" { "no unused packages" } else { "less than 1M to free there" };
+            println!("{} {}: {}, skipped", color::gray("·"), flag, why);
+        }
+    }
     if cmds.is_empty() {
         println!();
         println!("{} nothing to clean", color::green("✓"));
@@ -511,7 +599,7 @@ fn run_clean(args: &[String]) {
         }
     }
     println!();
-    for fs in read_filesystems() {
+    for fs in read_filesystems().unwrap_or_default() {
         let freed = fs.avail.saturating_sub(before.get(&fs.mount).copied().unwrap_or(fs.avail));
         println!(
             "{} {} {}% used · {} free (freed {})",
@@ -535,16 +623,18 @@ info : filesystem & inode usage, the usual space users, and a guided cleanup
 usage: sq linux disk [show|review|clean] [options]
 
 {actions}
-  show      (default) every real filesystem (size, used, free, inodes) and the space users: journal,
+  show      (default) every local filesystem (size, used, free, inodes) and the space users: journal,
             apt cache, unused packages, /var/log, rotated logs, core dumps, docker
-  review    warn at 80% / fail at 90% per filesystem and inodes, flag big caches, dumps and Docker waste
+  review    warn at 80% / fail at 90% per filesystem and inodes (with the command that shows what fills
+            it), flag big caches, dumps and Docker waste
   clean     asks about each step that has something to free, then shows the space freed
 
 {clean_opts}
   --apt-cache <yes|no>      apt-get clean                                   (default: yes)
   --autoremove <yes|no>     apt-get autoremove --purge, old kernels too     (default: yes)
   --journal <size|->        journalctl --rotate + --vacuum-size=<size>      (default: 100M, '-' = skip)
-  --rotated-logs <yes|no>   delete *.gz / *.1 / *.old files in /var/log    (default: no)
+  --rotated-logs <yes|no>   delete rotated logs in /var/log: *.gz *.xz *.zst *.bz2, *.1 … *.99,
+                            *-YYYYMMDD, *.old (not /var/log/audit, not other disks)   (default: no)
   --coredumps <yes|no>      delete /var/lib/systemd/coredump files          (default: yes)
   --docker <yes|no>         docker system prune -a -f: also every image no container uses (keeps volumes) (default: no)
 
@@ -553,6 +643,9 @@ usage: sq linux disk [show|review|clean] [options]
   --dry-run          preview and stop (also runs on macOS)
   --no-sudo          show/review: never ask for the sudo password (sizes may be incomplete)
   -h, --help         show this help message
+
+note: network shares (NFS, CIFS) are not listed: their space is the other server's, and one whose server
+      is gone would make df hang (df is given {DF_TIMEOUT_SECS}s at most).
 
 {examples}
   sq linux disk
@@ -597,6 +690,37 @@ overlay        overlay     25000000 22800000   1000000      96% /var/lib/docker/
     }
 
     #[test]
+    fn test_real_disks_below_docker_and_full_data_disks() {
+        // a disk of its own for Docker's volumes is a filesystem like any other; a container's mounts are not
+        let tk = "Filesystem     Type     1024-blocks     Used Available Capacity Mounted on
+/dev/vda1      ext4        25000000 10000000  15000000      40% /
+/dev/vdb1      ext4        50000000 47000000   3000000      94% /var/lib/docker/volumes
+/dev/vdc1      xfs         50000000 46000000   4000000      92% /srv/data
+/dev/mapper/docker-8:1-123-abc xfs 10000000 100 9999900 1% /var/lib/docker/devicemapper/mnt/abc
+/dev/vdd1      ext4        50000000  1000000  49000000       2% /var/lib/docker/overlay2
+";
+        let fs = parse_df(tk, "");
+        let mounts: Vec<&str> = fs.iter().map(|f| f.mount.as_str()).collect();
+        assert_eq!(mounts, vec!["/", "/srv/data", "/var/lib/docker/overlay2", "/var/lib/docker/volumes"]);
+        assert!(docker_internal("/var/lib/docker/overlay2/abc/merged") && docker_internal("/var/lib/docker/containers/x/mounts/shm"));
+        assert!(!docker_internal("/var/lib/docker") && !docker_internal("/var/lib/docker/volumes/pg/_data"));
+
+        // the cleanup has nothing to delete on a data disk: no "sq linux disk clean" there, but how to see what fills it
+        let f = review(&DiskState { filesystems: fs, ..Default::default() });
+        let data = f.iter().find(|x| x.message.starts_with("/srv/data 92% used")).unwrap();
+        assert_eq!((data.level, data.fix.as_deref()), (sys::Level::Fail, None));
+        assert!(data.details[0].contains("sudo du -xh --max-depth=2 '/srv/data' | sort -h | tail -n 15"), "{:?}", data.details);
+        let vols = f.iter().find(|x| x.message.starts_with("/var/lib/docker/volumes 94% used")).unwrap();
+        assert_eq!(vols.fix.as_deref(), Some(FIX));
+        assert!(cleanable("/") && cleanable("/var/log") && cleanable("/boot/efi") && !cleanable("/home") && !cleanable("/variety"));
+
+        // a mount that hangs: said, not shown as "no filesystems"
+        let f = review(&DiskState { df_timed_out: true, ..Default::default() });
+        assert!(f.iter().any(|x| x.level == sys::Level::Warn && x.message.starts_with("df gave no answer within 15s")));
+        assert!(dir_mount("/") && !dir_mount("/this/does/not/exist"));
+    }
+
+    #[test]
     fn test_review_thresholds_and_space_users() {
         let mut s = DiskState { filesystems: parse_df(DF_TK, DF_I), ..Default::default() };
         s.apt_cache = Some(800 * 1024 * 1024);
@@ -627,7 +751,13 @@ overlay        overlay     25000000 22800000   1000000      96% /var/lib/docker/
         let s = DiskState { rotated_logs: 50 * 1024 * 1024, ..Default::default() };
         let steps = plan_steps(&s);
         assert_eq!(steps[0].default, "no");
-        assert!(steps[0].cmds[0].contains(r"find /var/log -type f \( -name '*.gz'") && steps[0].cmds[0].ends_with("-delete"));
+        let find = &steps[0].cmds[0];
+        assert!(
+            find.contains("find /var/log -xdev -type f ! -path '/var/log/audit/*' ! -path '/var/log/journal/*' \\( -name '*.gz'"),
+            "{}",
+            find
+        );
+        assert!(find.contains("-name '*.zst'") && find.contains("-name '*.[0-9][0-9]'") && find.ends_with("-name '*.old' \\) -delete"));
 
         // unused volumes alone never produce a docker step: sq doesn't delete volumes
         let s = DiskState { docker: Some(docker::DockerUsage { volumes: 5 << 30, ..Default::default() }), ..Default::default() };

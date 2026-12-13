@@ -11,6 +11,13 @@
 //!
 //! The recommended set is safe for servers that run Docker or a VPN: it never touches `ip_forward` or
 //! `rp_filter`. `update` writes `/etc/sysctl.d/90-sq-hardening.conf` and applies it with `sysctl -p`.
+//!
+//! Three rules keep the picture honest:
+//! - a value stricter than the recommended one (`kptr_restrict = 2`) matches, and sq never loosens it;
+//! - `conf.all` / `conf.default` do not reach every interface that already exists, so the interfaces are read too and
+//!   the drop-in sets them with a pattern line (`net.ipv6.conf.*.accept_redirects`);
+//! - "set by" follows what really runs at boot: systemd-sysctl (a key named outright beats a pattern, whatever the
+//!   order; `/etc/sysctl.conf` counts only through its `99-sysctl.conf` link), then ufw's own sysctl file.
 
 use super::sys::{self, Finding, PromptSpec, ValueKind, wildcard_match};
 use crate::{color, util};
@@ -185,6 +192,35 @@ fn advice(e: &Explain) -> String {
     }
 }
 
+/// Per-interface settings where `all` does not decide for an interface that already exists:
+/// (the `all` key, the `default` key, the pattern for every interface). Source routing is not among them: there the
+/// kernel takes `all` AND the interface (IPv4) or the lower of the two (IPv6), so `all = 0` is enough.
+const IFACE_KINDS: &[(&str, &str, &str)] = &[
+    ("net.ipv4.conf.all.accept_redirects", "net.ipv4.conf.default.accept_redirects", "net.ipv4.conf.*.accept_redirects"),
+    ("net.ipv6.conf.all.accept_redirects", "net.ipv6.conf.default.accept_redirects", "net.ipv6.conf.*.accept_redirects"),
+    ("net.ipv4.conf.all.send_redirects", "net.ipv4.conf.default.send_redirects", "net.ipv4.conf.*.send_redirects"),
+];
+
+/// Interfaces that container and VM tooling creates on the host itself: nothing on them is a router for this server.
+const INTERNAL_IFACES: &[&str] =
+    &["lo", "docker", "br-", "veth", "virbr", "cni", "flannel", "cali", "kube", "lxcbr", "lxdbr", "podman", "dummy", "ifb"];
+
+/// A current value at least as strict as the recommended one counts as matching: `kptr_restrict = 2` hides kernel
+/// addresses from root too, `ptrace_scope = 2 / 3` allows less than 1, `tcp_syncookies = 2` always sends cookies, and
+/// a negative IPv6 `accept_source_route` accepts no routing header at all.
+pub fn satisfies(key: &str, current: &str, want: &str) -> bool {
+    if current == want {
+        return true;
+    }
+    let n = current.parse::<i64>().ok();
+    match key {
+        "kernel.kptr_restrict" | "net.ipv4.tcp_syncookies" => n == Some(2),
+        "kernel.yama.ptrace_scope" => matches!(n, Some(2 | 3)),
+        k if k.starts_with("net.ipv6.conf.") && k.ends_with(".accept_source_route") => n.is_some_and(|v| v < 0),
+        _ => false,
+    }
+}
+
 /// A key that differs: (key, current, recommended, short why).
 type Diff = (&'static str, String, &'static str, &'static str);
 
@@ -256,29 +292,123 @@ pub struct Setting {
     pub source: String,
 }
 
-/// Last value per key (of the recommended set) across sysctl config files, applied in boot order.
+/// The value each key of the recommended set gets from sysctl config files read in boot order, the way
+/// systemd-sysctl applies them: the last assignment of a key wins, but a key named outright always beats a pattern
+/// (`net.ipv4.conf.*.rp_filter`), whatever the order; `-key` without a value takes that key out of every pattern.
 pub fn parse_sysctl_files(files: &[(String, String)]) -> BTreeMap<String, Setting> {
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<String, Setting> = BTreeMap::new();
+    let mut named: Vec<String> = Vec::new();
     for (path, content) in files {
         for line in content.lines() {
             let t = line.trim();
             if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
                 continue;
             }
-            let Some((k, v)) = t.split_once('=') else {
-                continue;
+            let (k, value) = match t.split_once('=') {
+                Some((k, v)) => (k, Some(v.trim().to_string())),
+                // `-key`: the key is taken out of every pattern; any other line without `=` is a syntax error
+                None if t.starts_with('-') => (t, None),
+                None => continue,
             };
-            let key = k.trim().trim_start_matches('-').replace('/', ".");
-            let value = v.trim().to_string();
-            for rec in KEYS.iter().filter(|r| if key.contains('*') { wildcard_match(&key, r) } else { key == **r }) {
-                out.insert(rec.to_string(), Setting { value: value.clone(), source: path.clone() });
+            let key = k.trim().trim_start_matches('-').trim().replace('/', ".");
+            match value {
+                Some(value) if key.contains('*') => {
+                    for rec in KEYS.iter().filter(|r| wildcard_match(&key, r) && !named.iter().any(|n| n == **r)) {
+                        out.insert(rec.to_string(), Setting { value: value.clone(), source: path.clone() });
+                    }
+                }
+                Some(value) if KEYS.contains(&key.as_str()) => {
+                    if !named.contains(&key) {
+                        named.push(key.clone());
+                    }
+                    out.insert(key, Setting { value, source: path.clone() });
+                }
+                // excluded: whatever set it so far does not count, and no pattern sets it
+                None if KEYS.contains(&key.as_str()) => {
+                    out.remove(&key);
+                    if !named.contains(&key) {
+                        named.push(key);
+                    }
+                }
+                _ => {}
             }
         }
     }
     out
 }
 
-/// sysctl.d files in boot order (by file name, `/etc` wins over `/usr/lib`), then `/etc/sysctl.conf`.
+/// The settings (keys) of a sysctl file: every line that is not a comment.
+pub fn settings_in(content: &str) -> Vec<String> {
+    content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with(';') && l.contains('='))
+        .map(|l| l.split('=').next().unwrap_or("").trim().trim_start_matches('-').replace('/', "."))
+        .collect()
+}
+
+/// ufw applies its own sysctl file every time it starts (`IPT_SYSCTL` in /etc/default/ufw), after systemd-sysctl: its
+/// values are the last word at boot. `None` when ufw is not enabled or the file is switched off.
+fn ufw_sysctl_file() -> Option<(String, String)> {
+    let enabled = std::fs::read_to_string("/etc/ufw/ufw.conf").ok()?.lines().any(|l| l.trim().eq_ignore_ascii_case("ENABLED=yes"));
+    if !enabled {
+        return None;
+    }
+    let defaults = std::fs::read_to_string("/etc/default/ufw").unwrap_or_default();
+    let path = defaults
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("IPT_SYSCTL="))
+        .next_back()
+        .map(|v| v.trim().trim_matches('"').trim_matches('\'').to_string())
+        .unwrap_or_else(|| "/etc/ufw/sysctl.conf".to_string());
+    if path.is_empty() {
+        return None;
+    }
+    std::fs::read_to_string(&path).ok().map(|c| (path, c))
+}
+
+/// Settings in `/etc/sysctl.conf` that nothing applies at boot: systemd-sysctl only reads the file through a link in
+/// a sysctl.d directory (`99-sysctl.conf`), which Debian 13 no longer has.
+fn orphan_sysctl_conf(read_at_boot: &[(String, String)]) -> Vec<String> {
+    const MAIN: &str = "/etc/sysctl.conf";
+    // other init systems run `sysctl --system`, which does read the file
+    if !std::path::Path::new("/run/systemd/system").is_dir() {
+        return Vec::new();
+    }
+    let canonical = |p: &str| std::fs::canonicalize(p).map(|c| c.to_string_lossy().to_string()).unwrap_or_else(|_| p.to_string());
+    let target = canonical(MAIN);
+    if read_at_boot.iter().any(|(path, _)| canonical(path) == target) {
+        return Vec::new();
+    }
+    std::fs::read_to_string(MAIN).map(|c| settings_in(&c)).unwrap_or_default()
+}
+
+/// The last assignment of `key` in sysctl files read in boot order: (value, the file it is in). For a key that no
+/// pattern covers (`vm.swappiness`).
+pub fn boot_setting(key: &str, files: &[(String, String)]) -> Option<(String, String)> {
+    let mut found = None;
+    for (path, content) in files {
+        for line in content.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+                continue;
+            }
+            if let Some((k, v)) = t.split_once('=')
+                && k.trim().trim_start_matches('-').trim().replace('/', ".") == key
+            {
+                found = Some((v.trim().to_string(), path.clone()));
+            }
+        }
+    }
+    found
+}
+
+/// The sysctl.d files systemd-sysctl reads at boot, in its order: (path, content).
+pub fn boot_files() -> Vec<(String, String)> {
+    config_files()
+}
+
+/// sysctl.d files in boot order (by file name, `/etc` wins over `/usr/lib`).
 fn config_files() -> Vec<(String, String)> {
     let mut by_name: BTreeMap<String, String> = BTreeMap::new();
     for dir in SYSCTL_DIRS.iter().rev() {
@@ -294,7 +424,7 @@ fn config_files() -> Vec<(String, String)> {
     }
     let mut seen = Vec::new();
     let mut files = Vec::new();
-    for path in by_name.values().cloned().chain(std::iter::once("/etc/sysctl.conf".to_string())) {
+    for path in by_name.values().cloned() {
         let canonical = std::fs::canonicalize(&path).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| path.clone());
         if seen.contains(&canonical) {
             continue;
@@ -307,6 +437,49 @@ fn config_files() -> Vec<(String, String)> {
     files
 }
 
+/// An interface that is still open for what a setting closes, although `all` / `default` look hardened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IfaceGap {
+    /// `net.ipv6.conf.eth0.accept_redirects`.
+    pub key: String,
+    pub iface: String,
+    /// The `all` key of the kind it belongs to.
+    pub kind: &'static str,
+}
+
+/// The interfaces to check: everything but loopback and the bridges / veth pairs of container tooling.
+pub fn external_ifaces(names: &[String]) -> Vec<String> {
+    names.iter().filter(|n| *n != "all" && *n != "default" && !INTERNAL_IFACES.iter().any(|p| n.starts_with(p))).cloned().collect()
+}
+
+/// Where a per-interface setting is still open, by the kernel's own rules (ip-sysctl):
+/// - IPv4 `accept_redirects`: an interface that does not forward accepts them when `all` OR its own value is on;
+///   one that forwards needs both;
+/// - IPv4 `send_redirects`: sent when `all` OR the interface says so, and only by an interface that forwards;
+/// - IPv6 `accept_redirects`: only the interface's own value counts (`all` does nothing); an interface that forwards
+///   or has IPv6 switched off ignores them.
+///
+/// Source routing needs no check: there `all` decides for every interface.
+pub fn iface_gaps(ifaces: &[String], read: &dyn Fn(&str) -> Option<String>) -> Vec<IfaceGap> {
+    let on = |key: String| read(&key).is_some_and(|v| v.trim() != "0");
+    let v4 = |name: &str, leaf: &str| format!("net.ipv4.conf.{}.{}", name, leaf);
+    let v6 = |name: &str, leaf: &str| format!("net.ipv6.conf.{}.{}", name, leaf);
+    let mut gaps = Vec::new();
+    for i in ifaces {
+        let mut gap = |key: String, kind: &'static str| gaps.push(IfaceGap { key, iface: i.clone(), kind });
+        if on(v4(i, "accept_redirects")) && (!on(v4(i, "forwarding")) || on(v4("all", "accept_redirects"))) {
+            gap(v4(i, "accept_redirects"), "net.ipv4.conf.all.accept_redirects");
+        }
+        if on(v4(i, "send_redirects")) && on(v4(i, "forwarding")) {
+            gap(v4(i, "send_redirects"), "net.ipv4.conf.all.send_redirects");
+        }
+        if on(v6(i, "accept_redirects")) && !on(v6(i, "forwarding")) && !on(v6(i, "disable_ipv6")) {
+            gap(v6(i, "accept_redirects"), "net.ipv6.conf.all.accept_redirects");
+        }
+    }
+    gaps
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SysctlState {
     /// Current kernel value per recommended key; `None` when this kernel doesn't have it.
@@ -314,6 +487,15 @@ pub struct SysctlState {
     pub sources: BTreeMap<String, Setting>,
     pub dropin: Option<String>,
     pub ip_forward: Option<String>,
+    /// Interfaces that are still open although `all` / `default` are hardened.
+    pub ifaces: Vec<IfaceGap>,
+    /// `sysctl -p` and systemd-sysctl both understand pattern lines (`net.ipv4.conf.*.…`): procps ≥ 3.3.17, systemd ≥ 247.
+    pub globs: bool,
+    /// Settings in /etc/sysctl.conf that nothing applies at boot.
+    pub orphan_conf: Vec<String>,
+    /// Ubuntu's crash reporter is running (it owns `kernel.core_pattern`): it sets `fs.suid_dumpable = 2` every time
+    /// it starts, after sysctl.d was applied.
+    pub apport: bool,
 }
 
 impl SysctlState {
@@ -321,7 +503,7 @@ impl SysctlState {
         RECOMMENDED
             .iter()
             .filter_map(|(k, want, why)| match self.current.get(*k) {
-                Some(Some(cur)) if cur != want => Some((*k, cur.clone(), *want, *why)),
+                Some(Some(cur)) if !satisfies(k, cur, want) => Some((*k, cur.clone(), *want, *why)),
                 _ => None,
             })
             .collect()
@@ -330,6 +512,38 @@ impl SysctlState {
     fn supported(&self) -> Vec<&'static str> {
         KEYS.iter().copied().filter(|k| matches!(self.current.get(*k), Some(Some(_)))).collect()
     }
+
+    /// Current values that are stricter than recommended: the drop-in keeps them instead of loosening them.
+    pub fn stricter(&self) -> BTreeMap<String, String> {
+        RECOMMENDED
+            .iter()
+            .filter_map(|(k, want, _)| match self.current.get(*k) {
+                Some(Some(cur)) if cur != want && satisfies(k, cur, want) => Some((k.to_string(), cur.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Interface gaps of the kinds whose `all` and `default` keys are among `keys` (the ones sq manages).
+    pub fn gaps_in(&self, keys: &[&str]) -> Vec<&IfaceGap> {
+        self.ifaces
+            .iter()
+            .filter(|g| IFACE_KINDS.iter().any(|(all, default, _)| *all == g.kind && keys.contains(all) && keys.contains(default)))
+            .collect()
+    }
+}
+
+/// `sysctl from procps-ng 4.0.2` → (4, 0, 2); `systemd 252 (252.39-1~deb12u2)` → (252, 0, 0).
+pub fn first_version(text: &str) -> Option<(u32, u32, u32)> {
+    let start = text.find(|c: char| c.is_ascii_digit())?;
+    let mut parts =
+        text[start..].split(|c: char| !c.is_ascii_digit() && c != '.').next()?.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    Some((parts.next()?, parts.next().unwrap_or(0), parts.next().unwrap_or(0)))
+}
+
+fn globs_supported() -> bool {
+    let version = |cmd: &str| first_version(util::exec(&format!("{} 2>/dev/null", cmd), false, false).1.lines().next().unwrap_or(""));
+    version("sysctl --version").is_some_and(|v| v >= (3, 3, 17)) && version("systemctl --version").is_some_and(|v| v >= (247, 0, 0))
 }
 
 fn read_value(key: &str) -> Option<String> {
@@ -337,11 +551,25 @@ fn read_value(key: &str) -> Option<String> {
 }
 
 pub fn load_state() -> SysctlState {
+    let files = config_files();
+    let mut sources = parse_sysctl_files(&files);
+    if let Some(ufw) = ufw_sysctl_file() {
+        sources.extend(parse_sysctl_files(&[ufw]));
+    }
+    let names: Vec<String> = std::fs::read_dir("/proc/sys/net/ipv4/conf")
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
+        .unwrap_or_default();
+    let mut ifaces = external_ifaces(&names);
+    ifaces.sort();
     SysctlState {
         current: KEYS.iter().map(|k| (k.to_string(), read_value(k))).collect(),
-        sources: parse_sysctl_files(&config_files()),
+        sources,
         dropin: std::fs::read_to_string(DROPIN_PATH).ok(),
         ip_forward: read_value("net.ipv4.ip_forward"),
+        ifaces: iface_gaps(&ifaces, &read_value),
+        globs: globs_supported(),
+        orphan_conf: orphan_sysctl_conf(&files),
+        apport: read_value("kernel.core_pattern").is_some_and(|p| p.starts_with('|') && p.contains("apport")),
     }
 }
 
@@ -356,7 +584,7 @@ pub fn render_show(s: &SysctlState) -> String {
         .map(|(k, want, _)| {
             let cur = s.current.get(*k).cloned().flatten();
             let cur_label = match &cur {
-                Some(v) if v == want => color::green(v),
+                Some(v) if satisfies(k, v, want) => color::green(v),
                 Some(v) => color::yellow(v),
                 None => color::gray("n/a"),
             };
@@ -365,6 +593,15 @@ pub fn render_show(s: &SysctlState) -> String {
         })
         .collect();
     lines.extend(sys::table(&["key", "current", "recommended", "set by"], &rows));
+    if !s.ifaces.is_empty() {
+        lines.push(String::new());
+        for g in &s.ifaces {
+            lines.push(sys::row(
+                &g.iface,
+                format!("{} = {} {}", g.key, color::yellow("1"), color::gray("(all / default do not reach this interface)")),
+            ));
+        }
+    }
     if let Some(fwd) = &s.ip_forward {
         lines.push(String::new());
         lines.push(sys::row("ip_forward", format!("{} {}", fwd, color::gray("(left alone: Docker / VPN routing needs it)"))));
@@ -396,9 +633,40 @@ pub fn review(s: &SysctlState) -> Vec<Finding> {
                 details.push(color::gray(&format!("leave it out (sq linux sysctl update) if {}", cond)));
             }
         }
+        if *k == "fs.suid_dumpable" && s.apport {
+            // apport writes 2 each time it starts: sq's file cannot hold 0 against it
+            f.push(
+                sys::info(format!("{} = {} → {}: {} (set by apport, Ubuntu's crash reporter, every time it starts)", k, cur, want, why))
+                    .with_details(vec![color::gray("to keep 0, switch apport off: sudo systemctl disable --now apport")]),
+            );
+            continue;
+        }
         f.push(sys::warn(format!("{} = {} → {}: {}{}", k, cur, want, why, source)).with_details(details).with_fix(FIX));
     }
-    if differing.is_empty() {
+    // interfaces that exist already: `all` / `default` look fine, the interface itself is still open
+    let managed: Vec<&str> = match &ours {
+        Some(o) => KEYS.iter().copied().filter(|k| o.contains_key(*k)).collect(),
+        None => KEYS.to_vec(),
+    };
+    let quiet: Vec<&str> = differing.iter().map(|d| d.0).collect();
+    let gaps: Vec<&IfaceGap> = s.gaps_in(&managed).into_iter().filter(|g| !quiet.contains(&g.kind)).collect();
+    for g in &gaps {
+        let what = if g.key.ends_with("send_redirects") { "still sends ICMP redirects" } else { "still accepts ICMP redirects" };
+        let finding = sys::warn(format!(
+            "{} = 1: {} {}, the all / default settings do not reach an interface that already exists",
+            g.key, g.iface, what
+        ));
+        f.push(if s.globs {
+            finding.with_fix(FIX)
+        } else {
+            // procps < 3.3.17 or systemd < 247: no pattern lines, and a file of sq's own would need the interface name
+            finding.with_details(vec![color::gray(&format!(
+                "this system's sysctl is too old for sq to set it for every interface: add \"{} = 0\" to a file in /etc/sysctl.d/",
+                g.key
+            ))])
+        });
+    }
+    if differing.is_empty() && gaps.is_empty() {
         f.push(sys::ok(format!("all {} hardening settings match", supported.len())));
     } else {
         f.push(sys::info(format!("{} of {} settings match", supported.len() - differing.len(), supported.len())));
@@ -408,13 +676,34 @@ pub fn review(s: &SysctlState) -> Vec<Finding> {
     if let Some(content) = &s.dropin {
         let ours = parse_sysctl_files(&[(DROPIN_PATH.to_string(), content.clone())]);
         for (k, want) in &ours {
+            // a later file that sets something stricter is no problem
             if let Some(st) = s.sources.get(k)
                 && st.source != DROPIN_PATH
                 && st.value != want.value
+                && !RECOMMENDED.iter().any(|(rk, rv, _)| rk == k && satisfies(k, &st.value, rv))
             {
                 f.push(sys::warn(format!("{} = {} from {} overrides {} at boot", k, st.value, st.source, DROPIN_PATH)));
             }
         }
+    }
+    if !s.orphan_conf.is_empty() {
+        let shown: Vec<&str> = s.orphan_conf.iter().take(4).map(String::as_str).collect();
+        let more =
+            if s.orphan_conf.len() > shown.len() { format!(", … (+{})", s.orphan_conf.len() - shown.len()) } else { String::new() };
+        f.push(
+            sys::warn(format!(
+                "/etc/sysctl.conf has {} setting(s) that nothing applies at boot on this system: {}{}",
+                s.orphan_conf.len(),
+                shown.join(", "),
+                more
+            ))
+            .with_details(vec![
+                color::gray(
+                    "systemd only reads /etc/sysctl.d/*.conf, and the 99-sysctl.conf link to this file is gone (Debian 13 dropped it)",
+                ),
+                color::gray("move the settings where they are read: sudo mv /etc/sysctl.conf /etc/sysctl.d/99-local.conf"),
+            ]),
+        );
     }
     if let Some(fwd) = &s.ip_forward {
         f.push(sys::info(format!("net.ipv4.ip_forward = {} (left alone: Docker / VPN routing needs it)", fwd)));
@@ -422,7 +711,11 @@ pub fn review(s: &SysctlState) -> Vec<Finding> {
     f
 }
 
-pub fn render_dropin(keys: &[&str]) -> String {
+/// The drop-in for `keys`. `stricter` holds current values that are stricter than recommended: they are written as
+/// they are, so applying the file never loosens a setting. With `globs`, each per-interface kind whose `all` and
+/// `default` keys are both in gets a pattern line for the interfaces that exist already (`-`: an interface that
+/// refuses the write is skipped).
+pub fn render_dropin(keys: &[&str], stricter: &BTreeMap<String, String>, globs: bool) -> String {
     let mut out = String::from("# managed by sq: `sq linux sysctl update` rewrites this file, delete it to revert (after a reboot)\n");
     let mut last_why = "";
     for (k, want, why) in RECOMMENDED.iter().filter(|(k, _, _)| keys.contains(k)) {
@@ -430,7 +723,21 @@ pub fn render_dropin(keys: &[&str]) -> String {
             out.push_str(&format!("# {}\n", why));
             last_why = why;
         }
-        out.push_str(&format!("{} = {}\n", k, want));
+        match stricter.get(*k) {
+            Some(cur) => out.push_str(&format!("{} = {}\n", k, cur)),
+            None => out.push_str(&format!("{} = {}\n", k, want)),
+        }
+    }
+    let patterns: Vec<&str> = IFACE_KINDS
+        .iter()
+        .filter(|(all, default, _)| keys.contains(all) && keys.contains(default))
+        .map(|(_, _, pattern)| *pattern)
+        .collect();
+    if globs && !patterns.is_empty() {
+        out.push_str("# the same for every interface that exists already: all / default do not reach those\n");
+        for pattern in patterns {
+            out.push_str(&format!("-{} = 0\n", pattern));
+        }
     }
     out
 }
@@ -461,6 +768,8 @@ pub fn run(args: &[String]) {
         Some("show") => run_show(&args[1..]),
         Some("review") => run_review(&args[1..]),
         Some("update") => run_update(&args[1..]),
+        // options without an action belong to the default one: `sq linux sysctl --no-sudo`
+        Some(a) if a.starts_with('-') => run_show(args),
         Some(other) => sys::unknown_action(CMD, other),
     }
 }
@@ -493,7 +802,11 @@ fn run_update(args: &[String]) {
         load_state()
     } else {
         // macOS preview: pretend every key exists with its recommended value
-        SysctlState { current: RECOMMENDED.iter().map(|(k, v, _)| (k.to_string(), Some(v.to_string()))).collect(), ..Default::default() }
+        SysctlState {
+            current: RECOMMENDED.iter().map(|(k, v, _)| (k.to_string(), Some(v.to_string()))).collect(),
+            globs: true,
+            ..Default::default()
+        }
     };
 
     let differing = state.differing();
@@ -581,12 +894,17 @@ fn run_update(args: &[String]) {
         out
     };
     let keys: Vec<&str> = state.supported().into_iter().filter(|k| !excluded.contains(k)).collect();
-    let content = render_dropin(&keys);
+    let stricter = state.stricter();
+    let content = render_dropin(&keys, &stricter, state.globs);
     let pending: Vec<_> = differing.iter().filter(|(k, ..)| keys.contains(k)).collect();
+    let gaps = state.gaps_in(&keys);
 
-    if real && state.dropin.as_deref() == Some(content.as_str()) && pending.is_empty() {
+    if real && state.dropin.as_deref() == Some(content.as_str()) && pending.is_empty() && (gaps.is_empty() || !state.globs) {
         println!();
         println!("{} already up to date ({})", color::green("✓"), DROPIN_PATH);
+        for g in &gaps {
+            println!("{} {} stays 1: this system's sysctl is too old for interface patterns; set it by hand", color::yellow("⚠"), g.key);
+        }
         return;
     }
 
@@ -594,6 +912,17 @@ fn run_update(args: &[String]) {
     println!("will write {}:", color::cyan(DROPIN_PATH));
     println!("{}", color::gray(&sys::indent(content.trim_end())));
     println!("then: {}", color::yellow(&sys::sudo(&format!("sysctl -p {}", DROPIN_PATH))));
+    for (k, cur) in keys.iter().filter_map(|k| stricter.get(*k).map(|cur| (k, cur))) {
+        println!("{}", color::gray(&format!("{} stays {}: stricter than the recommended value, sq never loosens a setting", k, cur)));
+    }
+    if state.globs {
+        for g in &gaps {
+            println!(
+                "{}",
+                color::gray(&format!("also closes {} (1 → 0): all / default do not reach an interface that already exists", g.key))
+            );
+        }
+    }
     if !excluded.is_empty() {
         println!("{}", color::gray("left-out keys keep their current value (a value sq applied earlier stays until reboot)"));
     }
@@ -611,6 +940,12 @@ fn run_update(args: &[String]) {
     let (bad, out) = sys::exec_capture(&sys::sudo(&format!("sysctl -p {}", DROPIN_PATH)));
     if bad {
         eprintln!("{} sysctl -p reported errors:\n{}", color::bold_red("error:"), sys::indent(out.trim()));
+        if sys::container_guest().is_some() {
+            eprintln!(
+                "{}",
+                color::gray("this is a container: kernel.* and fs.* settings belong to its host. Leave them out with --exclude <keys>")
+            );
+        }
         std::process::exit(1);
     }
     println!("{} applied with sysctl -p", color::green("✓"));
@@ -623,7 +958,16 @@ fn run_update(args: &[String]) {
     for (k, cur, want, _) in &still {
         println!("{} {} is {} (expected {})", color::yellow("⚠"), k, cur, want);
     }
-    if still.is_empty() {
+    let open = after.gaps_in(&keys);
+    for g in &open {
+        println!(
+            "{} {} is still 1 on an interface that already exists: set it by hand (sudo sysctl -w {}=0)",
+            color::yellow("⚠"),
+            g.key,
+            g.key
+        );
+    }
+    if still.is_empty() && open.is_empty() {
         println!("{} all {} applied settings are active", color::green("✓"), keys.len());
     }
 }
@@ -640,7 +984,8 @@ usage: sq linux sysctl [show|review|update] [options]
 
 {actions}
   show      (default) each recommended setting: current value, recommended value, the file that sets it
-  review    list settings that differ from the recommended set and files that override sq's at boot
+  review    list settings that differ from the recommended set, interfaces all / default did not reach,
+            and files that override sq's at boot (a value stricter than recommended counts as matching)
   update    explain each difference (what it does, why, what it can break) and ask one yes/no question
             per setting, then write {DROPIN_PATH} and apply it with sysctl -p
 
@@ -680,6 +1025,18 @@ mod tests {
     }
 
     #[test]
+    fn test_boot_setting() {
+        let files = vec![
+            ("/etc/sysctl.d/10-base.conf".to_string(), "vm.swappiness = 60\n# vm.swappiness = 1\n".to_string()),
+            ("/etc/sysctl.d/90-sq-memory.conf".to_string(), "vm.swappiness = 10\n".to_string()),
+            ("/etc/sysctl.d/99-sysctl.conf".to_string(), "kernel.sysrq=0\n-vm/swappiness=30\n".to_string()),
+        ];
+        assert_eq!(boot_setting("vm.swappiness", &files), Some(("30".to_string(), "/etc/sysctl.d/99-sysctl.conf".to_string())));
+        assert_eq!(boot_setting("vm.swappiness", &files[..2]), Some(("10".to_string(), "/etc/sysctl.d/90-sq-memory.conf".to_string())));
+        assert_eq!(boot_setting("vm.overcommit_memory", &files), None);
+    }
+
+    #[test]
     fn test_keys_match_recommended() {
         assert_eq!(KEYS.len(), RECOMMENDED.len());
         for (k, (rk, _, _)) in KEYS.iter().zip(RECOMMENDED) {
@@ -703,6 +1060,196 @@ mod tests {
         assert_eq!(m["net.ipv4.conf.default.accept_redirects"].value, "1", "glob applies to matching keys");
         assert_eq!(m["fs.protected_hardlinks"].value, "1", "leading '-' is ignored");
         assert_eq!(m["net.ipv4.tcp_syncookies"].value, "0", "slash form is normalized");
+    }
+
+    #[test]
+    fn test_parse_sysctl_files_named_keys_beat_patterns() {
+        let file = |name: &str, content: &str| (name.to_string(), content.to_string());
+        // systemd-sysctl: a key named outright wins over a pattern in a later file
+        let m = parse_sysctl_files(&[
+            file("/etc/sysctl.d/10-a.conf", "net.ipv4.conf.all.send_redirects = 0\n"),
+            file("/etc/sysctl.d/90-b.conf", "net.ipv4.conf.*.send_redirects = 1\n"),
+        ]);
+        assert_eq!(m["net.ipv4.conf.all.send_redirects"].value, "0");
+        assert_eq!(m["net.ipv4.conf.all.send_redirects"].source, "/etc/sysctl.d/10-a.conf");
+        assert_eq!(m["net.ipv4.conf.default.send_redirects"].value, "1", "the pattern still sets the keys nobody named");
+        // `-key` takes a key out of the patterns, also of an earlier one; a bare word is a syntax error
+        let m = parse_sysctl_files(&[
+            file("/etc/sysctl.d/10-a.conf", "net.ipv4.conf.*.send_redirects = 1\n"),
+            file("/etc/sysctl.d/20-b.conf", "-net.ipv4.conf.all.send_redirects\nnet.ipv4.conf.default.send_redirects\n"),
+            file("/etc/sysctl.d/30-c.conf", "net.ipv4.conf.*.send_redirects = 0\n"),
+        ]);
+        assert!(!m.contains_key("net.ipv4.conf.all.send_redirects"), "{:?}", m);
+        assert_eq!(m["net.ipv4.conf.default.send_redirects"].value, "0", "the last pattern wins for the others");
+        // the last of two named assignments wins, `-` in front of an assignment only means "ignore errors"
+        let m = parse_sysctl_files(&[file("a", "kernel.kptr_restrict = 2\n-kernel.kptr_restrict = 1\n")]);
+        assert_eq!(m["kernel.kptr_restrict"].value, "1");
+        assert_eq!(
+            settings_in("# c\n\nnet.ipv4.ip_forward=1\n; c\n-vm.swappiness = 10\n#kernel.sysrq=1\nnot a setting\nnet/ipv4/tcp_sack = 1\n"),
+            vec!["net.ipv4.ip_forward", "vm.swappiness", "net.ipv4.tcp_sack"]
+        );
+    }
+
+    #[test]
+    fn test_stricter_values_match_and_are_kept() {
+        assert!(satisfies("kernel.kptr_restrict", "2", "1") && satisfies("kernel.kptr_restrict", "1", "1"));
+        assert!(!satisfies("kernel.kptr_restrict", "0", "1"));
+        assert!(satisfies("kernel.yama.ptrace_scope", "3", "1") && !satisfies("kernel.yama.ptrace_scope", "0", "1"));
+        assert!(satisfies("net.ipv4.tcp_syncookies", "2", "1"));
+        assert!(satisfies("net.ipv6.conf.all.accept_source_route", "-1", "0"));
+        assert!(
+            !satisfies("net.ipv4.conf.all.accept_source_route", "-1", "0") && !satisfies("net.ipv6.conf.all.accept_source_route", "1", "0")
+        );
+        assert!(!satisfies("fs.suid_dumpable", "2", "0") && !satisfies("kernel.dmesg_restrict", "2", "1"));
+
+        let mut s =
+            state(&[("kernel.kptr_restrict", "2"), ("kernel.yama.ptrace_scope", "3"), ("net.ipv6.conf.all.accept_source_route", "-1")]);
+        assert!(s.differing().is_empty(), "{:?}", s.differing());
+        assert_eq!(review(&s)[0].message, format!("all {} hardening settings match", KEYS.len()));
+        let stricter = s.stricter();
+        assert_eq!(stricter.len(), 3);
+        // ptrace_scope 3 cannot be written back to 1: the file keeps what is there
+        let out = render_dropin(KEYS, &stricter, true);
+        assert!(out.contains("kernel.kptr_restrict = 2\n") && out.contains("kernel.yama.ptrace_scope = 3\n"), "{}", out);
+        assert!(
+            out.contains("net.ipv6.conf.all.accept_source_route = -1\n") && out.contains("net.ipv6.conf.default.accept_source_route = 0\n")
+        );
+        assert!(!out.contains("*.accept_source_route"), "no pattern may loosen a stricter value: {}", out);
+        // a later file with a stricter value does not "override" sq's
+        s.dropin = Some(render_dropin(KEYS, &BTreeMap::new(), true));
+        s.sources.insert("kernel.kptr_restrict".into(), Setting { value: "2".into(), source: "/etc/sysctl.d/99-cis.conf".into() });
+        assert!(!review(&s).iter().any(|f| f.message.contains("overrides")), "{:?}", review(&s));
+        s.sources.insert("kernel.kptr_restrict".into(), Setting { value: "0".into(), source: "/etc/sysctl.d/99-cis.conf".into() });
+        assert!(
+            review(&s)
+                .iter()
+                .any(|f| f.message == format!("kernel.kptr_restrict = 0 from /etc/sysctl.d/99-cis.conf overrides {} at boot", DROPIN_PATH))
+        );
+    }
+
+    #[test]
+    fn test_interfaces_all_and_default_do_not_reach() {
+        let names: Vec<String> =
+            ["all", "default", "lo", "eth0", "docker0", "br-1a2b", "veth9f", "wg0", "br0"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(external_ifaces(&names), vec!["eth0", "wg0", "br0"]);
+
+        let values = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string())
+        };
+        let eth0 = vec!["eth0".to_string()];
+        // a plain server: nothing forwards, all = 0, the interface still says 1 (IPv4: all OR interface; IPv6: interface only)
+        let host = values(&[
+            ("net.ipv4.conf.all.accept_redirects", "0"),
+            ("net.ipv4.conf.eth0.accept_redirects", "1"),
+            ("net.ipv4.conf.eth0.forwarding", "0"),
+            ("net.ipv4.conf.eth0.send_redirects", "1"),
+            ("net.ipv6.conf.eth0.accept_redirects", "1"),
+            ("net.ipv6.conf.eth0.forwarding", "0"),
+            ("net.ipv6.conf.eth0.disable_ipv6", "0"),
+        ]);
+        let gaps = iface_gaps(&eth0, &host);
+        assert_eq!(
+            gaps.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(),
+            vec!["net.ipv4.conf.eth0.accept_redirects", "net.ipv6.conf.eth0.accept_redirects"],
+            "an interface that does not forward sends no redirects"
+        );
+        assert_eq!(gaps[1].kind, "net.ipv6.conf.all.accept_redirects");
+        // a Docker host: the interface forwards, so IPv4 needs all AND interface (closed by all = 0), but it may send
+        let docker = values(&[
+            ("net.ipv4.conf.all.accept_redirects", "0"),
+            ("net.ipv4.conf.eth0.accept_redirects", "1"),
+            ("net.ipv4.conf.eth0.forwarding", "1"),
+            ("net.ipv4.conf.eth0.send_redirects", "1"),
+            ("net.ipv6.conf.eth0.accept_redirects", "1"),
+            ("net.ipv6.conf.eth0.forwarding", "0"),
+            ("net.ipv6.conf.eth0.disable_ipv6", "1"),
+        ]);
+        let gaps = iface_gaps(&eth0, &docker);
+        assert_eq!(gaps.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(), vec!["net.ipv4.conf.eth0.send_redirects"]);
+        // all hardened on the interface itself, or no IPv6 at all
+        let closed = values(&[("net.ipv4.conf.eth0.accept_redirects", "0"), ("net.ipv4.conf.eth0.send_redirects", "0")]);
+        assert!(iface_gaps(&eth0, &closed).is_empty());
+
+        // review: a warning with the update as fix; quiet while the all key itself is still reported
+        let gap = |key: &str, kind: &'static str| IfaceGap { key: key.to_string(), iface: "eth0".to_string(), kind };
+        let mut s = state(&[]);
+        s.globs = true;
+        s.ifaces = vec![
+            gap("net.ipv6.conf.eth0.accept_redirects", "net.ipv6.conf.all.accept_redirects"),
+            gap("net.ipv4.conf.eth0.send_redirects", "net.ipv4.conf.all.send_redirects"),
+        ];
+        let f = review(&s);
+        assert_eq!(f[0].level, sys::Level::Warn);
+        assert!(f[0].message.starts_with("net.ipv6.conf.eth0.accept_redirects = 1: eth0 still accepts ICMP redirects"), "{}", f[0].message);
+        assert!(f[1].message.contains("eth0 still sends ICMP redirects") && f[1].fix.as_deref() == Some(FIX));
+        assert_eq!(
+            f[2].message,
+            format!("{} of {} settings match", KEYS.len(), KEYS.len()),
+            "not \"all match\" while an interface is open"
+        );
+        assert!(render_show(&s).contains("net.ipv4.conf.eth0.send_redirects = "), "{}", render_show(&s));
+        // without pattern support sq cannot fix it: say what to do instead
+        s.globs = false;
+        let f = review(&s);
+        assert!(
+            f[0].fix.is_none() && f[0].details[0].contains("add \"net.ipv6.conf.eth0.accept_redirects = 0\" to a file in /etc/sysctl.d/")
+        );
+        s.globs = true;
+        // left out of the drop-in (a router keeps sending redirects): not reported
+        let keep: Vec<&str> = KEYS.iter().copied().filter(|k| !k.ends_with("send_redirects")).collect();
+        s.dropin = Some(render_dropin(&keep, &BTreeMap::new(), true));
+        assert_eq!(s.gaps_in(&keep).len(), 1);
+        assert!(!review(&s).iter().any(|x| x.message.contains("send_redirects")), "{:?}", review(&s));
+        // while all itself differs, its own finding covers the interfaces
+        let mut s = state(&[("net.ipv6.conf.all.accept_redirects", "1")]);
+        s.ifaces = vec![gap("net.ipv6.conf.eth0.accept_redirects", "net.ipv6.conf.all.accept_redirects")];
+        assert!(!review(&s).iter().any(|x| x.message.contains("eth0")), "{:?}", review(&s));
+    }
+
+    #[test]
+    fn test_dropin_patterns_versions_and_boot_findings() {
+        let out = render_dropin(KEYS, &BTreeMap::new(), true);
+        for pattern in
+            ["-net.ipv4.conf.*.accept_redirects = 0", "-net.ipv6.conf.*.accept_redirects = 0", "-net.ipv4.conf.*.send_redirects = 0"]
+        {
+            assert!(out.lines().any(|l| l == pattern), "{} missing in {}", pattern, out);
+        }
+        assert_eq!(out.matches('*').count(), 3, "{}", out);
+        // the file sq writes reads back as its own keys, patterns included, and never as left out
+        let read = parse_sysctl_files(&[(DROPIN_PATH.to_string(), out.clone())]);
+        assert_eq!(read.len(), KEYS.len());
+        assert!(read.values().zip(RECOMMENDED).all(|(st, _)| st.source == DROPIN_PATH));
+        // no pattern support, or one half of a kind left out: no pattern for it
+        assert!(!render_dropin(KEYS, &BTreeMap::new(), false).contains('*'));
+        let keep: Vec<&str> = KEYS.iter().copied().filter(|k| *k != "net.ipv4.conf.default.send_redirects").collect();
+        let out = render_dropin(&keep, &BTreeMap::new(), true);
+        assert!(!out.contains("*.send_redirects") && out.contains("*.accept_redirects"), "{}", out);
+
+        assert_eq!(first_version("sysctl from procps-ng 4.0.2"), Some((4, 0, 2)));
+        assert_eq!(first_version("systemd 252 (252.39-1~deb12u2)"), Some((252, 0, 0)));
+        assert_eq!(first_version("sysctl from procps-ng 3.3.17"), Some((3, 3, 17)));
+        assert!(first_version("sysctl from procps-ng 3.3.16").is_some_and(|v| v < (3, 3, 17)));
+        assert_eq!(first_version("BusyBox multi-call binary"), None);
+
+        // /etc/sysctl.conf that nothing reads at boot
+        let mut s = state(&[]);
+        s.orphan_conf = ["vm.swappiness", "net.ipv4.ip_forward", "fs.file-max", "kernel.sysrq", "vm.overcommit_memory"]
+            .iter()
+            .map(|k| k.to_string())
+            .collect();
+        let f = review(&s);
+        let orphan = f.iter().find(|x| x.message.starts_with("/etc/sysctl.conf has 5 setting(s) that nothing applies at boot")).unwrap();
+        assert_eq!(orphan.level, sys::Level::Warn);
+        assert!(orphan.message.ends_with("vm.swappiness, net.ipv4.ip_forward, fs.file-max, kernel.sysrq, … (+1)"), "{}", orphan.message);
+        assert!(orphan.details[1].contains("sudo mv /etc/sysctl.conf /etc/sysctl.d/99-local.conf"));
+
+        // apport owns suid_dumpable: reported, not as something sq's file could fix
+        let mut s = state(&[("fs.suid_dumpable", "2")]);
+        assert_eq!(review(&s)[0].level, sys::Level::Warn);
+        s.apport = true;
+        let f = review(&s);
+        assert_eq!(f[0].level, sys::Level::Info);
+        assert!(f[0].message.contains("set by apport") && f[0].fix.is_none() && f[0].details[0].contains("systemctl disable --now apport"));
     }
 
     #[test]
@@ -786,7 +1333,7 @@ mod tests {
     fn test_review_excluded_keys_are_info() {
         let mut s = state(&[("kernel.yama.ptrace_scope", "0")]);
         let keep: Vec<&str> = KEYS.iter().copied().filter(|k| *k != "kernel.yama.ptrace_scope").collect();
-        s.dropin = Some(render_dropin(&keep));
+        s.dropin = Some(render_dropin(&keep, &BTreeMap::new(), true));
         let f = review(&s);
         assert_eq!(f[0].level, sys::Level::Info);
         assert!(f[0].message.contains("left out of"));
@@ -796,7 +1343,7 @@ mod tests {
     #[test]
     fn test_review_boot_override() {
         let mut s = state(&[]);
-        s.dropin = Some(render_dropin(KEYS));
+        s.dropin = Some(render_dropin(KEYS, &BTreeMap::new(), true));
         s.sources.insert("fs.suid_dumpable".into(), Setting { value: "2".into(), source: "/usr/lib/sysctl.d/50-coredump.conf".into() });
         let f = review(&s);
         assert!(f.iter().any(|x| x.level == sys::Level::Warn && x.message.contains("50-coredump.conf overrides")), "{:?}", f);
@@ -804,15 +1351,15 @@ mod tests {
 
     #[test]
     fn test_render_dropin_and_excluded_default() {
-        let out = render_dropin(&["kernel.kptr_restrict", "fs.suid_dumpable"]);
+        let out = render_dropin(&["kernel.kptr_restrict", "fs.suid_dumpable"], &BTreeMap::new(), true);
         assert!(out.starts_with("# managed by sq"));
         assert!(out.contains("kernel.kptr_restrict = 1\n") && out.contains("fs.suid_dumpable = 0\n"));
-        assert!(!out.contains("tcp_syncookies"));
+        assert!(!out.contains("tcp_syncookies") && !out.contains('*'), "no per-interface kind, no pattern line");
 
         let mut s = state(&[]);
         assert_eq!(excluded_in_dropin(&s), "-");
         let keep: Vec<&str> = KEYS.iter().copied().filter(|k| *k != "kernel.yama.ptrace_scope").collect();
-        s.dropin = Some(render_dropin(&keep));
+        s.dropin = Some(render_dropin(&keep, &BTreeMap::new(), true));
         assert_eq!(excluded_in_dropin(&s), "kernel.yama.ptrace_scope");
     }
 }

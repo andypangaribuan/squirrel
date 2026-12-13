@@ -29,6 +29,28 @@ pub fn print<T: AsRef<str>>(text: T) {
     println!("{}", text.as_ref().trim_matches('\n'));
 }
 
+/// Extra environment for the children of `exec` / `exec_stdin`, set once by a command group (`sq linux`).
+struct ChildEnv {
+    /// For commands whose output is captured (and usually parsed).
+    captured: Vec<(String, String)>,
+    /// For commands that run attached to the terminal.
+    shown: Vec<(String, String)>,
+}
+
+static CHILD_ENV: OnceLock<ChildEnv> = OnceLock::new();
+
+/// Set the environment added to every later `exec` / `exec_stdin` child: `captured` for commands whose output is
+/// read by sq, `shown` for commands that print to the terminal. The first call wins.
+pub fn set_child_env(captured: Vec<(String, String)>, shown: Vec<(String, String)>) {
+    let _ = CHILD_ENV.set(ChildEnv { captured, shown });
+}
+
+fn apply_child_env(command: &mut Command, show_output: bool) {
+    if let Some(env) = CHILD_ENV.get() {
+        command.envs((if show_output { &env.shown } else { &env.captured }).iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+}
+
 pub fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -650,6 +672,7 @@ pub fn exec_stdin(cmd: &str, stdin_data: &str, check: bool, show_output: bool) -
     let mut command = Command::new("sh");
     command.arg("-c").arg(cmd);
     command.stdin(Stdio::piped());
+    apply_child_env(&mut command, show_output);
 
     if show_output {
         command.stdout(Stdio::inherit());
@@ -789,6 +812,7 @@ pub fn exec_kube_stdin(cmd: &str, stdin_data: &str, cloud_sdk_container: &str, c
 pub fn exec(cmd: &str, check: bool, show_output: bool) -> (bool, String) {
     let mut command = Command::new("sh");
     command.arg("-c").arg(cmd);
+    apply_child_env(&mut command, show_output);
 
     if show_output {
         command.stdout(Stdio::inherit());
