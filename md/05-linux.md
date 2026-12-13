@@ -286,8 +286,29 @@ Recommended set (19 keys):
 `ip_forward` and `rp_filter` are left alone because Docker, Kubernetes, and VPNs depend on them.
 
 - **`show`:** a table of key, current value (from `/proc/sys`, no root needed), recommended value, and the file that sets it. Files are read in boot order: `sysctl.d` from `/etc` → `/run` → `/usr/local/lib` → `/usr/lib` by file name, then `/etc/sysctl.conf`. Globs and the `-key` / `a/b/c` forms are understood.
-- **`review`:** `⚠ key = current → recommended: why` per difference; a key you excluded is `·` instead. `⚠` when a file later in boot order overrides sq's value. Keys missing on this kernel are skipped.
-- **`update [--exclude <keys>|-]`:** prompts for keys to leave out (e.g. `kernel.yama.ptrace_scope` keeps `gdb -p` / `strace -p` working), writes the drop-in with the remaining keys this kernel has, runs `sudo sysctl -p <file>`, then verifies the values are active.
+- **`review`:** `⚠ key = current → recommended: why` per difference, with indented `why:` (the risk) and `breaks:` (side effects) lines, once per kind of key (e.g. the `all` and `default` variants share them), plus `leave it out … if …` when there's a case for skipping it. A key you excluded is `·` instead. `⚠` when a file later in boot order overrides sq's value. Keys missing on this kernel are skipped.
+- **`update [--exclude <keys>|-]`:** lists the differences grouped by kind, each with:
+  - `does`: what the setting does.
+  - `why`: the risk the recommended value removes.
+  - `breaks`: what it can break.
+  - `advice`: `safe to apply` (green), or `apply, unless …: then leave it out` (yellow).
+
+  A `recommendation:` line follows. The `leave out` prompt suggests the keys whose advice has an "unless" (`-` = leave out nothing, apply all). sq then writes the drop-in with the remaining keys this kernel has, runs `sudo sysctl -p <file>`, and verifies the values are active.
+
+  | Setting | Recommended | Why | Can break | Advice |
+  |---|---|---|---|---|
+  | `tcp_syncookies` | 1 | SYN floods fill the half-open connection queue; cookies keep real clients connecting | nothing (cookies only while the queue is full) | safe |
+  | `accept_redirects` (v4/v6, all/default) | 0 | a forged ICMP redirect from the same network reroutes traffic through an attacker | nothing with one gateway (a VPS) | safe |
+  | `send_redirects` (all/default) | 0 | only routers should send them; a compromised host could reroute its neighbours | nothing for Docker / a VPN on the host | skip only on a LAN gateway |
+  | `accept_source_route` (v4/v6, all/default) | 0 | the sender picks the route: steers around firewalls, spoofs trusted addresses | nothing | safe |
+  | `icmp_echo_ignore_broadcasts` | 1 | smurf attacks (spoofed broadcast pings) | nothing; normal pings answered | safe |
+  | `icmp_ignore_bogus_error_responses` | 1 | bogus ICMP errors flood the kernel log | nothing | safe |
+  | `kernel.kptr_restrict` | 1 | kernel addresses defeat KASLR for a kernel exploit from any user | nothing; root tools still see them | safe |
+  | `kernel.dmesg_restrict` | 1 | the kernel log leaks addresses, hardware, firewall logs | `dmesg` needs sudo | safe |
+  | `kernel.yama.ptrace_scope` | 1 | one compromised program can read every process of the same user (SSH agent keys, secrets) and inject code | `gdb -p` / `strace -p` / `py-spy --pid` on running processes need sudo | skip only if you attach to running processes without sudo |
+  | `fs.protected_hardlinks` | 1 | hard links in `/tmp` trick root programs into overwriting files | nothing (systemd default) | safe |
+  | `fs.protected_symlinks` | 1 | `/tmp` symlink races overwrite system files | nothing (systemd default) | safe |
+  | `fs.suid_dumpable` | 0 | core dumps of setuid programs write root's memory to disk | no core dumps of crashed setuid programs | safe |
 
 ---
 

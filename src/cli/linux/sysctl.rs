@@ -66,6 +66,173 @@ const RECOMMENDED: &[(&str, &str, &str)] = &[
     ("fs.suid_dumpable", "0", "no core dumps from setuid programs"),
 ];
 
+/// What a recommended setting does, the risk it removes, what it can break, and when to leave it out.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Explain {
+    pub does: &'static str,
+    pub why: &'static str,
+    pub breaks: &'static str,
+    /// When to leave the key out (`None`: safe to apply on any server).
+    pub skip_if: Option<&'static str>,
+}
+
+static SYNCOOKIES: Explain = Explain {
+    does: "when the queue of half-open TCP connections is full, new connections get a SYN cookie instead of being dropped",
+    why: "a SYN flood (a stream of fake connection attempts) fills that queue; without cookies, real clients can't connect",
+    breaks: "nothing: cookies are only used while the queue is full (already the default on most distributions)",
+    skip_if: None,
+};
+static ACCEPT_REDIRECTS: Explain = Explain {
+    does: "ignore ICMP redirects, messages that tell this server to reach an address through another router \
+           (all = interfaces that exist now, default = ones created later, e.g. by Docker or a VPN)",
+    why: "anyone on the same network can forge a redirect and route this server's traffic through their machine \
+          (man in the middle)",
+    breaks: "nothing on a server with one gateway, like a VPS: redirects only help on a LAN with several routers",
+    skip_if: None,
+};
+static SEND_REDIRECTS: Explain = Explain {
+    does: "this server stops sending ICMP redirects (telling other machines on its network to use another router)",
+    why: "only a router should send them; a compromised server could use them to reroute its neighbours' traffic",
+    breaks: "nothing for Docker containers or a VPN on this server",
+    skip_if: Some("this machine is the router (gateway) of other machines on its LAN"),
+};
+static SOURCE_ROUTE: Explain = Explain {
+    does: "drop packets that carry their own route (the sender picks the routers they pass through)",
+    why: "source routing lets an attacker steer traffic around firewalls or pose as a trusted address",
+    breaks: "nothing: normal traffic never uses source routing (most kernels drop it already)",
+    skip_if: None,
+};
+static ECHO_BROADCASTS: Explain = Explain {
+    does: "don't answer pings sent to a broadcast address (a whole subnet at once)",
+    why: "otherwise the server can be used in a smurf attack: spoofed broadcast pings make every host flood the victim",
+    breaks: "nothing: ordinary pings to this server still get an answer",
+    skip_if: None,
+};
+static BOGUS_ERRORS: Explain = Explain {
+    does: "don't log ICMP error messages that break the standard",
+    why: "a stream of bogus errors would fill the kernel log, and the disk with it",
+    breaks: "nothing",
+    skip_if: None,
+};
+static KPTR_RESTRICT: Explain = Explain {
+    does: "non-root users see kernel memory addresses in /proc (kallsyms, modules, …) as zeros; root still sees them",
+    why: "those addresses are the map a kernel exploit needs: they cancel the kernel's address randomisation (KASLR). \
+          Without this, any user can read them, e.g. a hacked web app",
+    breaks: "nothing on a server: perf and similar tools still see the addresses when run as root",
+    skip_if: None,
+};
+static DMESG_RESTRICT: Explain = Explain {
+    does: "only root can read the kernel log (dmesg)",
+    why: "the kernel log shows kernel addresses, hardware and driver details, and firewall log lines: \
+          useful to an attacker with a normal user shell",
+    breaks: "`dmesg` needs sudo (`journalctl -k` already needs root or the adm / systemd-journal group)",
+    skip_if: None,
+};
+static PTRACE_SCOPE: Explain = Explain {
+    does: "a process may only ptrace (attach to, read and change the memory of) its own child processes; \
+           with 0, it may attach to any process of the same user",
+    why: "with 0, one compromised program (a hacked web app, a malicious package) can read every other process of that \
+          user: SSH agent keys, passwords, decrypted secrets, and inject code into them",
+    breaks: "attaching to a process that is already running (gdb -p, strace -p, py-spy --pid) needs sudo; \
+             starting a program under them (gdb ./app, strace ./app) still works",
+    skip_if: Some("you attach gdb / strace to running processes as a normal user, without sudo"),
+};
+static PROTECTED_HARDLINKS: Explain = Explain {
+    does: "a user can only hard-link files they own or can read and write",
+    why: "in shared directories like /tmp, a hard link to someone else's file can trick a root program into \
+          overwriting or exposing it (a classic privilege escalation)",
+    breaks: "nothing (systemd sets it by default)",
+    skip_if: None,
+};
+static PROTECTED_SYMLINKS: Explain = Explain {
+    does: "in shared sticky directories like /tmp, a symlink is followed only if it belongs to the follower or the \
+           directory owner",
+    why: "an attacker plants a symlink at a predictable /tmp path, so a root process writing there overwrites a system \
+          file instead (e.g. /etc/shadow)",
+    breaks: "nothing (systemd sets it by default)",
+    skip_if: None,
+};
+static SUID_DUMPABLE: Explain = Explain {
+    does: "setuid programs (sudo, passwd, …) that crash write no core dump",
+    why: "their memory holds root's data (password hashes, keys), which a core dump would write to disk",
+    breaks: "a crash of a setuid program leaves no core dump to debug",
+    skip_if: None,
+};
+
+/// The explanation for a recommended key (keys of one kind, e.g. all / default, share it).
+pub fn explain(key: &str) -> &'static Explain {
+    match key.rsplit('.').next().unwrap_or(key) {
+        "tcp_syncookies" => &SYNCOOKIES,
+        "accept_redirects" => &ACCEPT_REDIRECTS,
+        "send_redirects" => &SEND_REDIRECTS,
+        "accept_source_route" => &SOURCE_ROUTE,
+        "icmp_echo_ignore_broadcasts" => &ECHO_BROADCASTS,
+        "icmp_ignore_bogus_error_responses" => &BOGUS_ERRORS,
+        "kptr_restrict" => &KPTR_RESTRICT,
+        "dmesg_restrict" => &DMESG_RESTRICT,
+        "ptrace_scope" => &PTRACE_SCOPE,
+        "protected_hardlinks" => &PROTECTED_HARDLINKS,
+        "protected_symlinks" => &PROTECTED_SYMLINKS,
+        _ => &SUID_DUMPABLE,
+    }
+}
+
+/// `safe to apply`, or `apply, unless …: then leave it out`.
+fn advice(e: &Explain) -> String {
+    match e.skip_if {
+        None => "safe to apply".to_string(),
+        Some(cond) => format!("apply, unless {}: then leave it out", cond),
+    }
+}
+
+/// `label  text` lines, the text wrapped at `width` with a hanging indent.
+fn labelled(label: &str, text: &str, width: usize, paint: &dyn Fn(&str) -> String) -> Vec<String> {
+    let pad = 8;
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > width.saturating_sub(pad) {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    out.push(line);
+    out.iter()
+        .enumerate()
+        .map(
+            |(i, l)| {
+                if i == 0 { format!("{} {}", color::gray(&format!("{:<7}", label)), paint(l)) } else { format!("{:pad$}{}", "", paint(l)) }
+            },
+        )
+        .collect()
+}
+
+/// The `update` listing: differing keys of one kind together, each kind with what / why / breaks / advice.
+pub fn render_differences(differing: &[(&'static str, String, &'static str, &'static str)]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut i = 0;
+    while i < differing.len() {
+        let e = explain(differing[i].0);
+        let group: Vec<_> = differing[i..].iter().take_while(|(k, ..)| std::ptr::eq(explain(k), e)).collect();
+        let width = group.iter().map(|(k, ..)| k.len()).max().unwrap_or(0);
+        lines.push(String::new());
+        for (k, cur, want, _) in &group {
+            lines.push(format!("  {:<width$}  {} → {}", k, color::yellow(cur), color::cyan(want), width = width));
+        }
+        let plain = |t: &str| t.to_string();
+        for (label, text) in [("does", e.does), ("why", e.why), ("breaks", e.breaks)] {
+            lines.extend(labelled(label, text, 96, &plain).into_iter().map(|l| format!("    {}", l)));
+        }
+        let paint = |t: &str| if e.skip_if.is_none() { color::green(t) } else { color::yellow(t) };
+        lines.extend(labelled("advice", &advice(e), 96, &paint).into_iter().map(|l| format!("    {}", l)));
+        i += group.len();
+    }
+    lines
+}
+
 /// Searched in priority order: a file in an earlier dir replaces a same-named file in a later one.
 const SYSCTL_DIRS: &[&str] = &["/etc/sysctl.d", "/run/sysctl.d", "/usr/local/lib/sysctl.d", "/usr/lib/sysctl.d", "/lib/sysctl.d"];
 
@@ -201,13 +368,25 @@ pub fn review(s: &SysctlState) -> Vec<Finding> {
     let supported = s.supported();
     // keys deliberately left out of sq's drop-in (`--exclude`) are reported, but not as a problem
     let ours = s.dropin.as_ref().map(|c| parse_sysctl_files(&[(DROPIN_PATH.to_string(), c.clone())]));
+    let mut explained: Vec<&Explain> = Vec::new();
     for (k, cur, want, why) in &differing {
         let source = s.sources.get(*k).map(|st| format!(", set by {}", st.source)).unwrap_or_default();
         if ours.as_ref().is_some_and(|o| !o.contains_key(*k)) {
             f.push(sys::info(format!("{} = {} (left out of {}; recommended {}: {})", k, cur, DROPIN_PATH, want, why)));
-        } else {
-            f.push(sys::warn(format!("{} = {} → {}: {}{}", k, cur, want, why, source)).with_fix(FIX));
+            continue;
         }
+        // the risk and side effects once per kind (e.g. for all / default)
+        let e = explain(k);
+        let mut details = Vec::new();
+        if !explained.iter().any(|x| std::ptr::eq(*x, e)) {
+            explained.push(e);
+            details.push(color::gray(&format!("why: {}", e.why)));
+            details.push(color::gray(&format!("breaks: {}", e.breaks)));
+            if let Some(cond) = e.skip_if {
+                details.push(color::gray(&format!("leave it out (sq linux sysctl update) if {}", cond)));
+            }
+        }
+        f.push(sys::warn(format!("{} = {} → {}: {}{}", k, cur, want, why, source)).with_details(details).with_fix(FIX));
     }
     if differing.is_empty() {
         f.push(sys::ok(format!("all {} hardening settings match", supported.len())));
@@ -309,17 +488,36 @@ fn run_update(args: &[String]) {
 
     let differing = state.differing();
     println!("{}  {} of {} settings differ from recommended", color::bold_green("sysctl"), differing.len(), state.supported().len());
-    for (k, cur, want, why) in &differing {
-        println!("  {} {} → {}   {}", k, color::yellow(cur), color::cyan(want), color::gray(why));
+    for line in render_differences(&differing) {
+        println!("{}", line);
     }
+    // keys worth a second thought: the ones that can break something
+    let maybe: Vec<&str> = differing.iter().map(|(k, ..)| *k).filter(|k| explain(k).skip_if.is_some()).collect();
+    if !differing.is_empty() {
+        println!();
+        let all = if differing.len() == 1 { "apply it".to_string() } else { format!("apply all {}", differing.len()) };
+        if maybe.is_empty() {
+            println!("{} {}: none of them affects a normal server", color::bold_green("recommendation:"), all);
+        } else {
+            println!(
+                "{} {}; leave one out only if the \"unless\" in its advice is true for this machine",
+                color::bold_green("recommendation:"),
+                all
+            );
+        }
+    }
+    let hint = format!(
+        "{}   ('-' = leave out nothing, apply all)",
+        if maybe.is_empty() { "e.g. kernel.yama.ptrace_scope".to_string() } else { maybe.join(",") }
+    );
 
     let Some(exclude) = sys::resolve_value(
         &opts,
         &PromptSpec {
             flag: "--exclude",
             label: "leave out",
-            about: "settings to skip (comma-separated keys)",
-            hint: "kernel.yama.ptrace_scope (keeps gdb/strace -p working), net.ipv4.conf.all.send_redirects",
+            about: "keys to skip, comma-separated (they keep their current value)",
+            hint: &hint,
             default: excluded_in_dropin(&state),
             kind: ValueKind::Subset(KEYS),
             optional: true,
@@ -389,7 +587,8 @@ usage: sq linux sysctl [show|review|update] [options]
 {actions}
   show      (default) each recommended setting: current value, recommended value, the file that sets it
   review    list settings that differ from the recommended set and files that override sq's at boot
-  update    write {DROPIN_PATH} and apply it with sysctl -p
+  update    explain each difference (what it does, why, what it can break), write {DROPIN_PATH}
+            and apply it with sysctl -p
 
 {update_opts}
   --exclude <keys>   comma-separated keys to leave out, e.g. kernel.yama.ptrace_scope; '-' = none
@@ -459,6 +658,52 @@ mod tests {
         assert!(f[0].message.starts_with("net.ipv4.conf.all.accept_redirects = 1 → 0: ignore ICMP redirects"));
         assert_eq!(f[1].message, format!("{} of {} settings match", KEYS.len() - 2, KEYS.len() - 1));
         assert_eq!(review(&state(&[]))[0].message, format!("all {} hardening settings match", KEYS.len()));
+    }
+
+    #[test]
+    fn test_explanations() {
+        // every key has its own explanation, not the fallback
+        for k in KEYS.iter().filter(|k| **k != "fs.suid_dumpable") {
+            assert!(!std::ptr::eq(explain(k), &SUID_DUMPABLE), "{} has no explanation", k);
+        }
+        assert!(std::ptr::eq(explain("net.ipv4.conf.all.accept_redirects"), explain("net.ipv6.conf.default.accept_redirects")));
+        assert_eq!(advice(explain("kernel.kptr_restrict")), "safe to apply");
+        assert!(advice(explain("kernel.yama.ptrace_scope")).starts_with("apply, unless you attach gdb / strace"));
+
+        let s = state(&[
+            ("net.ipv4.conf.all.accept_redirects", "1"),
+            ("net.ipv4.conf.default.accept_redirects", "1"),
+            ("kernel.kptr_restrict", "0"),
+            ("kernel.yama.ptrace_scope", "0"),
+        ]);
+        // without colors
+        let plain = |t: String| {
+            let mut out = String::new();
+            let mut esc = false;
+            for c in t.chars() {
+                match c {
+                    '\x1b' => esc = true,
+                    'm' if esc => esc = false,
+                    _ if esc => {}
+                    _ => out.push(c),
+                }
+            }
+            out
+        };
+        let out = plain(render_differences(&s.differing()).join("\n"));
+        assert_eq!(out.matches("does").count(), 3, "the two redirect keys share one explanation: {}", out);
+        assert!(out.contains("net.ipv4.conf.default.accept_redirects  1 → 0"), "{}", out);
+        assert!(out.contains("kernel.kptr_restrict  0 → 1"), "{}", out);
+        assert!(out.contains("gdb -p") && out.contains("safe to apply") && out.contains("then leave it out"), "{}", out);
+        assert!(out.lines().all(|l| l.chars().count() <= 100), "wrapped: {}", out);
+
+        // review: the risk once per kind
+        let f = review(&s);
+        assert_eq!(f[0].details.len(), 2);
+        assert!(f[0].details[0].contains("why: anyone on the same network can forge a redirect"));
+        assert!(f[1].details.is_empty(), "already explained for the all key");
+        let ptrace = f.iter().find(|x| x.message.starts_with("kernel.yama.ptrace_scope")).unwrap();
+        assert!(ptrace.details.iter().any(|d| d.contains("leave it out (sq linux sysctl update) if you attach")), "{:?}", ptrace);
     }
 
     #[test]

@@ -1107,7 +1107,9 @@ pub fn resolve_value(opts: &ActionArgs, spec: &PromptSpec) -> Option<String> {
 fn prompt_value(spec: &PromptSpec) -> Option<String> {
     println!();
     println!("{}: {}", color::cyan(spec.label), spec.about);
-    let skip_note = if spec.optional { color::gray("   ('-' = leave unset / skip)") } else { String::new() };
+    // a hint can say what `-` means for its own prompt
+    let skip_note =
+        if spec.optional && !spec.hint.contains("'-' =") { color::gray("   ('-' = leave unset / skip)") } else { String::new() };
     println!("  {} {}{}", color::gray("hint:"), color::yellow(spec.hint), skip_note);
     loop {
         print!("  value [{}]: ", color::yellow(&spec.default));
