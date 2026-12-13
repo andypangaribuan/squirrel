@@ -334,7 +334,59 @@ TLS certificates, TOTP codes, log timestamps, and cron depend on a correct clock
 
 Without swap, a server that runs out of memory has the kernel kill a process at once, often the database. A small swapfile with a low `vm.swappiness` is a safety net: idle pages move out, and a spike slows things down instead of killing a process.
 
-- **`show`:** RAM total and available (`/proc/meminfo`), swap devices (`/proc/swaps`), `vm.swappiness`, OOM kills since boot (`/proc/vmstat` `oom_kill`) and in the last 7 days (kernel journal: `Killed process N (name)`, which includes containers hitting their Docker memory limit), memory pressure (`/proc/pressure/memory`, `some avg300`), and the 5 largest processes by resident memory, summed per name.
+- **`show`:** RAM total and available (`/proc/meminfo`), swap devices (`/proc/swaps`), `vm.swappiness`, OOM kills since boot (`/proc/vmstat` `oom_kill`) with the time of the last one, memory pressure (`/proc/pressure/memory`, `some avg300`), the 5 largest processes by resident memory (summed per name), and a table of the last 10 OOM kills: time, process, pid, memory, why (`server out of memory` / `limit 512.0M hit`), and where, with its state now (`container db · running`, `app.service · failed: sudo systemctl restart app.service`).
+- **OOM kills (`show` and `review`).** `/proc/vmstat` only counts them. The details come from the kernel's own report in the journal for this boot:
+  - **Source:** `journalctl -k -o short-iso --grep 'invoked oom-killer|^oom-kill:|Killed process|^memory: usage|^Total swap = '`, which needs root, or membership in `adm` / `systemd-journal`.
+  - **One kill** is put together from these lines:
+    - `<task> invoked oom-killer` starts a report.
+    - `memory: usage …, limit 32768kB` gives the cgroup's limit.
+    - `Total swap = 0kB` gives the swap the server had then (server-wide OOM only).
+    - `oom-kill:constraint=CONSTRAINT_MEMCG|CONSTRAINT_NONE,…,oom_memcg=<cgroup>,task_memcg=<cgroup>,task=…,pid=…` gives the reason and the cgroups.
+    - `Killed process <pid> (<name>) … anon-rss:…kB, file-rss:…kB, shmem-rss:…kB` closes the report; the memory is the sum of the three.
+  - **Reason:**
+    - `CONSTRAINT_MEMCG` (or `Memory cgroup out of memory:`): a limit was hit, either Docker `--memory` / compose `mem_limit` or systemd `MemoryMax=`.
+    - `CONSTRAINT_NONE`: the whole server ran out of RAM and swap.
+  - **Where (the cgroup):**
+    - `…/docker-<id>.scope` (or `/docker/<id>` with the cgroupfs driver) is a container. `docker inspect` gives its name, compose file / service, and state; or `removed since`.
+    - `…/<unit>.service` is a systemd service, with `systemctl is-active` for its state.
+    - `…/user-<uid>.slice/…` is a login session of that user.
+  - Docker's own `State.OOMKilled` isn't used: it stays `false` when the killed process isn't the container's main process (e.g. a worker under a shell).
+- **`review`:**
+
+  | Check | Result |
+  | :--- | :--- |
+  | Available memory under 10% | `⚠` (`✓ memory: … available` otherwise) |
+  | No swap, RAM up to 8G | `⚠`, fix: `sq linux memory update` (`·` with more RAM) |
+  | Swap more than half used | `⚠` |
+  | `vm.swappiness` (with swap) | `·`, suggesting 10 when it's above 30 |
+  | OOM kills since boot | one finding per process, place and reason (newest first, at most 3; then `· N more …`): `⚠` when the last one was in the last 7 days, `·` before. `✓ no OOM kills since boot` |
+  | OOM kills counted but not in the journal | `⚠` pointing to `sudo dmesg -T` (journal rotated) or `sudo journalctl -k` (no root); `·` for the older part when only some are missing |
+  | Memory pressure | `⚠` from 10% of the last 5 minutes, `·` from 1% |
+
+  Each OOM finding names the kill and explains it in indented lines. For example:
+
+  ```
+  ⚠ OOM kill 2026-12-13 08:18 (8 min ago): tail (pid 8722, using 30.4M) was killed because container e2e-oom hit its memory limit (32.0M)
+      now  exited: docker start e2e-oom
+      fix  raise the limit, e.g. to 64M: docker update --memory 64m --memory-swap 128m e2e-oom
+           or make tail use less memory
+  · OOM kill 2026-12-01 03:12 (12 days ago): the server ran out of memory and the kernel killed java (pid 4321, using 9.8G) in container app (compose: /srv/app/compose.yml, service app)
+      now  running
+      why  RAM was full and there was no swap then (2.0G of swap is on now)
+      fix  cap container app so it can't take the whole server, e.g. at 12G (¾ of RAM): mem_limit: 12g for service app in /srv/app/compose.yml, then docker compose up -d
+           (right away, until the container is recreated: docker update --memory 12g --memory-swap 24g app)
+           or make java use less memory: lower the JVM heap (-Xmx, or -XX:MaxRAMPercentage)
+  ```
+
+  - **`now`:** the container's or service's state, with the command that starts it again when it's down.
+  - **A limit was hit:**
+    - Raise it to twice its size: `docker update --memory <2×> --memory-swap <4×> <name>`, or with compose `mem_limit` in the file plus `docker compose up -d`. A service gets `sudo systemctl set-property <unit> MemoryMax=<2×>`, which persists.
+    - Or make the program use less. Hints for `java` (`-Xmx`), `node` (`--max-old-space-size`), `postgres` (`shared_buffers` / `work_mem` / `max_connections`), `mysqld` / `mariadbd` (`innodb_buffer_pool_size`), `redis-server` (`maxmemory`), `php-fpm*` (`pm.max_children`).
+  - **The server ran out:**
+    - `why` says whether there was swap then (`Total swap`) and now.
+    - With no swap now, the fix is to add it: `sq linux memory update`, also on the `fix:` line.
+    - The OOM killer picks the biggest process, so the advice caps that container or service at ¾ of RAM (same commands as above). Otherwise: find what used the memory and limit it, or add RAM.
+  - Sizes are rounded up to 64M, or to whole gigabytes from 4G (`64m`, `1536m`, `12g`).
 - **`review`:**
 
   | Check | Result |
@@ -490,7 +542,7 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
 
 ## 14. Adding a New Topic
 
-1. Create `src/cli/linux/<topic>.rs` with `run(args)` (routing `show` / `review` / `update` / `clean` via `sys::unknown_action` for the rest), a pure `review(&State) -> Vec<Finding>`, a `render_show(&State)`, and `collect_review() -> Vec<Finding>`. `collect_review` must **never exit**: a topic that doesn't apply returns one `sys::info("… (skipped)")`.
+1. Create `src/cli/linux/<topic>.rs` with `run(args)` (routing `show` / `review` / `update` / `clean` via `sys::unknown_action` for the rest), a pure `review(&State) -> Vec<Finding>`, a `render_show(&State)`, and `collect_review() -> Vec<Finding>`. A `Finding` is a level and a one-line message. `.with_fix(cmd)` adds a command: commands are deduplicated and joined into one `fix:` line, so use it only for a command that is safe to run as is. `.with_details(lines)` adds lines indented under the message, for explanations and commands that need a value chosen first. `collect_review` must **never exit**: a topic that doesn't apply returns one `sys::info("… (skipped)")`.
 2. Register it in `TOPICS` in `src/cli/linux/mod.rs` (name, group, actions, description, review collector, runner).
 3. Reuse the `sys.rs` helpers:
    - Host and privileges: `require_linux`, `find_bin` / `command_exists`, `prepare_root_reads` / `exec_root_noninteractive` / `read_file_maybe_root`, `sudo` / `sudo_validate`, `read_passwd` / `read_group` / `group_members`.
@@ -507,7 +559,7 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
 ## 15. Testing
 
 - **Unit tests (any OS):**
-  - **Parsers:** sshd config (first-value-wins, includes, ports, Match), `sshd -T`, `ss`, `ufw status` / `ufw show added`, shadow / passwd / group / sudoers (`%group`, user lists, `google-sudoers`), sysctl files, `apt-get -s` simulations, `apt-config dump`, `df`, `docker system df` (incl. `-v` unique image sizes) / full `docker inspect` JSON / `iptables -S DOCKER-USER`, the journal `cat-config` / disk usage, sshd / sudo journal lines, `who`, `timedatectl` / `chronyc tracking` / `timesync-status`, `/proc/meminfo` / `swaps` / `vmstat` / `pressure`, OOM kernel lines, and `ps`.
+  - **Parsers:** sshd config (first-value-wins, includes, ports, Match), `sshd -T`, `ss`, `ufw status` / `ufw show added`, shadow / passwd / group / sudoers (`%group`, user lists, `google-sudoers`), sysctl files, `apt-get -s` simulations, `apt-config dump`, `df`, `docker system df` (incl. `-v` unique image sizes) / full `docker inspect` JSON / `iptables -S DOCKER-USER`, the journal `cat-config` / disk usage, sshd / sudo journal lines, `who`, `timedatectl` / `chronyc tracking` / `timesync-status`, `/proc/meminfo` / `swaps` / `vmstat` / `pressure`, OOM kill reports (kernel 6.x lines captured from real container and service OOMs, plus a server-wide one) and cgroup paths, and `ps`.
   - **Review logic:** findings and fixes for every topic.
   - **Guards and planning:** lockout guards, the port plan, ufw command planning, and Debian release support dates.
   - **Output:** drop-in rendering, `daemon.json` merging (log limits, default bind), the swapfile plan and `/etc/fstab` line, value validation (incl. timezones), dates, and the revert backup scripts.

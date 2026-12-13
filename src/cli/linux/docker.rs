@@ -279,8 +279,15 @@ pub fn internal_service(container_port: u16, host_port: u16) -> Option<&'static 
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Container {
+    pub id: String,
     pub name: String,
     pub running: bool,
+    /// `running`, `exited`, `restarting`, …
+    pub status: String,
+    /// `--memory` / compose `mem_limit` in bytes; 0 = no limit.
+    pub memory_limit: u64,
+    /// Restart policy: `no`, `always`, `unless-stopped`, `on-failure`.
+    pub restart: String,
     pub driver: String,
     pub max_size: Option<String>,
     pub path: String,
@@ -313,7 +320,7 @@ impl Container {
     }
 
     /// ` (compose: /srv/app/compose.yml, service db)` or empty.
-    fn compose_hint(&self) -> String {
+    pub fn compose_hint(&self) -> String {
         match &self.compose {
             Some((file, svc)) if !file.is_empty() => format!(" (compose: {}, service {})", file, svc),
             _ => String::new(),
@@ -357,8 +364,12 @@ pub fn parse_inspect(out: &str) -> Vec<Container> {
             let compose_file = text(labels.get("com.docker.compose.project.config_files"));
             let max = text(hc.pointer("/LogConfig/Config/max-size"));
             Container {
+                id: text(c.get("Id")),
                 name: text(c.get("Name")).trim_start_matches('/').to_string(),
                 running: c["State"]["Running"].as_bool().unwrap_or(false),
+                status: text(c.pointer("/State/Status")),
+                memory_limit: hc["Memory"].as_u64().unwrap_or(0),
+                restart: text(hc.pointer("/RestartPolicy/Name")),
                 driver: text(hc.pointer("/LogConfig/Type")),
                 max_size: (!max.is_empty()).then_some(max),
                 path: text(c.get("LogPath")),
@@ -382,6 +393,14 @@ pub fn parse_inspect(out: &str) -> Vec<Container> {
 /// `stat -c '%s %n'` output → size per path.
 fn parse_stat_sizes(out: &str) -> Vec<(String, u64)> {
     out.lines().filter_map(|l| l.split_once(' ').and_then(|(s, p)| Some((p.to_string(), s.parse().ok()?)))).collect()
+}
+
+/// One container by id or name; `None` when it doesn't exist (any more) or docker isn't reachable.
+pub fn inspect_container(id: &str) -> Option<Container> {
+    if !sys::command_exists("docker") {
+        return None;
+    }
+    parse_inspect(&docker_out(&format!("inspect {}", util::shell_single_quote(id)))?).into_iter().next()
 }
 
 fn read_containers() -> Option<Vec<Container>> {
@@ -1248,8 +1267,9 @@ mod tests {
     /// Trimmed `docker inspect` output (Docker 29): a compose postgres on 0.0.0.0 + ::, a caddy on 80/443,
     /// a stopped job, and a portainer with the socket on 127.0.0.1.
     const INSPECT: &str = r#"[
-      {"Name":"/db","State":{"Running":true},"LogPath":"/var/lib/docker/containers/a/a-json.log",
+      {"Id":"6c81e8c2bb0e","Name":"/db","State":{"Running":true,"Status":"running"},"LogPath":"/var/lib/docker/containers/a/a-json.log",
        "HostConfig":{"LogConfig":{"Type":"json-file","Config":{}},"Privileged":false,"NetworkMode":"app_default","PidMode":"",
+         "Memory":536870912,"RestartPolicy":{"Name":"unless-stopped"},
          "CapAdd":null,"PortBindings":{"5432/tcp":[{"HostIp":"","HostPort":"5432"}]}},
        "Mounts":[{"Type":"volume","Source":"/var/lib/docker/volumes/pg/_data"}],
        "Config":{"Labels":{"com.docker.compose.project.config_files":"/srv/app/compose.yml","com.docker.compose.service":"postgres"}},
@@ -1275,6 +1295,11 @@ mod tests {
         assert_eq!(list.len(), 4);
         let (db, caddy, job, portainer) = (&list[0], &list[1], &list[2], &list[3]);
         assert_eq!((db.name.as_str(), db.max_size.as_deref(), db.running), ("db", None, true));
+        assert_eq!(
+            (db.id.as_str(), db.status.as_str(), db.memory_limit, db.restart.as_str()),
+            ("6c81e8c2bb0e", "running", 512 << 20, "unless-stopped")
+        );
+        assert_eq!((caddy.memory_limit, caddy.restart.as_str()), (0, ""));
         assert!(unlimited(db) && !unlimited(caddy) && !unlimited(job));
         assert_eq!(db.ports.len(), 2);
         assert_eq!(db.exposed().len(), 1, "0.0.0.0 and :: are one port");

@@ -1,6 +1,6 @@
 # Squirrel (`sq`)
 
-`sq` (Squirrel) is a fast, single-binary Rust CLI toolkit (`v2.1.25`) for Kubernetes operations, YAML templating & local secret encryption, SSH/GCP tunnel management, Linux host / VPS review & configuration (ssh, firewall, updates, disk, …), formatted Docker output, `fzf` menu selection, and `.taskfile` execution.
+`sq` (Squirrel) is a fast, single-binary Rust CLI toolkit (`v2.1.26`) for Kubernetes operations, YAML templating & local secret encryption, SSH/GCP tunnel management, Linux host / VPS review & configuration (ssh, firewall, updates, disk, …), formatted Docker output, `fzf` menu selection, and `.taskfile` execution.
 
 ## Documentation
 
@@ -44,7 +44,7 @@ sq --version
 | `sq docker` | Formatted `docker ps` (`-c`), `docker images` (`-c`, `-gze`), `docker compose` (`ps`/`-c`), and single-use `docker push` via `sq git account` |
 | `sq git` | Interactive `fzf` git menu: `-z` status, `-d` diff, `-s` save/push, `-p` pull, `-r` reset, `-b` branch, `-l` log, `account` (interactive `ls`/`add`/`edit`/`rm`/`lock`), `clone`, `edit`, `resolve` |
 | `sq kube` | Kubernetes pod viewer, YAML template renderer, `apply`/`diff`/`delete`/`conf`/`secret`, and pod ops |
-| `sq linux` | Review & update a Debian / Ubuntu host or VPS by topic: `sq linux review` (all topics, one summary); security: `ssh` (password/root login, port — auto-reverts unless a fresh login is confirmed), `firewall` (ufw), `users` (review; Google Cloud's `google-sudoers` understood), `logins` (SSH logins, failed attempts, sudo use), `sysctl` (hardening); maintenance: `updates` (security updates, unattended-upgrades, `upgrade`), `time` (clock sync, timezone), `memory` (swap, OOM kills; adds a swapfile), `disk` (usage + cleanup), `journal` (journald limit), `docker` (log limits; ports published past ufw, privileged containers, `--bind local`). Prompted values + hints, `-y`, `--dry-run` |
+| `sq linux` | Review & update a Debian / Ubuntu host or VPS by topic: `sq linux review` (all topics, one summary); security: `ssh` (password/root login, port — auto-reverts unless a fresh login is confirmed), `firewall` (ufw), `users` (review; Google Cloud's `google-sudoers` understood), `logins` (SSH logins, failed attempts, sudo use), `sysctl` (hardening); maintenance: `updates` (security updates, unattended-upgrades, `upgrade`), `time` (clock sync, timezone), `memory` (swap; OOM kills explained: what, where, why, how to fix; adds a swapfile), `disk` (usage + cleanup), `journal` (journald limit), `docker` (log limits; ports published past ufw, privileged containers, `--bind local`). Prompted values + hints, `-y`, `--dry-run` |
 | `sq ls` | Colorized tree-formatted directory & file listing (`--d<N>` depth, `--size` recursive sizes) |
 | `sq prereq` | Checks the third-party CLIs `sq` uses (`--check`: version, path) and installs the ones you pick in a checklist (`--install`): `fzf`/`stern` from GitHub releases and `kubectl` from dl.k8s.io (SHA-256 checked), the rest with `apt-get` / Homebrew |
 | `sq ssh` | Interactive `fzf` SSH host selector grouped by `~/.ssh/config` and `~/.ssh/config.d` |

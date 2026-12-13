@@ -603,7 +603,7 @@ pub fn revert_script_content(name: &str, decided: &str, script: &str) -> String 
     )
 }
 
-fn epoch_now() -> u64 {
+pub fn epoch_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -1441,6 +1441,38 @@ pub fn parse_date_days(s: &str) -> Option<i64> {
     Some(days_from_civil(y, m, d))
 }
 
+/// Unix time of a journal / ISO timestamp: `2026-12-13T09:58:01+0000`, `…+07:00`, `…Z`, `2026-12-13 09:58:01`.
+pub fn parse_iso_epoch(ts: &str) -> Option<i64> {
+    let date = parse_date_days(ts.get(..10)?)?;
+    let num = |r: std::ops::Range<usize>| ts.get(r)?.parse::<i64>().ok();
+    let (h, m, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    let mut rest = &ts[19..];
+    if let Some(r) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(',')) {
+        rest = r.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    let offset = match rest.chars().next() {
+        None | Some('Z') => 0,
+        Some(sign @ ('+' | '-')) => {
+            let digits: String = rest[1..].chars().filter(char::is_ascii_digit).collect();
+            let (oh, om) = (digits.get(..2)?.parse::<i64>().ok()?, digits.get(2..4).unwrap_or("0").parse::<i64>().ok()?);
+            let secs = oh * 3_600 + om * 60;
+            if sign == '-' { -secs } else { secs }
+        }
+        _ => return None,
+    };
+    Some(date * 86_400 + h * 3_600 + m * 60 + s - offset)
+}
+
+/// `35 min ago`, `5 hours ago`, `12 days ago` for a time `secs` seconds back.
+pub fn ago(secs: i64) -> String {
+    match secs.max(0) {
+        s if s < 120 => "just now".to_string(),
+        s if s < 7_200 => format!("{} min ago", s / 60),
+        s if s < 172_800 => format!("{} hours ago", s / 3_600),
+        s => format!("{} days ago", s / 86_400),
+    }
+}
+
 pub fn today_days() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| (d.as_secs() / 86_400) as i64).unwrap_or(0)
 }
@@ -1469,15 +1501,22 @@ pub struct Finding {
     pub level: Level,
     pub message: String,
     pub fix: Option<String>,
+    /// Lines shown indented under the message (what happened, how to fix it).
+    pub details: Vec<String>,
 }
 
 impl Finding {
     pub fn new(level: Level, message: impl Into<String>) -> Self {
-        Self { level, message: message.into(), fix: None }
+        Self { level, message: message.into(), fix: None, details: Vec::new() }
     }
 
     pub fn with_fix(mut self, fix: &str) -> Self {
         self.fix = Some(fix.to_string());
+        self
+    }
+
+    pub fn with_details(mut self, details: Vec<String>) -> Self {
+        self.details = details;
         self
     }
 }
@@ -1515,6 +1554,7 @@ pub fn render_findings(findings: &[Finding]) -> Vec<String> {
         };
         let msg = if f.level == Level::Info { color::gray(&f.message) } else { f.message.clone() };
         lines.push(format!("  {} {}", mark, msg));
+        lines.extend(f.details.iter().map(|d| format!("      {}", d)));
         if let Some(fix) = &f.fix
             && !fixes.contains(&fix.as_str())
         {
@@ -1829,6 +1869,23 @@ mod tests {
             ]
         );
         assert!(parse_pending_units("").is_empty());
+    }
+
+    #[test]
+    fn test_parse_iso_epoch_and_ago() {
+        assert_eq!(parse_iso_epoch("1970-01-01T00:00:00+0000"), Some(0));
+        assert_eq!(parse_iso_epoch("2026-12-13T08:18:43+0000"), Some(days_from_civil(2026, 12, 13) * 86_400 + 8 * 3_600 + 18 * 60 + 43));
+        assert_eq!(parse_iso_epoch("1970-01-01T07:00:00+0700"), Some(0));
+        assert_eq!(parse_iso_epoch("1970-01-01T07:00:00+07:00"), Some(0));
+        assert_eq!(parse_iso_epoch("1970-01-01T00:00:00-0130"), Some(5_400));
+        assert_eq!(parse_iso_epoch("1970-01-01T00:00:01,123456+00:00"), Some(1));
+        assert_eq!(parse_iso_epoch("1970-01-01 00:00:02"), Some(2));
+        assert_eq!(parse_iso_epoch("1970-01-01T00:00:03Z"), Some(3));
+        assert_eq!(parse_iso_epoch("garbage"), None);
+        assert_eq!(
+            (ago(30), ago(600), ago(18_000), ago(12 * 86_400)),
+            ("just now".into(), "10 min ago".into(), "5 hours ago".into(), "12 days ago".into())
+        );
     }
 
     #[test]
