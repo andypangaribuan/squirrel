@@ -10,14 +10,16 @@ Implemented in `src/cli/linux/`. `sq linux` shows, reviews, and updates the conf
 | `firewall.rs` | `firewall`: ufw rules vs. public listening ports |
 | `users.rs` | `users`: accounts, passwords, sudo rights (full or for some commands only; `%group` rules, aliases, Google Cloud's `google-sudoers` and OS Login), groups that give root-level access, SSH keys (review only) |
 | `logins.rs` | `logins`: SSH logins, failed SSH attempts per address, sudo use and refusals, from the journal (review only) |
-| `sysctl.rs` | `sysctl`: kernel / network hardening (drop-in `sysctl.d/90-sq-hardening.conf`) |
+| `sysctl.rs` | `sysctl`: kernel / network hardening (drop-in `sysctl.d/90-sq-hardening.conf`), and whether AppArmor is on |
+| `apparmor.rs` | AppArmor state, shared by `sysctl` (is it on, are profiles loaded?) and `docker` (do containers get it?). Not a topic, read only |
 | `updates.rs` | `updates`: pending & security updates with their version changes and what installing them does, apt / dpkg problems, reboot needed, services still running replaced code, unattended-upgrades, apt cleanup |
 | `updates_release.rs` | `updates release`: release support dates (a built-in table merged with the host's `distro-info-data`) and the briefing for the upgrade to the next release: what changes on this server, what to know first, readiness checks, the steps |
 | `time.rs` | `time`: clock sync (chrony / systemd-timesyncd / ntpsec / ntp / openntpd) and timezone |
 | `memory.rs` | `memory`: RAM, swap, OOM kills, memory pressure; swapfile (with its `/etc/fstab` line) and `vm.swappiness` (drop-in `sysctl.d/90-sq-memory.conf`) |
 | `disk.rs` | `disk`: filesystem & inode usage, space users, guided cleanup |
 | `journal.rs` | `journal`: systemd-journald disk usage, size limit, storage on disk or in RAM, cleanup |
-| `docker.rs` | `docker`: container log limits in `/etc/docker/daemon.json`, log truncation, restart policies, and exposure: ports published past ufw (matched to their compose `ports:` line; `# sq-firewall-exception`), privileged containers, Docker socket mounts, Docker API on TCP, docker group, default bind address |
+| `docker.rs` | `docker`: container log limits in `/etc/docker/daemon.json`, log truncation, restart policies, image age (when each running container's image was built), and exposure: ports published past ufw (matched to their compose `ports:` line; `# sq-firewall-exception`), privileged containers, Docker socket mounts, Docker API on TCP, docker group, default bind address, AppArmor for containers |
+| `services.rs` | `services`: failed units with their reason and last output, services and containers that keep restarting, services enabled at boot that are stopped, scheduled jobs (systemd timers, cron), containers that stopped with an error or fail their health check, services a VPS does not need (review only) |
 
 ---
 
@@ -42,20 +44,21 @@ Options without an action belong to `show`: `sq linux updates --no-sudo` is `sq 
 | security | `firewall` | show · review · update | ufw: default deny incoming, SSH always open, the ports you keep; databases and the like open to everyone, ufw not enabled at boot. Auto-revert. |
 | security | `users` | show · review | Extra UID 0 accounts, empty passwords, root password vs. sshd, no non-root sudo user, NOPASSWD rules, `Defaults !authenticate`, rules for ALL users, groups that give root without sudo (lxd, disk, …). Google Cloud's `google-sudoers` and OS Login rules are not flagged |
 | security | `logins` | show · review | SSH logins per user and address, password logins, failed SSH attempts per address, sudo use and refusals, who is logged in |
-| security | `sysctl` | show · review · update | 19 kernel / network hardening settings (never `ip_forward` / `rp_filter`) |
+| security | `sysctl` | show · review · update | 19 kernel / network hardening settings (never `ip_forward` / `rp_filter`); AppArmor switched off, missing from the kernel, or on without a profile loaded |
 | maintenance | `updates` | show · review · release · update · upgrade · clean | Pending security updates (with `old → new` versions and what installing them does), apt / dpkg problems, stale package lists, reboot needed, services still running replaced code, unattended-upgrades, release support, and the briefing for the upgrade to the next release |
 | maintenance | `time` | show · review · update | Clock sync service and server, synchronized, several services at once, a service not enabled at boot, hardware clock in local time, timezone |
 | maintenance | `memory` | show · review · update | RAM available, swap (and whether it comes back after a reboot), `vm.swappiness`, OOM kills, memory pressure, largest processes; adds a swapfile |
 | maintenance | `disk` | show · review · clean | Filesystem & inode usage, space users (journal, apt cache, unused packages, logs, core dumps, Docker) |
 | maintenance | `journal` | show · review · update · clean | journald disk usage, `SystemMaxUse`, optional `MaxRetentionSec`, a journal kept in RAM (`Storage=persistent`), lines journald skips, vacuum |
-| maintenance | `docker` | show · review · update · clean | json-file log limits (`max-size` / `max-file`), containers still unlimited, truncating big logs, running containers without a restart policy; ports published on all interfaces (they bypass ufw), with the compose line to change or `# sq-firewall-exception` to mark one public on purpose, privileged containers, Docker socket mounts, Docker API on TCP, docker group, default bind (`--bind local`) |
+| maintenance | `docker` | show · review · update · clean | json-file log limits (`max-size` / `max-file`), containers still unlimited, truncating big logs, running containers without a restart policy; ports published on all interfaces (they bypass ufw), with the compose line to change or `# sq-firewall-exception` to mark one public on purpose, privileged containers, Docker socket mounts, Docker API on TCP, docker group, default bind (`--bind local`); running containers whose image was built more than 6 months ago, a newer image that is on the server but not in use; Docker not using AppArmor |
+| maintenance | `services` | show · review | Failed services (with the reason and their last output), services and containers that keep restarting, services enabled at boot that are stopped, timers that are enabled but not running, `logrotate` / `certbot` timers switched off, cron not running, cron jobs that fail, containers that stopped with an error or fail their health check, services a VPS does not need (rpcbind, avahi, cups, …) |
 
-`sq linux review` prints every topic's findings and ends with `summary: 11 topics · 5 ok · 6 need attention (ssh, firewall, …)`. A topic needs attention when it has a `⚠` or `✗`. Topics that don't apply (e.g. Docker not installed) report one `·` line and count as ok. A finding that two topics share (Docker's public ports, reviewed by both `firewall` and `docker`) is printed under the first one only. The later topic shows `· 2 more shown under firewall above` and doesn't count them toward its own attention.
+`sq linux review` prints every topic's findings and ends with `summary: 12 topics · 6 ok · 6 need attention (ssh, firewall, …)`. A topic needs attention when it has a `⚠` or `✗`. Topics that don't apply (e.g. Docker not installed) report one `·` line and count as ok. A finding that two topics share (Docker's public ports, reviewed by both `firewall` and `docker`) is printed under the first one only. The later topic shows `· 2 more shown under firewall above` and doesn't count them toward its own attention.
 
 ### OS Behavior
 
 - **Linux:** Runs normally. Reads `/etc/os-release` and prints a warning (but continues) if the distribution is not Debian-based (`ID=debian` or `debian` in `ID_LIKE`).
-- **Containers** (LXC, Docker, …): detected with `systemd-detect-virt --container`, or without systemd from `container=` in PID 1's environment, `/.dockerenv`, or `/run/.containerenv`. The host owns the kernel, memory and clock there: `memory update` is refused, a missing swap or time sync service is a `·` note instead of a warning, `time update` leaves sync alone, and `sysctl update` explains a failing `kernel.*` / `fs.*` write (leave those keys out with `--exclude`).
+- **Containers** (LXC, Docker, …): detected with `systemd-detect-virt --container`, or without systemd from `container=` in PID 1's environment, `/.dockerenv`, or `/run/.containerenv`. The host owns the kernel, memory and clock there: `memory update` is refused, a missing swap or time sync service is a `·` note instead of a warning, `time update` leaves sync alone, and `sysctl update` explains a failing `kernel.*` / `fs.*` write (leave those keys out with `--exclude`). AppArmor is the host's to set (`·`), and a failed unit that needs a console, kernel modules or disks (`getty@`, `systemd-modules-load`, `fstrim`, …) is a `·` note in `services`.
 - **macOS / other OSes:** `show`, `review`, and `sq linux review` exit with `this command manages a Linux host`. `update` and `clean` accept `--dry-run`, which skips host detection and previews the prompts and the file/commands with default values.
 - **Privileges:** `sq` runs as your normal user and calls `sudo` only for the commands that need it (no prefix when already root).
   - `update` / `clean` run `sudo -v` once before making changes, so the password prompt never appears in the middle of the output.
@@ -422,6 +425,27 @@ Pattern lines need procps ≥ 3.3.17 and systemd ≥ 247 (Debian 11+). On older 
   | `fs.protected_hardlinks` | 1 | hard links in `/tmp` trick root programs into overwriting files | nothing (systemd default) | safe |
   | `fs.protected_symlinks` | 1 | `/tmp` symlink races overwrite system files | nothing (systemd default) | safe |
   | `fs.suid_dumpable` | 0 | core dumps of setuid programs write root's memory to disk | no core dumps of crashed setuid programs | safe |
+
+### AppArmor (read only)
+
+AppArmor is the access control layer of Debian and Ubuntu. A profile lists what one program may read, write and run, and the kernel refuses everything else, for root too: a program that is taken over stays inside its profile. Debian switches it on by default (since Debian 10), and Docker puts every container under its `docker-default` profile when the host has it. Some VPS images ship with it off, and without it nothing says so.
+
+`sysctl` reports it because it is a kernel setting like the others, but **never changes it**: switching it on is a kernel command line change plus a reboot. `show` adds an `AppArmor` row, `review` one finding:
+
+| State | Result |
+| :--- | :--- |
+| On, profiles loaded (`/sys/module/apparmor/parameters/enabled` is `Y`; the profile list `/sys/kernel/security/apparmor/profiles` needs root) | `✓ AppArmor is on: 34 profiles enforced` (`, 2 only log (complain mode)` when some do; `(the profile list needs root)` without root) |
+| On, but no profile is loaded and the `apparmor` package is missing (`apparmor_parser`) | `⚠` with `install it: sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y apparmor`. Docker uses it after its next restart, other programs after a reboot |
+| On, but no profile is loaded and `apparmor.service` is not enabled | `⚠` with `enable it: sudo systemctl enable --now apparmor` |
+| On, but no profile is loaded for another reason | `⚠` with `see why: sudo systemctl status apparmor` |
+| On, but every profile is in complain mode | `⚠` nothing is blocked (`sudo aa-enforce <profile>`, package `apparmor-utils`) |
+| Off on the kernel command line: `apparmor=0`, a `security=` that names another module, or an `lsm=` list without it (`/proc/cmdline`) | `⚠ AppArmor is switched off on the kernel command line (apparmor=0): no program and no container is confined`, with the step: remove the word from the line that starts with `GRUB_CMDLINE_LINUX` in `/etc/default/grub` (or a file under `/etc/default/grub.d/`), then `sudo update-grub && sudo reboot` |
+| In the kernel, but off without such a word | `⚠ AppArmor is off in this kernel`, with the step: add `apparmor=1 security=apparmor` to that line, then `sudo update-grub && sudo reboot` |
+| The kernel was built without it (a provider's or a custom kernel) | `⚠ this kernel was built without AppArmor`: Debian's own kernel (`linux-image-…`) has it |
+| SELinux is used instead (`/sys/fs/selinux/enforce` exists) | `·` |
+| Container guest (LXC, Docker, …) | `· AppArmor: lxc container, the host's kernel and profiles decide (not checked)` |
+
+These findings carry no `fix:` line. The topic's own fix is `sq linux sysctl update`, and a command chained to it (`sq linux sysctl update && sudo apt-get install …`) would mix two unrelated decisions, so each finding names its command in its details. Whether Docker actually uses AppArmor is checked by `sq linux docker`.
 
 ---
 
@@ -849,6 +873,8 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
 - **`show`:**
   - Logs: service state, `daemon.json` path (or defaults), log driver, `max-size`, `max-file`, and per container: driver, max-size, and log size.
   - Exposure: the default bind (daemon.json `"ip"` for `docker run`, `default-network-opts` for compose networks; unset = all interfaces), the Docker API (unix socket, or its TCP addresses), docker group members, the number of `DOCKER-USER` rules, a table of published ports per running container (`host → container/proto`, addresses, reachable by `everyone` / `this host` / `this address`, with the service for database ports), and host access (privileged, `cap_add`, Docker socket, host network / PID). With `"iptables": false` the column reads `whom the host firewall lets in`.
+  - Images: a table of every container's image and when it was built (`2025-04-16 (20 months ago)`), yellow from 6 months on for a running container. `a newer one is on this server` marks a container whose image name now points to a newer build than the one it runs; `stopped` marks a container that isn't running. Build dates come from `docker image ls --no-trunc --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.CreatedAt}}'`, matched to the container by image id.
+  - `AppArmor` (among the exposure rows): `containers are confined (profile docker-default)`, or `not used by Docker, although the kernel has it on`, from the `SecurityOptions` of `docker info`. No row when the kernel has no AppArmor: `sq linux sysctl` reports that.
   - Container details come from `docker inspect` (full JSON). The docker CLI is used directly when you're in the docker group, otherwise via `sudo -n`.
 - **`review`:**
   - Log driver and limits:
@@ -860,6 +886,21 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
   - `⚠` running containers **without a restart policy**: they stay stopped after a reboot or a Docker restart (an update of the Docker package restarts it). The details give both ways: `restart: unless-stopped` in the compose service plus `docker compose up -d`, or `sudo docker update --restart unless-stopped <name>`. `·` for the policy `on-failure`, which only comes back after an error exit.
   - `⚠` container logs over 1G in total (fix: `sq linux docker clean`), otherwise `·` with the largest log.
   - `·` log sizes sq couldn't read: either `need root` (no sudo without a password prompt), or `log size unknown (file missing?)` with the container names. An unreadable log never counts as 0 B, so the review doesn't report a false all-clear.
+  - Image age (running containers only). An image is never updated in place: the software inside, and the system underneath it, is as old as its build. `apt` updates on the host don't reach it.
+    - `⚠ 3 running container(s) use an image built more than 6 months ago: the software inside has had no fixes since`. One line per image (not per container: the image is what gets updated), the oldest first, with the containers that use it and the ports they publish to everyone:
+
+      ```text
+      ⚠ 3 running container(s) use an image built more than 6 months ago: the software inside has had no fixes since
+          acme/old:3 · built 2023-09-01 (3.3 years ago) · used by legacy
+          nginx:1.27-alpine · built 2025-04-16 (20 months ago) · used by web, web2 · published port 8080
+          update: docker compose pull && docker compose up -d in the project's folder (docker run: pull the image, then create the container again)
+          a tag with a full version (name:1.2.3) never changes: move to a newer tag. No newer build at all can mean the image is no longer maintained
+      ```
+
+    - `✓ the images of the 2 running container(s) are less than 6 months old (oldest: postgres:17, 3 months)` otherwise.
+    - `·` `image age not known (built without a date, or the image is gone)`: reproducible builds stamp their images with 1970 or 1980, so a build date before 2013 (Docker didn't exist) is no age.
+    - `⚠ a newer image is already on this server, but the containers still run the old one: nginx:1.27-alpine (web2)`. The image was pulled or built again, but a container keeps the image it was created with, also after a restart: `docker compose up -d` creates it again. Found when the container's image name (`nginx` → `nginx:latest`, `docker.io/library/redis:7` → `redis:7`) now belongs to another, newer image. Names that can never move (an image id, a name pinned by digest) are left out.
+    - The fix is a line of advice, not a `fix:` command: pulling and recreating containers is a decision per project.
   - Exposure (running containers only; a stopped container exposes nothing):
     - One finding per container that publishes ports on all interfaces (`0.0.0.0` / `::`), e.g. `⚠ container alist publishes 5244/tcp to everyone (Docker's ports aren't filtered by ufw)`. Indented lines say where each port is set and what to do (see [Keeping a port private, or public on purpose](#keeping-a-docker-port-private-or-public-on-purpose)).
       - `✗` when one of its ports is a database or internal service: postgres 5432, mysql 3306, redis 6379, mongodb 27017, elasticsearch 9200, rabbitmq, kafka, etcd, nfs 2049, rpcbind 111, the Docker API 2375, … The container port is checked first, so `15432:5432` is still postgres. It's `⚠` instead when the `DOCKER-USER` chain has rules, which sq can't evaluate (a `·` line then says how many).
@@ -875,6 +916,9 @@ Docker's default `json-file` driver keeps every log line forever, which is a cla
     - `·` host network (its ports follow the host firewall), host PID namespace.
     - `✗` Docker API on TCP without TLS (daemon.json `hosts` with `tcp://…`, or a `dockerd` TCP listener); `⚠` with `tlsverify`; `·` on loopback.
     - `·` docker group members (root without a password); `⚠` members who aren't sudo users, fix: `sudo gpasswd -d <user> docker`. When sudoers can't be read (`--no-sudo`), nobody is known to lack sudo: the members are named, not flagged.
+    - AppArmor (only on a host whose kernel has it on; see [AppArmor](#apparmor-read-only)):
+      - `⚠ Docker runs its containers without AppArmor, although this kernel has it on: a container that is taken over is held back by less`. Docker looks for AppArmor once, when it starts, and needs `apparmor_parser` (package `apparmor`) for it. The details give the command (`sudo systemctl restart docker`, after installing the package when it is missing) and what a restart does to the running containers.
+      - `·` `AppArmor is switched off for: <names> (security_opt apparmor=unconfined)`: only the syscall filter and the dropped capabilities hold these containers back. Privileged containers are unconfined anyway and are named as privileged.
 - **`update [--max-size <size>] [--max-file 1-100] [--bind all|local] [--restart yes|no]`:**
   1. Merges `log-opts.max-size` (written lowercase, e.g. `10m`) and `max-file` (as strings, as dockerd requires) into `daemon.json`. Other keys are kept and the previous file is saved as `daemon.json.sq-bak`.
      - `--bind local` sets `"ip": "127.0.0.1"`, which covers the default bridge (`docker run`). On Docker 24+ it also sets `default-network-opts.bridge` → `com.docker.network.bridge.host_binding_ipv4: "127.0.0.1"`, the default for bridge networks created afterwards, which is what compose projects use. Older daemons refuse to start with that key, so sq leaves it out there and says that compose isn't covered. `all` removes both (Docker's default: every interface). Default: the current setting.
@@ -925,9 +969,151 @@ Publishing a port on all interfaces (`- 5244:5244`, `-p 5244:5244`) opens it to 
 - The compose file is scanned line by line, not parsed as YAML, because a YAML parser drops the comments. The scanner finds `services:` → the service → `ports:`, then the block-list entries (with long-syntax continuation lines) or a flow list. It understands `[ip:]host:container[/proto]`, IPv6 `[::]:…`, ranges, and `${VAR:-default}`. A port is matched by host port and protocol (ranges included), or by container port when the entry has no host port. When no entry matches (the file moved, a variable without a default, an override file sq can't read), the details name the compose file and service and give the generic `"127.0.0.1:<port>:<port>"` form.
 - Ports 80 and 443 stay a `·` note without the marker: a public reverse proxy is the usual case.
 
-## 14. Adding a New Topic
+---
 
-1. Create `src/cli/linux/<topic>.rs` with `run(args)` (routing `show` / `review` / `update` / `clean`, options without an action to `show`, and `sys::unknown_action` for the rest), a pure `review(&State) -> Vec<Finding>`, a `render_show(&State)`, and `collect_review() -> Vec<Finding>`. A `Finding` is a level and a one-line message. `.with_fix(cmd)` adds a command: commands are deduplicated and joined into one `fix:` line, so use it only for a command that is safe to run as is. `.with_details(lines)` adds lines indented under the message, for explanations and commands that need a value chosen first. `collect_review` must **never exit**: a topic that doesn't apply returns one `sys::info("… (skipped)")`.
+## 14. Topic: `services` (review only)
+
+A server breaks quietly: a service crashes at night, a scheduled job stops running, a container restarts in a loop, and nothing says so until something else fails because of it. This topic puts what systemd, cron and Docker already know in one place. It changes nothing: `show` and `review` only.
+
+**Each finding names its own command** in its details (the one that shows the log, starts the unit again, or switches it off). There is no `fix:` line here: starting one timer and switching off another service are separate decisions, and a chained line would run them all.
+
+**How it is read:**
+
+- **Units:** `systemctl is-system-running`, `systemctl list-units --state=failed --all`, and `systemctl show --all '*.service' -p Id,ActiveState,SubState,UnitFileState,Type,Result,ExecMainStatus,NRestarts,…` (the same for timers). `--all` matters: a glob alone only expands to units that are active, failed or busy, so a service that is enabled but stopped would never be seen. Units that aren't loaded (`LoadState=not-found`) are dropped.
+- **Time:** `systemctl show` prints timestamps in the caller's time zone (`Sun 2026-12-13 08:18:01 UTC`). sq reads "now" from `date` the same way and compares the two as wall-clock seconds, so no time zone table is needed.
+- **A failed service's last output:** `journalctl -u <unit> -n 40 -o short-iso` for the first 5 failed services (as root, else as your user). systemd's own lines (`Failed with result 'exit-code'`) are left out, and so is everything older than 15 minutes before the failure: lines of an earlier run would explain the wrong failure. Repeated lines are folded, the last 2 are shown, and terminal escape sequences and control characters are removed.
+- **cron:** see [cron jobs that fail](#cron-jobs-that-fail) below.
+- **Containers:** `docker ps -aq` plus `docker inspect` (state, exit code, OOM kill, restart count, health check), only while `docker.service` is active. Asking a stopped Docker would start it through `docker.socket`.
+- **Listening ports:** the same `ss` reading as `sq linux firewall`.
+- Without systemd (most Docker containers): `· systemd does not run here (docker container): services are not checked`.
+
+### `sq linux services` / `show`
+
+Rows: system state (`running`, `degraded (1 failed unit(s))`, …), services (`27 running · 1 failed · 2 restarted by systemd`), timers, cron (`running · 3 entries in /etc/crontab and /etc/cron.d, 1 user crontab(s) · failed jobs are not logged`), containers. Then four tables:
+
+- **Failed units:** unit, since, why.
+- **Services** that run or are starting: state, since, automatic restarts, description.
+- **Timers:** the unit each one starts, last run, next run, and a note (`failed`, `enabled, not running`, `off here (a condition of the unit)`).
+- **Containers:** state (`running`, `restarting`, `exited (7)`), since, restarts, health check.
+
+### `sq linux services review`
+
+**Failed units.** `✓ no failed units: 27 services are running` when there are none. Otherwise one finding per failed unit (8 at most, then `· … and N more failed units: systemctl --failed`):
+
+```text
+✗ nginx.service failed 20 hours ago: it ended with an error (exit code 1), also after 5 automatic restarts
+    A high performance web server and a reverse proxy server
+    last output: nginx: [emerg] bind() to 0.0.0.0:80 failed (98: Address already in use)
+    the log: sudo journalctl -u nginx.service -n 30 --no-pager
+    after fixing the cause: sudo systemctl restart nginx.service
+```
+
+- **The reason** comes from the `Result` systemd recorded: an exit code, a signal (`it was killed (SIGKILL)`), a crash (`core-dump`), `oom-kill` (`it was killed for lack of memory (sq linux memory)`), a timeout, the watchdog, `start-limit-hit` (`systemd restarted it 5 times in a short time, then gave up`), `resources`, `protocol`.
+- **A job of a timer** says so: `backup.service, the job of backup.timer, failed …`, with `run it again: sudo systemctl start backup.service`.
+- **A socket or path that failed with its service** (`docker.socket` after `docker.service` failed too often) is not listed on its own: the service's finding says `docker.socket, which starts it on demand, is marked as failed with it`.
+- **How serious** depends on the unit:
+
+  | Unit | Level |
+  | :--- | :--- |
+  | Any service sq doesn't know, and the ones a server needs: `ssh`, `cron`, `docker`, `containerd`, `ufw`, `apparmor`, `logrotate`, `certbot`, `apt-daily`, `apt-daily-upgrade`, `unattended-upgrades`, `systemd-resolved`, `systemd-timesyncd`, `chrony`, `systemd-journald`, `networking`, `systemd-networkd`, `fail2ban` | `✗`, with what the server misses (`rotates the log files under /var/log: while it fails, they grow without limit`) |
+  | Rarely matters for a server: the `*-wait-online` units, `man-db`, `systemd-tmpfiles-clean`, `dpkg-db-backup`, `fwupd-refresh`, Ubuntu's `motd-news` / `apt-news` / `esm-cache` | `⚠` |
+  | Needs a console, kernel modules or disks: `getty@`, `serial-getty@`, `console-getty`, `systemd-modules-load`, `systemd-binfmt`, `smartmontools`, `fstrim`, `e2scrub_*` | `⚠` on a machine of its own, `·` inside a container (`expected inside a container, which has no console, kernel modules or disks of its own`) |
+
+- `·` `a unit stays marked as failed until it starts again; to clear the mark of one you no longer need: sudo systemctl reset-failed <unit>`.
+- **System state:** `✗ the system is in rescue or emergency mode` (`maintenance`), and `⚠ the system has not finished starting 40 min after boot: a start job hangs` (`starting` more than 15 minutes after boot, with `systemctl list-jobs`).
+
+**Restart loops.** systemd counts the automatic restarts of a service (`NRestarts`, for units with `Restart=`):
+
+| Case | Result |
+| :--- | :--- |
+| Down right now, between two attempts (`activating`) | `✗ app.service keeps crashing: systemd restarted it 233 time(s) and it is down again` (`⚠` below 3 restarts) |
+| Up, 3 or more restarts, the last one less than an hour ago | `⚠ app.service keeps restarting: systemd restarted it 4 times, the last time 5 min ago` |
+| Up, restarted earlier | `· restarted by systemd after they stopped: app (2×, last 2026-12-13 08:18)` |
+
+Console login prompts (`getty@…`) are left out: systemd starts a new one after every logout, by design.
+
+**Enabled, but stopped.** `⚠ nginx.service is enabled but stopped since 2026-12-13 08:18 (20 hours ago): it was stopped by hand, or ended without an error`, with `start it: sudo systemctl start nginx.service` and `no longer needed: sudo systemctl disable nginx.service`. It applies to a service that is enabled at boot, is meant to keep running (`Type=` simple, exec, notify, forking, dbus), ran since boot, and is stopped without an error. Left out: services a socket, path or timer starts on demand (stopped is their normal state), console prompts, and services that never started because a condition of their unit doesn't hold. A daemon that ended within 60 seconds of starting did so on purpose (irqbalance on a single CPU): `· enabled, but ended on their own right after starting (without an error): irqbalance`.
+
+**Scheduled jobs (systemd timers).**
+
+| Check | Result |
+| :--- | :--- |
+| An enabled timer that is not running. `enabled` only means "start at boot": a timer enabled without `--now`, or stopped by hand, waits for the next reboot | `⚠ backup.timer is enabled but not running: backup.service does not run before the next reboot`, with `start it: sudo systemctl start backup.timer`. Several such timers share one finding and one command |
+| `logrotate.timer` disabled or masked | `⚠ logrotate.timer is switched off (disabled): the log files under /var/log are no longer rotated: they grow without limit`, with `sudo systemctl enable --now logrotate.timer` |
+| `certbot.timer` disabled or masked while certificates exist (`/etc/letsencrypt/renewal/*.conf`) | `⚠` the HTTPS certificates are no longer renewed: they run out |
+| A job (`Type=oneshot`) that has been running for more than a day | `⚠ backup.service has been running for 3 days: a job like this normally ends (it may hang)`, with the log and `sudo systemctl stop …` |
+| A timer kept off by a condition of its unit (`fstrim.timer` in a container) | not reported |
+| Nothing of the above | `✓ 5 timers wait for their next run (next: logrotate in 5 hours)` |
+
+#### cron jobs that fail
+
+**Debian's cron does not record a job that fails.** With its default options it logs that a job started, and nothing about how it ended. What the job printed is mailed to its user when a mail server is installed, and thrown away otherwise. So a backup script can fail every night without a trace.
+
+cron logs failures when its `-L` option includes 4. `/etc/default/cron` documents it:
+
+```bash
+# /etc/default/cron
+# 5 = 1 (log the start of each job, the default) + 4 (log the jobs that end with an error)
+EXTRA_OPTS="-L 5"
+```
+
+then `sudo systemctl restart cron`. From then on the journal holds, for every failed run:
+
+```text
+… CRON[1712]: (root) CMD (/usr/local/bin/backup.sh)
+… CRON[1704]: (CRON) error (grandchild #1712 failed with exit status 3)
+```
+
+sq reads cron's own lines (`journalctl -t CRON SYSLOG_FACILITY=9`, since the running cron was started, so runs an earlier cron logged without the option don't look fine) and pairs each error with its job: the error names the job's process id after `grandchild #`, which is the id in brackets on the job's `CMD` line.
+
+| Case | Result |
+| :--- | :--- |
+| cron is not installed | nothing |
+| cron is installed but not running | `⚠ cron is installed but not running: its jobs do not run (3 entries in /etc/crontab and /etc/cron.d, 1 user crontab(s))`, with `sudo systemctl enable --now cron`. `·` when it is disabled and no user has a crontab: switched off on purpose |
+| Failures are logged, no job failed | `✓ cron runs (…): no job failed on its last run`. The answer says how far back it reaches when that is short: `no job failed since cron was started 3 hours ago` while cron runs for less than a day, and `(cron's log was read from 2026-12-10 03:00 on)` when cron wrote more than the 20,000 lines sq reads (a job every minute writes about 1,500 a day) |
+| Failures are logged, a job's last run failed | `⚠ a cron job of root failed on its last 3 runs (the latest 2026-12-13 03:00, exit status 1): /usr/local/bin/backup.sh`, 5 jobs at most. A job that failed earlier and ran fine since is not reported. `exit status 137` reads `exit status 137, killed by SIGKILL` (the shell reports a signal as 128 + its number) |
+| Failures are logged, but the journal needs root | `· cron runs (…); whether its jobs fail is in the journal, which needs root` |
+| Failures are not logged (the default) | `✓ cron runs (…)`. When there are jobs of your own (a user crontab, or a file no package owns in `/etc/cron.d` or `/etc/cron.{hourly,daily,weekly,monthly}`), also `· cron does not record whether a job fails (its default): your own jobs (2 crontab file(s)) can fail unnoticed`, with the `EXTRA_OPTS` line above |
+
+- **Not a failure:** exit status 1 of a job that begins with a test (`test -x /usr/bin/certbot -a \! -d /run/systemd/system && …`, `[ … ]`, `command -v …`). Several of Debian's own jobs are written that way and end with 1 whenever the test says no.
+- The option comes from the running daemon's command line (`/proc/<pid>/cmdline`), or from `EXTRA_OPTS` in `/etc/default/cron`. It needs both 1 and 4: with `-L 4` alone cron logs that a job failed, but not which job the process id was, so sq makes no claim and says `cron logs that a job failed, but not which job it was (-L 4)`.
+- A process id is used again after a while: an error is paired with the latest job that started under that id, never with a job that had it earlier. cronie (`cronie.service`, `crond.service`) counts as cron, but has no such option: only "runs" / "does not run" is reported there.
+- To keep what a job prints, end its line with `>> /var/log/NAME.log 2>&1`.
+
+**Containers** (when Docker is installed):
+
+| Case | Result |
+| :--- | :--- |
+| `restarting` | `✗ container app keeps crashing: Docker restarted it 12 time(s), exit code 1`, with `the log: sudo docker logs --tail 30 app` |
+| Running, 3 or more restarts, the last start less than an hour ago | `⚠ container app keeps restarting: Docker restarted it 4 times, the last time 5 min ago` |
+| Running, restarted earlier | `· restarted by Docker after they stopped: app (2×)` |
+| Running, health check `unhealthy` | `⚠ container app runs, but its health check fails: the app inside does not answer the way it should`, with `docker inspect --format '{{json .State.Health}}' app` |
+| Stopped with an error in the last 7 days: killed for lack of memory, or an exit code other than 0, 137 and 143 (those are what `docker stop` and a shutdown leave behind) | `⚠ container job stopped with an error 2 hours ago: exit code 7; it has no restart policy, so it stays down`, with the log, `docker start`, and `docker rm` |
+| Stopped with an error longer ago | `· stopped with an error more than 7 days ago: …`: leftovers, not news |
+| Paused | `·` with `docker unpause` |
+| `docker.service` enabled, but stopped | `⚠ docker.service is enabled but stopped since …: no container runs` |
+| None of the above | `✓ 4 container(s) running, none crashing or unhealthy` (`· no container is running (4 stopped)`) |
+
+Exit codes are explained where they have a meaning: 125 (Docker could not start it), 126 / 127 (the command cannot be run / was not found), 134 (SIGABRT), 137 (SIGKILL), 139 (SIGSEGV), 143 (SIGTERM). Findings are sorted worst first.
+
+**Services a VPS does not need.** Only while they run:
+
+| Service | Why | Left out when |
+| :--- | :--- | :--- |
+| `exim4` | the mail server Debian installs by default, set up for mail inside this server only: nothing here can send mail to the outside through it | it is configured to send mail (`dc_eximconfig_configtype` is not `local`) |
+| `rpcbind` | the port mapper for NFS file shares; it is misused to amplify attack traffic | NFS is in use: a mount, an `/etc/fstab` line, or a running NFS server |
+| `avahi-daemon` | announces this machine on the local network (zeroconf): made for desktops and home networks | |
+| `cups` | the printing service: a server has no printer | |
+| `ModemManager` | manages mobile broadband modems: a server has none | |
+
+- `⚠ rpcbind listens for other machines (port 111): …` when the service listens on an address other machines can reach (a socket systemd holds for it counts by its port), with `switch it off: sudo systemctl disable --now rpcbind.service rpcbind.socket`. The command names every unit of it that runs or is enabled, including the socket that would start it again.
+- `·` otherwise (`exim4 runs: …`, always: it listens on this server only), with `if nothing here uses it, switch it off: …`.
+
+---
+
+## 15. Adding a New Topic
+
+1. Create `src/cli/linux/<topic>.rs` with `run(args)` (routing `show` / `review` / `update` / `clean`, options without an action to `show`, and `sys::unknown_action` for the rest), a pure `review(&State) -> Vec<Finding>`, a `render_show(&State)`, and `collect_review() -> Vec<Finding>`. A `Finding` is a level and a one-line message. `.with_fix(cmd)` adds a command: commands are deduplicated and joined into one `fix:` line, so use it only for a command that is safe to run as is. `.with_details(lines)` adds lines indented under the message, for explanations and commands that need a value chosen first. A command that is a decision of its own (start this unit, switch off that service) goes into the details too, as in `services` and the AppArmor findings: a chained `fix:` line would run unrelated changes together. `collect_review` must **never exit**: a topic that doesn't apply returns one `sys::info("… (skipped)")`.
 2. Register it in `TOPICS` in `src/cli/linux/mod.rs` (name, group, actions, description, review collector, runner).
 3. Reuse the `sys.rs` helpers:
    - Host and privileges: `require_linux`, `container_guest`, `find_bin` / `command_exists`, `prepare_root_reads` / `exec_root_noninteractive` / `read_file_maybe_root`, `sudo` / `sudo_validate`, `read_passwd` / `read_group` / `group_members`.
@@ -941,11 +1127,12 @@ Publishing a port on all interfaces (`- 5244:5244`, `-p 5244:5244`) opens it to 
 
 ---
 
-## 15. Testing
+## 16. Testing
 
 - **Unit tests (any OS):**
-  - **Parsers:** sshd config (first-value-wins, includes, ports, Match blocks, trailing comments, values read before sq's drop-in), `sshd -T`, `sshd -V`, `ss`, `ufw status` / `ufw show added`, `iptables -S INPUT`, shadow / passwd / group / sudoers (`%group`, user lists, aliases, `Defaults !authenticate`, rules for some commands, `google-sudoers`, OS Login), sysctl files (boot order, patterns, interface gaps), `apt-get -s` simulations with versions and origins, `apt-cache policy` sources, `apt-config dump`, `dpkg-query` states, processes that still map replaced files, distro-info CSV files, `df`, `docker system df` (incl. `-v` unique image sizes) / full `docker inspect` JSON / `iptables -S DOCKER-USER` / compose `ports:` entries (short & long syntax, flow lists, IPv6, ranges, `${VAR:-default}`, the `# sq-firewall-exception` marker), the journal `cat-config` / disk usage and the values journald skips, sshd / sudo journal lines, `who`, `timedatectl` / `chronyc tracking` / `timesync-status` / `systemctl list-unit-files`, `/proc/meminfo` / `swaps` / `vmstat` / `pressure`, OOM kill reports (kernel 6.x lines captured from real container and service OOMs, plus a server-wide one) and cgroup paths, `systemctl show` of a unit (incl. one that no longer exists), container detection, and `ps`.
+  - **Parsers:** sshd config (first-value-wins, includes, ports, Match blocks, trailing comments, values read before sq's drop-in), `sshd -T`, `sshd -V`, `ss`, `ufw status` / `ufw show added`, `iptables -S INPUT`, shadow / passwd / group / sudoers (`%group`, user lists, aliases, `Defaults !authenticate`, rules for some commands, `google-sudoers`, OS Login), sysctl files (boot order, patterns, interface gaps), `apt-get -s` simulations with versions and origins, `apt-cache policy` sources, `apt-config dump`, `dpkg-query` states, processes that still map replaced files, distro-info CSV files, `df`, `docker system df` (incl. `-v` unique image sizes) / full `docker inspect` JSON / `iptables -S DOCKER-USER` / compose `ports:` entries (short & long syntax, flow lists, IPv6, ranges, `${VAR:-default}`, the `# sq-firewall-exception` marker), the journal `cat-config` / disk usage and the values journald skips, sshd / sudo journal lines, `who`, `timedatectl` / `chronyc tracking` / `timesync-status` / `systemctl list-unit-files`, `/proc/meminfo` / `swaps` / `vmstat` / `pressure`, OOM kill reports (kernel 6.x lines captured from real container and service OOMs, plus a server-wide one) and cgroup paths, `systemctl show` of a unit (incl. one that no longer exists), `systemctl show` blocks of services and timers (timestamps, time spans, restarts, triggers), cron's journal lines (captured from a real Debian 12 cron with `-L 5`) and its `-L` option, `dpkg-query -S` for cron files, NFS mounts, the exim4 configuration type, full `docker inspect` state (exit code, OOM kill, restarts, health check, AppArmor profile), `docker image ls` dates and image names, the `SecurityOptions` of `docker info`, the AppArmor profile list and kernel command line, container detection, and `ps`.
   - **Review logic:** findings and fixes for every topic.
   - **Guards and planning:** lockout guards, the port plan, ufw command planning and the per-port questions, the upgrade preview (version changes and what the upgrade does), release support dates and their merge with distro-info data, the release briefing (advice, version rows, notes per host, readiness checks, steps), and the time sync plan.
   - **Output:** drop-in rendering, `daemon.json` merging (log limits, default bind for `docker run` and compose networks), the swapfile plan and the `/etc/fstab` append script, the atomic root write script, value validation (incl. timezones), dates, and the revert backup scripts.
+- **Not testable in a container:** the AppArmor "on" states need a kernel with AppArmor (a Docker Desktop VM has none), so they are covered by unit tests only.
 - **On a real host:** build with `./.taskfile release-linux` (x86_64 and aarch64 musl, or pass `x86_64` / `aarch64`), copy `.releases/sq-linux-<arch>` to the server, and run `sq linux review`. For a local end-to-end check on an Apple Silicon Mac, compile in a `rust:1-bookworm` container and run the binary in a disposable Debian container booted with systemd (`--privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock`, `CMD /lib/systemd/systemd`, plus `openssh-server` and `iproute2`). Note that a privileged container shares the Docker VM's kernel: global `kernel.*` / `fs.*` / `vm.*` sysctls written there change the VM itself (exclude them, and don't run a real `memory update`), and `swapon` would switch swap on for the whole VM.

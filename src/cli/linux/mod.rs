@@ -12,12 +12,14 @@
 //! Each topic exposes `show` / `review` and, where it makes sense, `update` / `clean` (+ `upgrade` and the
 //! read-only `release` briefing for updates), and contributes its findings to the all-topics `sq linux review`.
 
+mod apparmor;
 mod disk;
 mod docker;
 mod firewall;
 mod journal;
 mod logins;
 mod memory;
+mod services;
 mod ssh;
 mod sys;
 mod sysctl;
@@ -75,7 +77,7 @@ const TOPICS: &[Topic] = &[
         name: "sysctl",
         group: "security",
         actions: "show review update",
-        about: "kernel & network hardening settings",
+        about: "kernel & network hardening settings; AppArmor state",
         review: sysctl::collect_review,
         run: sysctl::run,
     },
@@ -123,9 +125,17 @@ const TOPICS: &[Topic] = &[
         name: "docker",
         group: "maintenance",
         actions: "show review update clean",
-        about: "container log limits & cleanup; published ports past ufw, privileged, socket",
+        about: "container log limits & cleanup; published ports past ufw, privileged, socket; image age",
         review: docker::collect_review,
         run: docker::run,
+    },
+    Topic {
+        name: "services",
+        group: "maintenance",
+        actions: "show review",
+        about: "failed & restarting services, scheduled jobs (timers, cron), containers (review only)",
+        review: services::collect_review,
+        run: services::run,
     },
 ];
 
@@ -274,6 +284,7 @@ usage: sq linux review [topic ...] [--no-sudo]
   sq linux updates upgrade --dry-run
   sq linux updates release
   sq linux docker review
+  sq linux services review
   sq linux memory update --swap 2G
   sq linux disk clean
 
@@ -322,7 +333,10 @@ mod tests {
     #[test]
     fn test_topics_registry() {
         let names: Vec<&str> = TOPICS.iter().map(|t| t.name).collect();
-        assert_eq!(names, vec!["ssh", "firewall", "users", "logins", "sysctl", "updates", "time", "memory", "disk", "journal", "docker"]);
+        assert_eq!(
+            names,
+            vec!["ssh", "firewall", "users", "logins", "sysctl", "updates", "time", "memory", "disk", "journal", "docker", "services"]
+        );
         assert!(TOPICS.iter().all(|t| t.group == "security" || t.group == "maintenance"));
         assert!(TOPICS.iter().all(|t| t.actions.starts_with("show review")));
         // every action the help lists for a topic is one its runner knows (updates: the release briefing too)

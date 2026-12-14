@@ -7,8 +7,8 @@
  * All Rights Reserved.
  */
 
-//! `sq linux docker` — container log size limits (`/etc/docker/daemon.json` log-opts), log cleanup, and what
-//! containers expose.
+//! `sq linux docker` — container log size limits (`/etc/docker/daemon.json` log-opts), log cleanup, how old the
+//! images are, and what containers expose.
 //!
 //! Docker's default `json-file` log driver keeps every line forever, a classic way to fill a VPS disk.
 //! `update` merges `max-size` / `max-file` into daemon.json (other keys are kept). The limits only apply to
@@ -25,7 +25,15 @@
 //! Each public port is matched to its entry in the compose file (`com.docker.compose.project.config_files`), so the
 //! warning shows the line to change. A port that is public on purpose ends that line with `# sq-firewall-exception`
 //! (or, for `docker run`, has the label `sq-firewall-exception=<port>`): it is then listed as a note, not a warning.
+//!
+//! Images: `sq linux updates` patches Debian, but a container keeps the image it was created with. Review lists the
+//! running containers whose image was built more than 6 months ago (no fixes since, for the software in it and for
+//! the system underneath), and the ones that still run an old image although a newer one (pulled or built) is here.
+//!
+//! AppArmor: when the host has it, Docker puts every container under its `docker-default` profile. Review says when
+//! Docker doesn't use it although the kernel has it on, and which containers switched it off for themselves.
 
+use super::apparmor;
 use super::firewall;
 use super::sys::{self, Finding, PromptSpec, ValueKind};
 use super::users;
@@ -369,6 +377,27 @@ pub struct Container {
     pub exception_label: Option<String>,
     /// The service's `ports:` entries in its compose file(s) (read for containers with public ports).
     pub compose_ports: Vec<ComposePort>,
+    /// `Config.Image`: the image as it was named when the container was created (`postgres:16`, `ghcr.io/x/app:1.2`).
+    pub image: String,
+    /// `Image`: the id of the image the container runs (`sha256:…`).
+    pub image_id: String,
+    /// When that image was built (Unix time); `None`: not known (built without a date, or the image list is closed).
+    pub image_built: Option<i64>,
+    /// A newer image holds the same name by now, pulled or built (its build time): the container still runs the old one.
+    pub image_newer: Option<i64>,
+    /// `RestartCount`: restarts by the restart policy since the container was last started by hand.
+    pub restart_count: u64,
+    /// `State.ExitCode` of the last run.
+    pub exit_code: i64,
+    /// The kernel killed it for lack of memory.
+    pub oom_killed: bool,
+    /// `State.StartedAt` / `State.FinishedAt` as Unix time (`None`: never).
+    pub started: Option<i64>,
+    pub finished: Option<i64>,
+    /// `State.Health.Status`: `healthy`, `unhealthy`, `starting`; empty without a health check.
+    pub health: String,
+    /// `AppArmorProfile`: `docker-default`, a profile of your own, `unconfined`; empty when Docker doesn't use AppArmor.
+    pub apparmor: String,
 }
 
 impl Container {
@@ -807,9 +836,25 @@ pub fn parse_inspect(out: &str) -> Vec<Container> {
                 compose: (!compose_file.is_empty()).then(|| (compose_file, text(labels.get("com.docker.compose.service")))),
                 exception_label: labels.get(EXCEPTION).and_then(Value::as_str).map(String::from),
                 compose_ports: Vec::new(),
+                image: text(c.pointer("/Config/Image")),
+                image_id: text(c.get("Image")),
+                image_built: None,
+                image_newer: None,
+                restart_count: c["RestartCount"].as_u64().unwrap_or(0),
+                exit_code: c["State"]["ExitCode"].as_i64().unwrap_or(0),
+                oom_killed: c["State"]["OOMKilled"].as_bool().unwrap_or(false),
+                started: docker_time(&text(c.pointer("/State/StartedAt"))),
+                finished: docker_time(&text(c.pointer("/State/FinishedAt"))),
+                health: text(c.pointer("/State/Health/Status")),
+                apparmor: text(c.get("AppArmorProfile")),
             }
         })
         .collect()
+}
+
+/// `2026-12-13T13:11:16.090933806Z` → Unix time; Docker writes `0001-01-01T00:00:00Z` for "never".
+pub fn docker_time(ts: &str) -> Option<i64> {
+    sys::parse_iso_epoch(ts).filter(|t| *t > 0)
 }
 
 /// `stat -c '%s %n'` output → size per path.
@@ -825,14 +870,19 @@ pub fn inspect_container(id: &str) -> Option<Container> {
     parse_inspect(&docker_out(&format!("inspect {}", util::shell_single_quote(id)))?).into_iter().next()
 }
 
-/// Every container (`docker inspect`), with the compose `ports:` entries of the running ones that publish ports.
-pub fn inspect_containers() -> Option<Vec<Container>> {
+/// Every container with its state (`docker ps -aq`, then `docker inspect`); `None` when Docker can't be asked.
+pub fn list_containers() -> Option<Vec<Container>> {
     let ids = docker_out("ps -aq")?;
     let ids: Vec<&str> = ids.split_whitespace().collect();
     if ids.is_empty() {
         return Some(Vec::new());
     }
-    let mut list = parse_inspect(&docker_out(&format!("inspect {}", ids.join(" ")))?);
+    Some(parse_inspect(&docker_out(&format!("inspect {}", ids.join(" ")))?))
+}
+
+/// Every container (`docker inspect`), with the compose `ports:` entries of the running ones that publish ports.
+pub fn inspect_containers() -> Option<Vec<Container>> {
+    let mut list = list_containers()?;
     for c in list.iter_mut().filter(|c| c.running && !c.ports.is_empty()) {
         let Some((files, service)) = c.compose.clone() else {
             continue;
@@ -844,6 +894,88 @@ pub fn inspect_containers() -> Option<Vec<Container>> {
         }
     }
     Some(list)
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Images: how old is the software a container runs?
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// One row of `docker image ls`: an image under one of its names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    pub id: String,
+    /// `repository:tag` as Docker shows it (`nginx:1.27`, `ghcr.io/x/app:latest`); `<none>:<none>` without a name.
+    pub name: String,
+    /// When it was built (Unix time); `None` for an image built without a date.
+    pub built: Option<i64>,
+}
+
+const IMAGE_LS: &str = "image ls --no-trunc --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.CreatedAt}}'";
+/// 2013-01-01: Docker did not exist before. Reproducible builds stamp their images with 1970 or 1980, which is no age.
+const FIRST_BUILD: i64 = 1_356_998_400;
+/// From this age on an image has missed months of fixes, for the software in it and for the system underneath.
+pub const IMAGE_OLD_DAYS: i64 = 180;
+
+/// `2025-04-16 14:50:31 +0000 UTC` (`docker image ls`, in the time zone of the caller) → Unix time.
+pub fn image_time(created: &str) -> Option<i64> {
+    let mut words = created.split_whitespace();
+    let (date, time, offset) = (words.next()?, words.next()?, words.next().unwrap_or("+0000"));
+    sys::parse_iso_epoch(&format!("{}T{}{}", date, time, offset)).filter(|t| *t >= FIRST_BUILD)
+}
+
+/// `sha256:96868d…<TAB>nginx<TAB>1.27-alpine<TAB>2025-04-16 14:50:31 +0000 UTC`, one line per image name.
+pub fn parse_images(out: &str) -> Vec<Image> {
+    out.lines()
+        .filter_map(|l| {
+            let mut cols = l.split('\t');
+            let (id, repo, tag, created) = (cols.next()?, cols.next()?, cols.next()?, cols.next()?);
+            Some(Image { id: id.trim().to_string(), name: format!("{}:{}", repo, tag), built: image_time(created) })
+        })
+        .collect()
+}
+
+/// The name `docker image ls` shows for the image a container was created from: `nginx` → `nginx:latest`,
+/// `docker.io/library/redis:7` → `redis:7`. `None` when that name can never point to a newer image: an image id, or a
+/// name pinned by digest.
+pub fn image_ref(image: &str) -> Option<String> {
+    let is_id = image.starts_with("sha256:") || (image.len() >= 12 && image.chars().all(|c| c.is_ascii_hexdigit()));
+    if image.is_empty() || image.contains('@') || is_id {
+        return None;
+    }
+    let hub = image.strip_prefix("docker.io/").or_else(|| image.strip_prefix("index.docker.io/")).unwrap_or(image);
+    let short = hub.strip_prefix("library/").unwrap_or(hub);
+    let tagged = short.rsplit('/').next().unwrap_or(short).contains(':');
+    Some(if tagged { short.to_string() } else { format!("{}:latest", short) })
+}
+
+/// Give each container the build time of its image, and the newer image that waits under the same name.
+pub fn apply_images(containers: &mut [Container], images: &[Image]) {
+    for c in containers.iter_mut() {
+        c.image_built = images.iter().find(|i| i.id == c.image_id).and_then(|i| i.built);
+        c.image_newer = image_ref(&c.image)
+            .and_then(|name| images.iter().find(|i| i.name == name))
+            .filter(|i| i.id != c.image_id)
+            .and_then(|i| i.built)
+            .filter(|built| c.image_built.is_some_and(|mine| *built > mine));
+    }
+}
+
+/// `45 days`, `7 months`, `2.4 years`.
+pub fn age_label(days: i64) -> String {
+    match days {
+        d if d < 1 => "less than a day".to_string(),
+        1 => "1 day".to_string(),
+        d if d < 60 => format!("{} days", d),
+        d if d < 730 => format!("{} months", d / 30),
+        d => format!("{:.1} years", d as f64 / 365.25),
+    }
+}
+
+/// An image name that fits a table: the end (`…/project/app:1.2`) says more than the registry in front.
+fn short_image(image: &str) -> String {
+    const MAX: usize = 46;
+    let count = image.chars().count();
+    if count <= MAX { image.to_string() } else { format!("…{}", image.chars().skip(count - MAX + 1).collect::<String>()) }
 }
 
 /// What a restart of the Docker daemon does to the containers running now.
@@ -925,8 +1057,17 @@ pub fn parse_daemon_info(out: &str) -> Option<((u32, u32), bool)> {
     Some((version, words.next() == Some("true")))
 }
 
+const INFO_FORMAT: &str = "info --format '{{.ServerVersion}} {{.LiveRestoreEnabled}} {{json .SecurityOptions}}'";
+
 pub fn daemon_info() -> Option<((u32, u32), bool)> {
-    docker_out("info --format '{{.ServerVersion}} {{.LiveRestoreEnabled}}'").and_then(|o| parse_daemon_info(&o))
+    docker_out(INFO_FORMAT).and_then(|o| parse_daemon_info(&o))
+}
+
+/// The security options that follow the two daemon facts, as JSON (`["name=apparmor","name=seccomp,profile=builtin"]`):
+/// does Docker confine its containers with AppArmor? `None` when the daemon didn't say.
+pub fn daemon_apparmor(out: &str) -> Option<bool> {
+    let options = out.trim().splitn(3, char::is_whitespace).nth(2).map(str::trim).filter(|o| o.starts_with('['))?;
+    Some(options.contains("\"name=apparmor\""))
 }
 
 /// `None` when Docker isn't installed or its daemon can't be asked.
@@ -1099,6 +1240,15 @@ pub struct DockerState {
     pub pending_restart: bool,
     /// The daemon writes no firewall rules (`"iptables": false`): published ports pass through the host firewall.
     pub iptables_off: bool,
+    /// Unix time of this run: image ages are counted from it (0: not set, no ages).
+    pub now: i64,
+    /// Docker confines its containers with AppArmor (`name=apparmor` among the daemon's security options);
+    /// `None`: the daemon can't be asked.
+    pub apparmor: Option<bool>,
+    /// AppArmor is on in the kernel and the kernel is this system's own (not a container guest).
+    pub host_apparmor: bool,
+    /// `apparmor_parser` is installed: Docker loads its profile with it.
+    pub apparmor_parser: bool,
 }
 
 impl DockerState {
@@ -1171,13 +1321,25 @@ pub fn load_state() -> DockerState {
         None => s.daemon_json_error = Some(UNREADABLE.to_string()),
     }
     s.containers = if s.running { read_containers() } else { None };
+    s.now = sys::epoch_now() as i64;
+    if let Some(list) = s.containers.as_mut()
+        && !list.is_empty()
+        && let Some(out) = docker_out(IMAGE_LS)
+    {
+        apply_images(list, &parse_images(&out));
+    }
     if s.running {
-        if let Some((version, live)) = daemon_info() {
-            s.version = Some(version);
-            s.live_restore = live;
+        if let Some(out) = docker_out(INFO_FORMAT) {
+            if let Some((version, live)) = parse_daemon_info(&out) {
+                s.version = Some(version);
+                s.live_restore = live;
+            }
+            s.apparmor = daemon_apparmor(&out);
         }
         s.pending_restart = s.daemon_json.is_some() && config_newer_than_daemon();
     }
+    s.host_apparmor = apparmor::kernel_enabled() && sys::container_guest().is_none();
+    s.apparmor_parser = sys::command_exists("apparmor_parser");
     s.root_reads = sys::root_reads_available();
     s.docker_group = sys::group_members("docker");
     if !s.docker_group.is_empty() {
@@ -1305,6 +1467,7 @@ pub fn review(s: &DockerState) -> Vec<Finding> {
                 );
                 if total > 1024 * 1024 * 1024 { f.push(sys::warn(msg).with_fix(FIX_CLEAN)) } else { f.push(sys::info(msg)) }
             }
+            f.extend(review_images(list, s.now));
         }
         None if s.running => f.push(sys::info("container details need root or the docker group (run without --no-sudo)")),
         None => f.push(sys::info("docker service is not running")),
@@ -1315,6 +1478,96 @@ pub fn review(s: &DockerState) -> Vec<Finding> {
         for x in f.iter_mut().filter(|x| x.fix.as_deref() == Some(FIX_UPDATE)) {
             x.fix = Some(FIX_BIND.to_string());
         }
+    }
+    f
+}
+
+/// How old is the software the running containers use? `now` is the Unix time of this run (0: no ages).
+pub fn review_images(list: &[Container], now: i64) -> Vec<Finding> {
+    let mut f = Vec::new();
+    let running: Vec<&Container> = list.iter().filter(|c| c.running).collect();
+    if running.is_empty() || now <= 0 {
+        return f;
+    }
+    // per image, not per container: the image is what gets updated, however many containers run it
+    struct Used<'a> {
+        image: &'a str,
+        built: i64,
+        days: i64,
+        by: Vec<&'a Container>,
+    }
+    let mut used: Vec<Used> = Vec::new();
+    for c in &running {
+        let Some(built) = c.image_built else {
+            continue;
+        };
+        match used.iter_mut().find(|u| u.image == c.image && u.built == built) {
+            Some(u) => u.by.push(c),
+            None => used.push(Used { image: &c.image, built, days: (now - built).max(0) / 86_400, by: vec![c] }),
+        }
+    }
+    used.sort_by_key(|u| std::cmp::Reverse(u.days));
+    let old: Vec<&Used> = used.iter().filter(|u| u.days >= IMAGE_OLD_DAYS).collect();
+    if !old.is_empty() {
+        let mut details: Vec<String> = old
+            .iter()
+            .map(|u| {
+                let public: Vec<&PortBinding> = u.by.iter().flat_map(|c| c.exposed()).collect();
+                let published = if public.is_empty() { String::new() } else { format!(" · published port {}", port_list(&public)) };
+                format!(
+                    "{} · built {} ({} ago) · used by {}{}",
+                    u.image,
+                    sys::format_date(u.built.div_euclid(86_400)),
+                    age_label(u.days),
+                    u.by.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "),
+                    published
+                )
+            })
+            .collect();
+        details.push(color::gray(
+            "update: docker compose pull && docker compose up -d in the project's folder (docker run: pull the image, then create \
+             the container again)",
+        ));
+        details.push(color::gray(
+            "a tag with a full version (name:1.2.3) never changes: move to a newer tag. No newer build at all can mean the image is \
+             no longer maintained",
+        ));
+        f.push(
+            sys::warn(format!(
+                "{} running container(s) use an image built more than 6 months ago: the software inside has had no fixes since",
+                old.iter().map(|u| u.by.len()).sum::<usize>()
+            ))
+            .with_details(details),
+        );
+    } else if let Some(oldest) = used.first() {
+        f.push(sys::ok(format!(
+            "the images of the {} running container(s) are less than 6 months old (oldest: {}, {})",
+            used.iter().map(|u| u.by.len()).sum::<usize>(),
+            oldest.image,
+            age_label(oldest.days)
+        )));
+    }
+    let undated: Vec<&str> = running.iter().filter(|c| c.image_built.is_none() && !c.image.is_empty()).map(|c| c.name.as_str()).collect();
+    if !undated.is_empty() {
+        f.push(sys::info(format!("image age not known (built without a date, or the image is gone): {}", undated.join(", "))));
+    }
+    // pulled or built again, but the container was only restarted: it keeps the image it was created with
+    let mut waiting: Vec<(&str, Vec<&str>)> = Vec::new();
+    for c in running.iter().filter(|c| c.image_newer.is_some()) {
+        match waiting.iter_mut().find(|(image, _)| *image == c.image) {
+            Some((_, names)) => names.push(&c.name),
+            None => waiting.push((&c.image, vec![&c.name])),
+        }
+    }
+    if !waiting.is_empty() {
+        let list: Vec<String> = waiting.iter().map(|(image, names)| format!("{} ({})", image, names.join(", "))).collect();
+        f.push(
+            sys::warn(format!("a newer image is already on this server, but the containers still run the old one: {}", list.join("; ")))
+                .with_details(vec![color::gray(
+                    "a container keeps the image it was created with, also after a restart: docker compose up -d creates it again \
+                     (docker run: remove the container and run it again)",
+                )]),
+        );
     }
     f
 }
@@ -1587,6 +1840,33 @@ fn review_exposure(s: &DockerState, f: &mut Vec<Finding>) {
         if !host_pid.is_empty() {
             f.push(sys::info(format!("host PID namespace (sees every process on the host): {}", host_pid.join(", "))));
         }
+        // a privileged container is unconfined anyway, and is named above
+        let unconfined = names(&|c| c.apparmor == "unconfined" && !c.privileged);
+        if s.apparmor == Some(true) && !unconfined.is_empty() {
+            f.push(sys::info(format!(
+                "AppArmor is switched off for: {} (security_opt apparmor=unconfined): only the syscall filter and the dropped \
+                 capabilities hold these containers back",
+                unconfined.join(", ")
+            )));
+        }
+    }
+    if s.host_apparmor && s.apparmor == Some(false) {
+        let how = if s.apparmor_parser {
+            "Docker looks for AppArmor when it starts: sudo systemctl restart docker".to_string()
+        } else {
+            format!("Docker needs the apparmor package for it: {}, then sudo systemctl restart docker", sys::apt_install_cmd(&["apparmor"]))
+        };
+        let mut details = vec![color::gray(&how)];
+        if let Some(facts) = s.restart_facts() {
+            details.push(color::gray(&format!("a restart: {}", facts.effect())));
+        }
+        f.push(
+            sys::warn(
+                "Docker runs its containers without AppArmor, although this kernel has it on: a container that is taken over is \
+                 held back by less",
+            )
+            .with_details(details),
+        );
     }
     match (bind.bridge, bind.networks) {
         (true, true) => f.push(sys::ok(format!(
@@ -1692,8 +1972,38 @@ pub fn render_show(s: &DockerState) -> String {
             .collect();
         lines.extend(sys::table(&["container", "driver", "max-size", "log size"], &rows));
     }
+    lines.extend(render_images(s));
     lines.extend(render_exposure(s));
     lines.join("\n")
+}
+
+/// Each container's image and when it was built: yellow from 6 months on for a running container.
+fn render_images(s: &DockerState) -> Vec<String> {
+    let Some(list) = s.containers.as_ref().filter(|l| l.iter().any(|c| !c.image.is_empty())) else {
+        return Vec::new();
+    };
+    let rows: Vec<Vec<String>> = list
+        .iter()
+        .map(|c| {
+            let built = match c.image_built {
+                Some(built) if s.now > 0 => {
+                    let days = (s.now - built).max(0) / 86_400;
+                    let text = format!("{} ({} ago)", sys::format_date(built.div_euclid(86_400)), age_label(days));
+                    if c.running && days >= IMAGE_OLD_DAYS { color::yellow(&text) } else { text }
+                }
+                _ => color::gray("?"),
+            };
+            let note = match (c.image_newer.is_some(), c.running) {
+                (true, true) => color::yellow("a newer one is on this server"),
+                (_, false) => color::gray("stopped"),
+                _ => String::new(),
+            };
+            vec![c.name.clone(), short_image(&c.image), built, note]
+        })
+        .collect();
+    let mut lines = vec![String::new()];
+    lines.extend(sys::table(&["container", "image", "built", ""], &rows));
+    lines
 }
 
 fn render_exposure(s: &DockerState) -> Vec<String> {
@@ -1727,6 +2037,12 @@ fn render_exposure(s: &DockerState) -> Vec<String> {
     ));
     if !s.docker_group.is_empty() {
         lines.push(sys::row("docker group", format!("{} {}", s.docker_group.join(", "), color::gray("(root without a password)"))));
+    }
+    // without AppArmor in the kernel there is nothing to say here: sq linux sysctl reports that
+    match (s.apparmor, s.host_apparmor) {
+        (Some(true), _) => lines.push(sys::row("AppArmor", color::green("containers are confined (profile docker-default)"))),
+        (Some(false), true) => lines.push(sys::row("AppArmor", color::yellow("not used by Docker, although the kernel has it on"))),
+        _ => {}
     }
     if let Some(n) = s.docker_user_rules {
         lines.push(sys::row("DOCKER-USER", if n == 0 { color::gray("no rules") } else { format!("{} rule(s)", n) }));
@@ -2354,17 +2670,21 @@ pub fn print_help() {
     let examples = color::bold_green("examples:");
     util::print(format!(
         r#"
-info : container log size limits (daemon.json log-opts), log cleanup, and what containers expose
+info : container log size limits (daemon.json log-opts), log cleanup, image age, and what containers expose
 usage: sq linux docker [show|review|update|clean] [options]
 
 {actions}
-  show      (default) log driver, max-size / max-file, each container's log limit and size; published
-            ports and who can reach them, default bind, Docker API, docker group, host access
+  show      (default) log driver, max-size / max-file, each container's log limit and size; each
+            container's image and when it was built; published ports and who can reach them, default
+            bind, Docker API, docker group, AppArmor, host access
   review    logs: unlimited json-file logs, containers created before the limit, big log totals;
             running containers without a restart policy (they stay down after a reboot); a daemon.json
             changed after Docker started;
+            images: running containers whose image was built more than 6 months ago (no fixes since),
+            a newer image that is on this server (pulled or built) but not in use;
             exposure: ports published on all interfaces (they bypass ufw; databases fail), privileged
-            containers, mounted Docker sockets, host network / PID, Docker API on TCP, docker group
+            containers, mounted Docker sockets, host network / PID, Docker API on TCP, docker group,
+            Docker not using AppArmor although the kernel has it, containers that switched it off
   update    merge log-opts max-size / max-file and the default bind into {DAEMON_JSON} (other keys
             are kept, a copy goes to daemon.json.sq-bak), validate with dockerd --validate, optionally
             restart docker
@@ -3053,6 +3373,197 @@ volumes:
         // no rights to read it is not a failure of the server
         bad.daemon_json_error = Some(UNREADABLE.into());
         assert_eq!(review(&bad)[0].level, sys::Level::Info);
+    }
+
+    #[test]
+    fn test_inspect_state_and_image_fields() {
+        // `docker inspect` (Docker 20.10): the state of the last run, the image, the AppArmor profile
+        let list = parse_inspect(
+            r#"[{"Id":"aa11","Name":"/web","RestartCount":3,"Image":"sha256:96868d","AppArmorProfile":"docker-default",
+              "State":{"Status":"exited","Running":false,"OOMKilled":true,"ExitCode":137,"StartedAt":"2026-12-13T13:11:16.090933806Z",
+                "FinishedAt":"2026-12-13T13:11:18.229848849Z","Health":{"Status":"unhealthy"}},
+              "Config":{"Image":"nginx:1.27-alpine","Labels":{}},"HostConfig":{}},
+             {"Name":"/new","Image":"sha256:1f","State":{"Status":"created","StartedAt":"0001-01-01T00:00:00Z","FinishedAt":"0001-01-01T00:00:00Z"},
+              "Config":{"Image":"app"},"HostConfig":{}}]"#,
+        );
+        let web = &list[0];
+        assert_eq!(
+            (web.image.as_str(), web.image_id.as_str(), web.apparmor.as_str()),
+            ("nginx:1.27-alpine", "sha256:96868d", "docker-default")
+        );
+        assert_eq!((web.restart_count, web.exit_code, web.oom_killed, web.health.as_str()), (3, 137, true, "unhealthy"));
+        assert_eq!(web.started, sys::parse_iso_epoch("2026-12-13T13:11:16Z"));
+        assert_eq!(web.finished.zip(web.started).map(|(end, start)| end - start), Some(2));
+        // never started: Docker writes the year 1. No health check, no AppArmor: empty
+        let new = &list[1];
+        assert_eq!((new.started, new.finished, new.health.as_str(), new.apparmor.as_str()), (None, None, "", ""));
+        assert_eq!((new.restart_count, new.exit_code, new.oom_killed), (0, 0, false));
+        assert_eq!((docker_time("0001-01-01T00:00:00Z"), docker_time(""), docker_time("garbage")), (None, None, None));
+    }
+
+    /// `docker image ls --no-trunc --format '{{.ID}}\t{{.Repository}}\t{{.Tag}}\t{{.CreatedAt}}'`
+    const IMAGES: &str = "sha256:new\tnginx\t1.27-alpine\t2026-11-20 08:00:00 +0000 UTC\n\
+                          sha256:old\t<none>\t<none>\t2025-04-16 14:50:31 +0000 UTC\n\
+                          sha256:app\tghcr.io/acme/app\t2.3\t2026-10-01 10:00:00 +0700 WIB\n\
+                          sha256:nodate\tscratchy\tlatest\t1970-01-01 00:00:00 +0000 UTC\n\
+                          broken line\n";
+
+    #[test]
+    fn test_images() {
+        let images = parse_images(IMAGES);
+        assert_eq!(images.len(), 4);
+        assert_eq!((images[0].id.as_str(), images[0].name.as_str()), ("sha256:new", "nginx:1.27-alpine"));
+        assert_eq!(images[0].built, sys::parse_iso_epoch("2026-11-20T08:00:00Z"));
+        assert_eq!(images[2].built, sys::parse_iso_epoch("2026-10-01T03:00:00Z"), "the offset is read");
+        assert_eq!(images[3].built, None, "the year 1970 is what a build without a date looks like");
+        assert_eq!((image_time("0001-01-01 00:00:00 +0000 UTC"), image_time(""), image_time("yesterday")), (None, None, None));
+
+        assert_eq!(image_ref("nginx").as_deref(), Some("nginx:latest"));
+        assert_eq!(image_ref("docker.io/library/nginx:1.27-alpine").as_deref(), Some("nginx:1.27-alpine"));
+        assert_eq!(image_ref("docker.io/grafana/grafana").as_deref(), Some("grafana/grafana:latest"));
+        assert_eq!(image_ref("localhost:5000/app").as_deref(), Some("localhost:5000/app:latest"));
+        assert_eq!(image_ref("ghcr.io/acme/app:2.3").as_deref(), Some("ghcr.io/acme/app:2.3"));
+        // an id or a digest names one build for good: there is no "newer one under the same name"
+        assert_eq!(
+            (image_ref("sha256:96868d"), image_ref("96868d1a2b3c"), image_ref("nginx@sha256:aa"), image_ref("")),
+            (None, None, None, None)
+        );
+
+        let c = |name: &str, image: &str, id: &str| Container {
+            name: name.into(),
+            image: image.into(),
+            image_id: id.into(),
+            ..Default::default()
+        };
+        let mut list = vec![
+            c("web", "nginx:1.27-alpine", "sha256:old"),
+            c("app", "ghcr.io/acme/app:2.3", "sha256:app"),
+            c("gone", "x:1", "sha256:removed"),
+            c("fresh", "docker.io/library/nginx:1.27-alpine", "sha256:new"),
+        ];
+        apply_images(&mut list, &images);
+        assert_eq!(list[0].image_built, sys::parse_iso_epoch("2025-04-16T14:50:31Z"));
+        assert_eq!(list[0].image_newer, images[0].built, "the name now belongs to a newer build");
+        assert_eq!((list[1].image_built, list[1].image_newer), (images[2].built, None));
+        assert_eq!((list[2].image_built, list[2].image_newer), (None, None), "the image was removed");
+        assert_eq!((list[3].image_built, list[3].image_newer), (images[0].built, None), "it runs the newest build of its name");
+
+        let labels: Vec<String> = [0, 1, 45, 200, 900].iter().map(|d| age_label(*d)).collect();
+        assert_eq!(labels, vec!["less than a day", "1 day", "45 days", "6 months", "2.5 years"]);
+        assert_eq!(short_image("nginx:1.27"), "nginx:1.27");
+        let long = short_image("registry.example.com/team/project/service/backend-api:2026.12.01-abcdef0");
+        assert!(long.starts_with('…') && long.ends_with("backend-api:2026.12.01-abcdef0") && long.chars().count() == 46, "{}", long);
+    }
+
+    #[test]
+    fn test_review_images() {
+        let now = sys::parse_iso_epoch("2026-12-14T00:00:00Z").unwrap();
+        let day = 86_400;
+        let c = |name: &str, image: &str, age_days: i64| Container {
+            name: name.into(),
+            image: image.into(),
+            running: true,
+            image_built: Some(now - age_days * day),
+            ..Default::default()
+        };
+        // nothing runs, or the time of this run is not known: nothing to say
+        let stopped = Container { running: false, ..c("old", "x:1", 900) };
+        assert!(review_images(&[], now).is_empty() && review_images(std::slice::from_ref(&stopped), now).is_empty());
+        assert!(review_images(&[c("a", "x:1", 400)], 0).is_empty());
+
+        let f = review_images(&[c("web", "nginx:1.27-alpine", 30), c("db", "postgres:17", 100), stopped], now);
+        assert_eq!(f.len(), 1);
+        let young = "the images of the 2 running container(s) are less than 6 months old (oldest: postgres:17, 3 months)";
+        assert_eq!((f[0].level, f[0].message.as_str()), (sys::Level::Ok, young));
+
+        // per image: two containers on the same old build are one line, the oldest image first
+        let mut web = c("web", "nginx:1.27-alpine", 607);
+        web.ports = vec![PortBinding { host_ip: "0.0.0.0".into(), host_port: 8080, container_port: 80, proto: "tcp".into() }];
+        let mut web2 = c("web2", "nginx:1.27-alpine", 607);
+        web2.image_newer = Some(now - 10 * day);
+        let mystery = Container { image_built: None, ..c("mystery", "scratchy", 0) };
+        let f = review_images(&[c("db", "postgres:17", 100), web, web2, c("legacy", "acme/old:3", 1_200), mystery], now);
+        let old = &f[0];
+        assert_eq!(old.level, sys::Level::Warn);
+        assert_eq!(
+            old.message,
+            "3 running container(s) use an image built more than 6 months ago: the software inside has had no fixes since"
+        );
+        assert_eq!(old.details[0], "acme/old:3 · built 2023-09-01 (3.3 years ago) · used by legacy");
+        assert_eq!(old.details[1], "nginx:1.27-alpine · built 2025-04-16 (20 months ago) · used by web, web2 · published port 8080");
+        assert!(old.details.iter().any(|d| d.contains("docker compose pull")) && old.details.iter().any(|d| d.contains("name:1.2.3")));
+        assert!(!old.details.iter().any(|d| d.contains("postgres")), "100 days is not old");
+        let unknown = f.iter().find(|x| x.message.starts_with("image age not known")).expect("unknown");
+        assert_eq!(unknown.level, sys::Level::Info);
+        assert!(unknown.message.ends_with(": mystery"));
+        let waiting = f.iter().find(|x| x.message.starts_with("a newer image is already on this server")).expect("waiting");
+        assert_eq!(waiting.level, sys::Level::Warn);
+        assert_eq!(
+            waiting.message,
+            "a newer image is already on this server, but the containers still run the old one: nginx:1.27-alpine (web2)"
+        );
+        assert!(!f.iter().any(|x| x.level == sys::Level::Ok));
+
+        // the topic's review carries them, and the show table marks what is old and what waits for a new image
+        let limits = json!({"log-opts": {"max-size": "10m", "max-file": "3"}});
+        let old_web = Container { restart: "always".into(), image_newer: Some(now - day), ..c("web", "nginx:1.27-alpine", 607) };
+        let mut s = state(Some(limits), Some(vec![old_web, Container { running: false, ..c("job", "acme/job:1", 3) }]));
+        assert!(!review(&s).iter().any(|x| x.message.contains("image")), "without the time of this run: no ages");
+        s.now = now;
+        assert!(review(&s).iter().any(|x| x.message.starts_with("1 running container(s) use an image built more than 6 months ago")));
+        let out = render_show(&s);
+        assert!(out.contains("2025-04-16 (20 months ago)") && out.contains("a newer one is on this server"), "{}", out);
+        assert!(out.contains("acme/job:1") && out.contains("2026-12-11 (3 days ago)") && out.contains("stopped"), "{}", out);
+    }
+
+    #[test]
+    fn test_apparmor_in_docker() {
+        // `docker info --format '{{.ServerVersion}} {{.LiveRestoreEnabled}} {{json .SecurityOptions}}'`
+        assert_eq!(daemon_apparmor("27.3.1 false [\"name=apparmor\",\"name=seccomp,profile=builtin\",\"name=cgroupns\"]\n"), Some(true));
+        assert_eq!(daemon_apparmor("20.10.24+dfsg1 false [\"name=seccomp,profile=default\",\"name=cgroupns\"]"), Some(false));
+        assert_eq!((daemon_apparmor("27.3.1 false"), daemon_apparmor(""), daemon_apparmor("27.3.1 false null")), (None, None, None));
+        assert_eq!(parse_daemon_info("27.3.1 true [\"name=apparmor\"]"), Some(((27, 3), true)), "the two facts in front are still read");
+
+        let web = Container {
+            name: "web".into(),
+            running: true,
+            restart: "always".into(),
+            driver: "json-file".into(),
+            max_size: Some("10m".into()),
+            apparmor: "docker-default".into(),
+            ..Default::default()
+        };
+        let mut s = state(Some(json!({"log-opts": {"max-size": "10m", "max-file": "3"}})), Some(vec![web.clone()]));
+        // the kernel has AppArmor on, Docker does not use it: the package is missing, or Docker started before it
+        s.host_apparmor = true;
+        s.apparmor = Some(false);
+        let f = review(&s);
+        let warned = f.iter().find(|x| x.message.starts_with("Docker runs its containers without AppArmor")).expect("warned");
+        assert_eq!((warned.level, warned.fix.as_deref()), (sys::Level::Warn, None));
+        assert!(warned.details[0].contains("apt-get install -y apparmor") && warned.details[0].contains("systemctl restart docker"));
+        s.apparmor_parser = true;
+        let f = review(&s);
+        let warned = f.iter().find(|x| x.message.starts_with("Docker runs its containers without AppArmor")).expect("warned");
+        assert!(warned.details[0].contains("Docker looks for AppArmor when it starts") && !warned.details[0].contains("apt-get"));
+        assert!(render_show(&s).contains("not used by Docker, although the kernel has it on"));
+
+        // Docker uses it: one container opted out. A privileged one is unconfined anyway and is named as privileged
+        s.apparmor = Some(true);
+        let free = Container { name: "free".into(), apparmor: "unconfined".into(), ..web.clone() };
+        let root = Container { name: "root".into(), apparmor: "unconfined".into(), privileged: true, ..web.clone() };
+        s.containers = Some(vec![web, free, root]);
+        let f = review(&s);
+        let named = f.iter().find(|x| x.message.starts_with("AppArmor is switched off for: ")).expect("named");
+        assert_eq!(named.level, sys::Level::Info);
+        assert!(named.message.starts_with("AppArmor is switched off for: free (security_opt apparmor=unconfined)"), "{}", named.message);
+        assert!(!f.iter().any(|x| x.message.starts_with("Docker runs its containers without AppArmor")));
+        assert!(render_show(&s).contains("containers are confined (profile docker-default)"));
+
+        // a kernel without AppArmor: nothing for Docker to use, and `sq linux sysctl` is where that is said
+        s.apparmor = Some(false);
+        s.host_apparmor = false;
+        assert!(!review(&s).iter().any(|x| x.message.contains("AppArmor")));
+        assert!(!render_show(&s).contains("AppArmor"));
     }
 
     #[test]

@@ -18,7 +18,10 @@
 //!   the drop-in sets them with a pattern line (`net.ipv6.conf.*.accept_redirects`);
 //! - "set by" follows what really runs at boot: systemd-sysctl (a key named outright beats a pattern, whatever the
 //!   order; `/etc/sysctl.conf` counts only through its `99-sysctl.conf` link), then ufw's own sysctl file.
+//!
+//! The topic also reports whether AppArmor, the kernel's confinement layer, is on (see `apparmor.rs`): read only.
 
+use super::apparmor::{self, AppArmor};
 use super::sys::{self, Finding, PromptSpec, ValueKind, wildcard_match};
 use crate::{color, util};
 use std::collections::BTreeMap;
@@ -496,6 +499,8 @@ pub struct SysctlState {
     /// Ubuntu's crash reporter is running (it owns `kernel.core_pattern`): it sets `fs.suid_dumpable = 2` every time
     /// it starts, after sysctl.d was applied.
     pub apport: bool,
+    /// The kernel's confinement layer (`None`: not read).
+    pub apparmor: Option<AppArmor>,
 }
 
 impl SysctlState {
@@ -570,6 +575,7 @@ pub fn load_state() -> SysctlState {
         globs: globs_supported(),
         orphan_conf: orphan_sysctl_conf(&files),
         apport: read_value("kernel.core_pattern").is_some_and(|p| p.starts_with('|') && p.contains("apport")),
+        apparmor: Some(apparmor::load()),
     }
 }
 
@@ -605,6 +611,9 @@ pub fn render_show(s: &SysctlState) -> String {
     if let Some(fwd) = &s.ip_forward {
         lines.push(String::new());
         lines.push(sys::row("ip_forward", format!("{} {}", fwd, color::gray("(left alone: Docker / VPN routing needs it)"))));
+    }
+    if let Some(a) = &s.apparmor {
+        lines.push(sys::row("AppArmor", apparmor::label(a)));
     }
     lines.join("\n")
 }
@@ -707,6 +716,9 @@ pub fn review(s: &SysctlState) -> Vec<Finding> {
     }
     if let Some(fwd) = &s.ip_forward {
         f.push(sys::info(format!("net.ipv4.ip_forward = {} (left alone: Docker / VPN routing needs it)", fwd)));
+    }
+    if let Some(a) = &s.apparmor {
+        f.extend(apparmor::review(a));
     }
     f
 }
@@ -983,9 +995,11 @@ info : show, review & update kernel / network hardening settings (sysctl)
 usage: sq linux sysctl [show|review|update] [options]
 
 {actions}
-  show      (default) each recommended setting: current value, recommended value, the file that sets it
+  show      (default) each recommended setting: current value, recommended value, the file that sets it;
+            whether AppArmor is on
   review    list settings that differ from the recommended set, interfaces all / default did not reach,
-            and files that override sq's at boot (a value stricter than recommended counts as matching)
+            and files that override sq's at boot (a value stricter than recommended counts as matching);
+            AppArmor switched off, missing from the kernel, or on without any profile loaded
   update    explain each difference (what it does, why, what it can break) and ask one yes/no question
             per setting, then write {DROPIN_PATH} and apply it with sysctl -p
 
@@ -1002,6 +1016,10 @@ recommended set: tcp_syncookies, no ICMP redirects (accept/send), no source rout
                  pings and bogus ICMP errors, kptr_restrict, dmesg_restrict, yama.ptrace_scope=1,
                  protected hardlinks/symlinks, suid_dumpable=0. ip_forward and rp_filter are left alone
                  (Docker, Kubernetes and VPNs need them).
+
+AppArmor: the layer that limits what each confined program and every Docker container may touch. sq only
+          reports it (on with N profiles, off on the kernel command line, not in this kernel, no profile
+          loaded): switching it on is a kernel setting plus a reboot, and the review gives the steps.
 
 {examples}
   sq linux sysctl
@@ -1022,6 +1040,31 @@ mod tests {
             current.insert(k.to_string(), if *v == "n/a" { None } else { Some(v.to_string()) });
         }
         SysctlState { current, ..Default::default() }
+    }
+
+    #[test]
+    fn test_apparmor_row_and_finding() {
+        // not read (the other tests): no row, no finding
+        let mut s = state(&[]);
+        assert!(!render_show(&s).contains("AppArmor") && !review(&s).iter().any(|f| f.message.contains("AppArmor")));
+        s.apparmor = Some(AppArmor {
+            in_kernel: true,
+            enabled: true,
+            profiles: Some((34, 0)),
+            parser: true,
+            service_enabled: true,
+            ..Default::default()
+        });
+        assert!(render_show(&s).contains("AppArmor") && render_show(&s).contains("34 profiles enforced"));
+        let f = review(&s);
+        assert!(f.iter().any(|f| f.level == sys::Level::Ok && f.message == "AppArmor is on: 34 profiles enforced"), "{:?}", f);
+        assert_eq!(sys::worst_level(&f), sys::Level::Ok, "every setting matches and AppArmor is on");
+        // off: the topic needs attention, and its own fix line is not what switches AppArmor on
+        s.apparmor = Some(AppArmor { in_kernel: true, cmdline_off: Some("apparmor=0".into()), ..Default::default() });
+        let f = review(&s);
+        let off = f.iter().find(|f| f.message.starts_with("AppArmor is switched off on the kernel command line")).expect("warned");
+        assert_eq!((off.level, off.fix.as_deref()), (sys::Level::Warn, None));
+        assert!(render_show(&s).contains("off (kernel command line: apparmor=0)"));
     }
 
     #[test]
