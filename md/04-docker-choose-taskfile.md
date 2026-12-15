@@ -37,7 +37,8 @@ sq docker compose [ps] [-c|--compact] [extra docker compose args...]
 sq docker compose <subcommand> [args...]
 ```
 
-- `sq docker compose`, `sq docker compose ps`, `sq docker compose -c`, and `sq docker compose ps -c` automatically run `docker compose ... ps -a` so all containers (including stopped ones) are shown in a clean, port-formatted table (`CREATED`, `IMAGE`, `NAME`, `STATUS`, `PORTS`, or `NAME`, `STATUS`, `PORTS` in compact mode).
+- `sq docker compose`, `sq docker compose ps`, `sq docker compose -c`, and `sq docker compose ps -c` automatically run `docker compose ... ps -a` so all containers (including stopped ones) are shown in a clean, port-formatted table (`CREATED`, `IMAGE`, `NAME`, `STATUS`, `PORTS`, or `NAME`, `VERSION`, `STATUS`, `PORTS` in compact mode).
+- In compact mode `VERSION` is the image's tag, read from the `IMAGE` column: `ghcr.io/org/app:v1.2.3` → `v1.2.3`. A registry port is not a tag (`localhost:5000/app` → `latest`); an image without a tag shows `latest` (Docker's default), and one pinned only by digest shows `sha256:` plus the first 12 digest characters.
 - Supports compose global flags such as `-f <file>` and `-p <project>` before `ps` or `-c`.
 - Any other compose subcommand (e.g. `up -d`, `down`, `logs -f`) is passed directly through to `docker compose`.
 

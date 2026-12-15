@@ -980,7 +980,8 @@ usage: sq docker compose [ps] [options]
 
 {options}
   ps              list all compose containers (adds -a automatically)
-  -c, --compact   compact output (NAME, STATUS, PORTS); implies 'ps'"#
+  -c, --compact   compact output (NAME, VERSION, STATUS, PORTS); implies 'ps'
+                  VERSION is the image tag (app:v1.2.3 -> v1.2.3)"#
             ));
         }
         ComposeAction::PassThrough(raw_args) => {
@@ -1016,18 +1017,55 @@ usage: sq docker compose [ps] [options]
                 return;
             }
 
-            let headers = if is_compact { vec!["NAME", "STATUS", "PORTS"] } else { vec!["CREATED", "IMAGE", "NAME", "STATUS", "PORTS"] };
-            let mut loaded = util::table_loader(&output, &headers);
+            // compact mode reads IMAGE only to derive VERSION from its tag
+            let (read_headers, headers) = if is_compact {
+                (vec!["NAME", "IMAGE", "STATUS", "PORTS"], vec!["NAME", "VERSION", "STATUS", "PORTS"])
+            } else {
+                let all = vec!["CREATED", "IMAGE", "NAME", "STATUS", "PORTS"];
+                (all.clone(), all)
+            };
+            let mut loaded = util::table_loader(&output, &read_headers);
 
             for row in &mut loaded {
                 if let Some(ports) = row.get_mut("PORTS") {
                     *ports = format_ports(ports);
+                }
+                if is_compact {
+                    let version = image_version(row.get("IMAGE").map(String::as_str).unwrap_or(""));
+                    row.insert("VERSION".to_string(), version);
                 }
             }
 
             let items = util::table_to_items(&loaded, &headers);
             util::print(util::table_print(&headers, &items));
         }
+    }
+}
+
+/// The version part of an image reference: its tag (`ghcr.io/org/app:v1.2.3` -> `v1.2.3`).
+/// A registry port is not a tag (`localhost:5000/app` -> `latest`). Without a tag Docker uses
+/// `latest`; an image pinned only by digest shows its first 12 digest characters.
+fn image_version(image: &str) -> String {
+    let image = image.trim();
+    if image.is_empty() {
+        return String::new();
+    }
+    let (name, digest) = match image.split_once('@') {
+        Some((name, digest)) => (name, Some(digest)),
+        None => (image, None),
+    };
+    let last = name.rsplit('/').next().unwrap_or(name);
+    if let Some((_, tag)) = last.rsplit_once(':')
+        && !tag.is_empty()
+    {
+        return tag.to_string();
+    }
+    match digest {
+        Some(digest) => {
+            let (algo, hex) = digest.split_once(':').unwrap_or(("sha256", digest));
+            format!("{}:{}", algo, hex.chars().take(12).collect::<String>())
+        }
+        None => "latest".to_string(),
     }
 }
 
@@ -1605,6 +1643,33 @@ mod tests {
         );
         assert_eq!(parse_compose_args(&to_vec(&["up", "-d"])), ComposeAction::PassThrough(to_vec(&["up", "-d"])));
         assert_eq!(parse_compose_args(&to_vec(&["--version"])), ComposeAction::PassThrough(to_vec(&["--version"])));
+    }
+
+    #[test]
+    fn test_image_version() {
+        assert_eq!(image_version("myapp:v1.2.3"), "v1.2.3");
+        assert_eq!(image_version("ghcr.io/org/app:1.0"), "1.0");
+        assert_eq!(image_version("postgres:16-alpine"), "16-alpine");
+        assert_eq!(image_version("nginx"), "latest");
+        assert_eq!(image_version("localhost:5000/app"), "latest");
+        assert_eq!(image_version("localhost:5000/app:v2"), "v2");
+        assert_eq!(image_version("app:v3@sha256:0123456789abcdef0123"), "v3");
+        assert_eq!(image_version("app@sha256:0123456789abcdef0123"), "sha256:0123456789ab");
+        assert_eq!(image_version("  "), "");
+    }
+
+    #[test]
+    fn test_compact_compose_table() {
+        let output = "NAME   IMAGE                     COMMAND   SERVICE   CREATED       STATUS         PORTS\n\
+                      web    ghcr.io/org/web:v1.2.3    \"npm\"     web       2 hours ago   Up 2 hours     0.0.0.0:8080->80/tcp\n\
+                      db     postgres:16               \"pg\"      db        2 hours ago   Exited (0)     \n";
+        let mut loaded = util::table_loader(output, &["NAME", "IMAGE", "STATUS", "PORTS"]);
+        for row in &mut loaded {
+            let version = image_version(row.get("IMAGE").map(String::as_str).unwrap_or(""));
+            row.insert("VERSION".to_string(), version);
+        }
+        let items = util::table_to_items(&loaded, &["NAME", "VERSION", "STATUS"]);
+        assert_eq!(items, vec![vec!["web", "v1.2.3", "Up 2 hours"], vec!["db", "16", "Exited (0)"]]);
     }
 
     #[test]
