@@ -117,12 +117,24 @@ fn risky_service(port: u16, process: &str) -> Option<&'static str> {
     })
 }
 
-/// (port, proto) → (container, public on purpose) for the ports running containers publish to everyone.
-fn docker_published(s: &FwState) -> BTreeMap<(u16, String), (String, bool)> {
+/// A port a running container publishes to everyone.
+struct Published {
+    container: String,
+    /// Marked `# sq-firewall-exception` (or the label): public on purpose.
+    on_purpose: bool,
+    /// The reason after the marker (`client API`), empty when none was written.
+    note: String,
+}
+
+/// (port, proto) → the container that publishes it to everyone, and whether that is on purpose.
+fn docker_published(s: &FwState) -> BTreeMap<(u16, String), Published> {
     let mut out = BTreeMap::new();
     for c in s.containers.iter().flatten().filter(|c| c.running) {
         for e in c.exposure() {
-            out.insert((e.binding.host_port, e.binding.proto.clone()), (c.name.clone(), e.exception));
+            out.insert(
+                (e.binding.host_port, e.binding.proto.clone()),
+                Published { container: c.name.clone(), on_purpose: e.exception, note: e.note },
+            );
         }
     }
     out
@@ -423,6 +435,21 @@ impl UfwStatus {
             }
         }
         out
+    }
+
+    /// Why a port is open (`opening`) or closed: the comment of the first rule for everyone that decides it, without
+    /// sq's own prefix (`sq: client API` → `client API`). `None` for no comment, or sq's bare `sq` / `sq: blocked`.
+    pub fn reason(&self, port: u16, proto: &str, opening: bool) -> Option<String> {
+        let comment = self
+            .rules
+            .iter()
+            .filter(|r| !r.v6 && rule_iface(r).is_none() && r.from.starts_with("Anywhere"))
+            .filter(|r| !r.action.contains("OUT") && !r.action.contains("FWD"))
+            .filter(|r| if opening { is_open_rule(r) } else { r.action.starts_with("DENY") || r.action.starts_with("REJECT") })
+            .find(|r| to_covers(&r.to, port, proto))
+            .map(|r| r.comment.trim().to_string())?;
+        let reason = comment.strip_prefix("sq:").map(str::trim).unwrap_or(&comment);
+        (!reason.is_empty() && comment != "sq" && reason != "blocked").then(|| reason.to_string())
     }
 
     /// Every interface the port is open on through an `on <iface>` rule (whole interface or port rule, any source).
@@ -734,22 +761,28 @@ pub fn render_show(s: &FwState) -> String {
         .map(|((port, proto), (addrs, process))| {
             let docker_port = s.docker_listener(port, &process);
             let container = published.get(&(port, proto.clone())).filter(|_| docker_port);
+            // the reason given with the rule (--comment) or after the compose marker, when there is one
+            let why = |reason: Option<String>| reason.map(|r| format!(" ({})", r)).unwrap_or_default();
             let status = match (s.backend(), ufw) {
-                _ if container.is_some_and(|(_, on_purpose)| *on_purpose) => {
-                    color::gray(&format!("open on purpose (# {})", docker::EXCEPTION))
+                _ if container.is_some_and(|c| c.on_purpose) => {
+                    let note = container.map(|c| c.note.as_str()).unwrap_or("");
+                    let marker = if note.is_empty() { docker::EXCEPTION.to_string() } else { format!("{}: {}", docker::EXCEPTION, note) };
+                    color::gray(&format!("open on purpose (# {})", marker))
                 }
                 // Docker forwards these to the container in its own iptables rules: ufw never sees the traffic
                 (Backend::Ufw, Some(_)) if docker_port => color::yellow("open (Docker, not filtered by ufw)"),
-                (Backend::Ufw, Some(u)) if u.allows(port, &proto) => color::green("allowed"),
+                (Backend::Ufw, Some(u)) if u.allows(port, &proto) => {
+                    format!("{}{}", color::green("allowed"), why(u.reason(port, &proto, true)))
+                }
                 (Backend::Ufw, Some(u)) if !u.ifaces_for(port, &proto).is_empty() => {
                     color::yellow(&format!("allowed on {} only", u.ifaces_for(port, &proto).join(", ")))
                 }
-                (Backend::Ufw, Some(_)) => color::gray("blocked"),
+                (Backend::Ufw, Some(u)) => color::gray(&format!("blocked{}", why(u.reason(port, &proto, false)))),
                 (Backend::None, _) => color::yellow("exposed"),
                 _ => color::gray("see firewall"),
             };
             let process = match container {
-                Some((name, _)) => format!("{} ({})", process, name),
+                Some(c) => format!("{} ({})", process, c.container),
                 None => process,
             };
             vec![format!("{}/{}", port, proto), process, addrs.join(", "), status]
@@ -765,8 +798,12 @@ pub fn render_show(s: &FwState) -> String {
     let (open, on_purpose): (Vec<String>, Vec<String>) = match &s.containers {
         Some(_) => {
             let (mut open, mut on_purpose) = (Vec::new(), Vec::new());
-            for ((port, proto), (_, purpose)) in &published {
-                if *purpose { &mut on_purpose } else { &mut open }.push(format!("{}/{}", port, proto));
+            for ((port, proto), p) in &published {
+                if p.on_purpose {
+                    on_purpose.push(docker::with_note(&format!("{}/{}", port, proto), &p.note));
+                } else {
+                    open.push(format!("{}/{}", port, proto));
+                }
             }
             (open, on_purpose)
         }
@@ -1055,6 +1092,23 @@ pub fn plan_commands(s: &FwState, wanted: &[String], ssh_rule: &str) -> Vec<Stri
 // `update --allow` / `--blocked`: change only the ports named
 // ---------------------------------------------------------------------------------------------------------------------
 
+/// The `--comment` reason, kept in the rule as `sq: <reason>`. A leading `sq:` isn't doubled. Single quotes, control
+/// characters and `#` are refused: the comment is passed to ufw in single quotes, and `ufw status` prints it after `#`.
+pub fn rule_comment(raw: &str) -> Result<String, String> {
+    let text = raw.trim();
+    let text = text.strip_prefix("sq:").map(str::trim).unwrap_or(text);
+    if text.is_empty() {
+        return Err("write the reason, e.g. --comment \"client API\"".to_string());
+    }
+    if text.chars().any(|c| c == '\'' || c == '#' || c.is_control()) {
+        return Err("use plain text: no ', # or control characters".to_string());
+    }
+    if text.chars().count() > 80 {
+        return Err("keep it under 80 characters".to_string());
+    }
+    Ok(text.to_string())
+}
+
 /// `--allow` / `--blocked` values, comma-separated: `443/tcp`, `51820/udp`, `6000:6007/tcp`. A port or range without a
 /// protocol means both: `443` → `443/tcp`, `443/udp`.
 pub fn expand_ports(raw: &str) -> Result<Vec<String>, String> {
@@ -1127,7 +1181,10 @@ pub struct PortPlan {
 ///   app profile, a range) is reported, not hidden, and so are rules for some addresses or interfaces, which stay.
 /// - A rule for both protocols (`443`) that covers only one of the ports named is deleted and written again for the
 ///   other protocol, so that one stays as it was.
-pub fn plan_ports(status: &UfwStatus, allow: &[String], block: &[String]) -> PortPlan {
+/// - `comment` (`--comment`) is the reason, kept in the rule as `sq: <reason>`: each port named gets a rule of its own
+///   that carries it. A rule that exists gets the new comment (ufw updates it in place, the rule keeps its position);
+///   a blocked port gets a `deny` rule even when ufw denies incoming by default, so the reason is recorded.
+pub fn plan_ports(status: &UfwStatus, allow: &[String], block: &[String], comment: Option<&str>) -> PortPlan {
     let mut deletes: Vec<String> = Vec::new();
     let mut readds: Vec<(String, String, String)> = Vec::new();
     let mut removed: Vec<String> = Vec::new();
@@ -1161,8 +1218,23 @@ pub fn plan_ports(status: &UfwStatus, allow: &[String], block: &[String]) -> Por
     let mut adds = Vec::new();
     let readded =
         |spec: &str, opening: bool| readds.iter().any(|(a, s, _)| s == spec && matches!(a.as_str(), "allow" | "limit") == opening);
+    let tag = comment.map(|c| format!("sq: {}", c));
+    // with a reason: the port's own rule carries it (written, or its comment replaced)
+    let tagged = |t: &str, opening: bool, fallback: &str| -> Option<String> {
+        let tag = tag.as_ref()?;
+        match simple_rules(status, opening).into_iter().find(|(spec, ..)| spec == t && !removed.contains(spec)) {
+            Some((_, _, c)) if c == *tag => None,
+            Some((_, action, _)) => Some(format!("ufw {} {} comment '{}'", action, t, tag)),
+            None => Some(format!("ufw {} {} comment '{}'", fallback, t, tag)),
+        }
+    };
     for t in allow {
-        if status.covers_spec(t, &removed) || readded(t, true) {
+        if tag.is_some() {
+            match tagged(t, true, "allow") {
+                Some(cmd) => adds.push(cmd),
+                None => notes.push(format!("{} is already open to everyone, with this comment", t)),
+            }
+        } else if status.covers_spec(t, &removed) || readded(t, true) {
             notes.push(format!("{} is already open to everyone", t));
         } else {
             adds.push(format!("ufw allow {} comment 'sq'", t));
@@ -1190,7 +1262,13 @@ pub fn plan_ports(status: &UfwStatus, allow: &[String], block: &[String]) -> Por
             ));
             continue;
         }
-        if !deny_default && !readded(t, false) {
+        if tag.is_some() {
+            if let Some(cmd) = tagged(t, false, "deny") {
+                adds.push(cmd);
+            } else if !removed_for.contains(t) {
+                notes.push(format!("{} is already blocked, with this comment", t));
+            }
+        } else if !deny_default && !readded(t, false) {
             adds.push(format!("ufw deny {} comment 'sq: blocked'", t));
         } else if !removed_for.contains(t) {
             notes.push(format!("{} is already blocked (no rule opens it, and ufw denies incoming by default)", t));
@@ -1462,7 +1540,7 @@ fn run_review(args: &[String]) {
 }
 
 fn run_update(args: &[String]) {
-    let opts = sys::parse_or_exit(CMD, args, &["--allow", "--blocked", "--ssh"], &["--no-revert"]);
+    let opts = sys::parse_or_exit(CMD, args, &["--allow", "--blocked", "--comment", "--ssh"], &["--no-revert"]);
     if opts.help {
         return print_help();
     }
@@ -1504,6 +1582,10 @@ fn run_update(args: &[String]) {
 
     if opts.value("--allow").is_some() || opts.value("--blocked").is_some() {
         return run_port_update(&opts, real, &state);
+    }
+    if opts.value("--comment").is_some() {
+        eprintln!("{} --comment goes with --allow or --blocked: it is the reason kept in those rules", color::bold_red("error:"));
+        std::process::exit(1);
     }
 
     println!("{}", summary_line(&state));
@@ -1718,6 +1800,12 @@ fn run_port_update(opts: &sys::ActionArgs, real: bool, state: &FwState) {
         }),
     };
     let (allow, block) = (read("--allow"), read("--blocked"));
+    let comment = opts.value("--comment").map(|raw| {
+        rule_comment(raw).unwrap_or_else(|e| {
+            eprintln!("{} --comment: {}", color::bold_red("error:"), e);
+            std::process::exit(1);
+        })
+    });
     let refuse = |msg: String| -> ! {
         eprintln!("{} {}", color::bold_red("refused:"), msg);
         std::process::exit(1);
@@ -1743,7 +1831,7 @@ fn run_port_update(opts: &sys::ActionArgs, real: bool, state: &FwState) {
     };
     println!("{}  {}", color::bold_green("firewall"), backend_label(state));
 
-    let mut plan = plan_ports(&status, &allow, &block);
+    let mut plan = plan_ports(&status, &allow, &block, comment.as_deref());
     if let Some(rule) = opts.value("--ssh") {
         let Ok(rule) = sys::validate_value(ValueKind::Choice(SSH_RULE), false, rule) else {
             refuse(format!("--ssh {}: use allow or limit", rule));
@@ -1766,7 +1854,7 @@ fn run_port_update(opts: &sys::ActionArgs, real: bool, state: &FwState) {
             .into_iter()
             .filter(|((p, pr), (_, process))| pr == proto && to_covers(ports, *p, proto) && state.docker_listener(*p, process))
             .map(|((p, pr), _)| match published.get(&(p, pr.clone())) {
-                Some((name, _)) => format!("{}/{} (container {})", p, pr, name),
+                Some(c) => format!("{}/{} (container {})", p, pr, c.container),
                 None => format!("{}/{}", p, pr),
             })
             .collect();
@@ -1854,6 +1942,8 @@ usage: sq linux firewall [show|review|update] [options]
 {update_opts}
   --allow <ports>       open only these ports to everyone, e.g. 443/tcp,51820/udp; other rules stay as they are
   --blocked <ports>     close only these ports for everyone (the SSH port is refused); other rules stay
+  --comment <text>      with --allow / --blocked: why, kept in the rule as 'sq: <text>' and shown by
+                        sq linux firewall (a blocked port then gets a deny rule to hold it)
                         a port without /tcp or /udp means both: 443 = 443/tcp and 443/udp
                         (needs ufw active; closing a port asks you to confirm a fresh login, opening one doesn't)
   --ssh <allow|limit>   how the SSH port is opened; limit blocks an IP after 6 connections in 30s
@@ -1875,6 +1965,7 @@ notes: hosts already filtered by firewalld, an nftables ruleset or iptables rule
   sq linux firewall update
   sq linux firewall update --allow 443/tcp
   sq linux firewall update --allow 8443 --blocked 8080/tcp
+  sq linux firewall update --allow 51820/udp --comment "wireguard vpn"
   sq linux firewall update --ssh limit -y"#
     ));
 }
@@ -2226,8 +2317,8 @@ To                         Action      From
     #[test]
     fn test_plan_ports_touches_only_the_ports_named() {
         let u = parse_ufw_status(UFW_PORTS);
-        let allow = |a: &str| plan_ports(&u, &expand_ports(a).unwrap(), &[]);
-        let block = |b: &str| plan_ports(&u, &[], &expand_ports(b).unwrap());
+        let allow = |a: &str| plan_ports(&u, &expand_ports(a).unwrap(), &[], None);
+        let block = |b: &str| plan_ports(&u, &[], &expand_ports(b).unwrap(), None);
 
         // the user's case: 443/tcp is already open, nothing else (65056/tcp) is deleted
         assert_eq!(allow("443/tcp"), PortPlan { cmds: vec![], notes: vec!["443/tcp is already open to everyone".into()] });
@@ -2256,8 +2347,56 @@ To                         Action      From
             ]
         );
         // both at once
-        let p = plan_ports(&u, &expand_ports("9000/tcp").unwrap(), &expand_ports("65056/tcp").unwrap());
+        let p = plan_ports(&u, &expand_ports("9000/tcp").unwrap(), &expand_ports("65056/tcp").unwrap(), None);
         assert_eq!(p.cmds, vec!["ufw delete allow 65056/tcp", "ufw allow 9000/tcp comment 'sq'"]);
+    }
+
+    #[test]
+    fn test_rule_comment() {
+        assert_eq!(rule_comment("  client API ").unwrap(), "client API");
+        assert_eq!(rule_comment("sq: vpn").unwrap(), "vpn", "sq's prefix isn't doubled");
+        assert!(rule_comment(" ").is_err());
+        assert!(rule_comment("it's").is_err() && rule_comment("a # b").is_err() && rule_comment("a\nb").is_err());
+        assert!(rule_comment(&"x".repeat(81)).is_err());
+    }
+
+    #[test]
+    fn test_plan_ports_with_comment() {
+        let u = parse_ufw_status(UFW_PORTS);
+        let plan = |a: &str, b: &str, c: &str| {
+            let list = |v: &str| if v.is_empty() { Vec::new() } else { expand_ports(v).unwrap() };
+            plan_ports(&u, &list(a), &list(b), Some(c))
+        };
+        // a new port: its rule carries the reason
+        assert_eq!(plan("51820/udp", "", "wireguard").cmds, vec!["ufw allow 51820/udp comment 'sq: wireguard'"]);
+        // an open port: ufw updates the comment in place
+        assert_eq!(plan("443/tcp", "", "client API").cmds, vec!["ufw allow 443/tcp comment 'sq: client API'"]);
+        assert_eq!(plan("22/tcp", "", "admins").cmds, vec!["ufw allow 22/tcp comment 'sq: admins'"]);
+        // the same comment again: nothing to do
+        let u2 =
+            parse_ufw_status(&UFW_PORTS.replace("# sq\n80,443", "# sq: client API\n80,443").replacen("# sq\n", "# sq: client API\n", 1));
+        assert!(plan_ports(&u2, &["443/tcp".into()], &[], Some("client API")).cmds.is_empty());
+        // blocking: the open rule goes, a deny rule holds the reason (even though ufw denies incoming by default)
+        assert_eq!(
+            plan("", "65056/tcp", "old tailscale port").cmds,
+            vec!["ufw delete allow 65056/tcp", "ufw deny 65056/tcp comment 'sq: old tailscale port'"]
+        );
+        // a deny rule that exists gets the new comment
+        assert_eq!(plan("", "8080/tcp", "legacy app").cmds, vec!["ufw deny 8080/tcp comment 'sq: legacy app'"]);
+        // still open through 80,443/tcp: no deny rule that ufw would never reach
+        let p = plan("", "443/tcp", "x");
+        assert_eq!(p.cmds, vec!["ufw delete allow 443/tcp"]);
+        assert!(p.notes[0].contains("stays open through the rule 80,443/tcp"));
+    }
+
+    #[test]
+    fn test_rule_reason() {
+        let u = parse_ufw_status(&UFW_PORTS.replace("# tailscale", "# sq: tailscale direct"));
+        assert_eq!(u.reason(65056, "tcp", true), Some("tailscale direct".into()));
+        assert_eq!(u.reason(53, "udp", true), Some("dns".into()), "a comment of your own is shown as it is");
+        assert_eq!(u.reason(443, "tcp", true), None, "sq's bare comment says nothing");
+        assert_eq!(u.reason(8080, "tcp", false), None, "sq: blocked says nothing either");
+        assert_eq!(u.reason(9999, "tcp", true), None);
     }
 
     #[test]
@@ -2265,7 +2404,7 @@ To                         Action      From
         let u = parse_ufw_status(
             "Status: active\nDefault: allow (incoming), allow (outgoing), disabled (routed)\n\nTo                         Action      From\n--                         ------      ----\n3000/tcp                   ALLOW IN    Anywhere\n",
         );
-        let p = plan_ports(&u, &[], &expand_ports("3000/tcp").unwrap());
+        let p = plan_ports(&u, &[], &expand_ports("3000/tcp").unwrap(), None);
         assert_eq!(p.cmds, vec!["ufw delete allow 3000/tcp", "ufw deny 3000/tcp comment 'sq: blocked'"]);
     }
 

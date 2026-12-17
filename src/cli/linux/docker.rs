@@ -433,6 +433,7 @@ impl Container {
             binding: p.clone(),
             service: internal_service(p.container_port, p.host_port),
             exception: label || entry.as_ref().is_some_and(|e| e.exception),
+            note: entry.as_ref().filter(|e| e.exception).map(|e| e.note.clone()).unwrap_or_default(),
             entry,
         }
     }
@@ -473,6 +474,8 @@ pub struct ExposedPort {
     pub entry: Option<ComposePort>,
     /// Public on purpose: `# sq-firewall-exception` on its compose line, or the container label.
     pub exception: bool,
+    /// Why, from the compose line: `# sq-firewall-exception: client API` → `client API` (empty: none given).
+    pub note: String,
 }
 
 impl ExposedPort {
@@ -511,6 +514,20 @@ pub struct ComposePort {
     pub flow: bool,
     /// `sq-firewall-exception` in a comment on one of its lines.
     pub exception: bool,
+    /// The reason written after the marker: `# sq-firewall-exception: client API` → `client API`.
+    pub note: String,
+}
+
+/// The reason after the marker in a comment: `sq-firewall-exception: client API` → `Some("client API")`, the bare
+/// marker → `Some("")`, no marker → `None`.
+pub fn exception_note(comment: &str) -> Option<String> {
+    let (_, after) = comment.split_once(EXCEPTION)?;
+    Some(after.trim_start().trim_start_matches(':').trim().to_string())
+}
+
+/// `5244` or `5244 (client API)`: a port public on purpose with its reason.
+pub fn with_note(port: &str, note: &str) -> String {
+    if note.is_empty() { port.to_string() } else { format!("{} ({})", port, note) }
 }
 
 /// (code, comment) of a YAML line: `#` starts a comment at the start or after whitespace, outside quotes.
@@ -643,12 +660,14 @@ pub fn public_spec(spec: &str) -> String {
 fn compose_entry(lines: &[&str], idx: &[usize], file: &str) -> ComposePort {
     let first = idx[0];
     let body = split_comment(lines[first]).0.trim_start().trim_start_matches('-').trim();
+    let note = idx.iter().find_map(|&i| exception_note(split_comment(lines[i]).1));
     let mut e = ComposePort {
         file: file.to_string(),
         line: first + 1,
         text: lines[first].trim().to_string(),
         proto: "tcp".to_string(),
-        exception: idx.iter().any(|&i| split_comment(lines[i]).1.contains(EXCEPTION)),
+        exception: note.is_some(),
+        note: note.unwrap_or_default(),
         ..Default::default()
     };
     if yaml_key(body).is_some() {
@@ -734,6 +753,7 @@ pub fn compose_ports(text: &str, file: &str, service: &str) -> Vec<ComposePort> 
                     proto,
                     flow: true,
                     exception: split_comment(lines[pline]).1.contains(EXCEPTION),
+                    note: exception_note(split_comment(lines[pline]).1).unwrap_or_default(),
                     ..Default::default()
                 }
             })
@@ -1758,7 +1778,7 @@ pub fn exposure_findings(containers: &[Container], docker_user_rules: Option<usi
         if !w.is_empty() {
             web.push(format!("{} {}", c.name, w));
         }
-        let p = list(&|e| e.exception);
+        let p = all.iter().filter(|e| e.exception).map(|e| with_note(&port_list(&[&e.binding]), &e.note)).collect::<Vec<_>>().join(" ");
         if !p.is_empty() {
             on_purpose.push(format!("{} {}", c.name, p));
         }
@@ -3004,6 +3024,41 @@ volumes:
         assert_eq!(split_comment("- 80:80#x"), ("- 80:80#x", ""));
         assert!(label_covers("5244, 8080", 8080) && label_covers("all", 1) && label_covers("5244/tcp", 5244));
         assert!(!label_covers("52440", 5244) && !label_covers("", 5244));
+    }
+
+    #[test]
+    fn test_exception_note() {
+        assert_eq!(exception_note(" sq-firewall-exception: client API "), Some("client API".to_string()));
+        assert_eq!(exception_note(" sq-firewall-exception"), Some(String::new()));
+        assert_eq!(exception_note(" web ui"), None);
+        assert_eq!(with_note("5241", "client API"), "5241 (client API)");
+        assert_eq!(with_note("5241", ""), "5241");
+
+        let yaml = "services:\n  web:\n    ports:\n      - 5241:5241 # sq-firewall-exception: client API\n      - 8080:80 # sq-firewall-exception\n      - target: 3000\n        published: 3000\n        # set by ops\n        protocol: tcp  # sq-firewall-exception: dashboard\n  api:\n    ports: [\"9000:9000\"] # sq-firewall-exception: flow list\n";
+        let e = compose_ports(yaml, "c.yml", "web");
+        assert_eq!(
+            e.iter().map(|p| (p.exception, p.note.as_str())).collect::<Vec<_>>(),
+            vec![(true, "client API"), (true, ""), (true, "dashboard")]
+        );
+        assert_eq!(compose_ports(yaml, "c.yml", "api")[0].note, "flow list");
+
+        let bind = |port: u16| PortBinding { host_ip: "0.0.0.0".into(), host_port: port, container_port: port, proto: "tcp".into() };
+        let web = Container {
+            name: "web".into(),
+            running: true,
+            ports: vec![bind(5241), bind(3000)],
+            compose: Some(("c.yml".into(), "web".into())),
+            compose_ports: e,
+            ..Default::default()
+        };
+        let x = web.exposure();
+        assert_eq!((x[0].note.as_str(), x[1].note.as_str()), ("client API", "dashboard"));
+        let f = exposure_findings(std::slice::from_ref(&web), None, BindDefaults::default());
+        assert!(
+            f.iter().any(|x| x.message == "public on purpose (sq-firewall-exception): web 5241 (client API) 3000 (dashboard)"),
+            "{:?}",
+            f.iter().map(|x| &x.message).collect::<Vec<_>>()
+        );
     }
 
     #[test]
