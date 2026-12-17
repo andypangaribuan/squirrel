@@ -20,7 +20,7 @@
 | `sq tunnel` | Interactive TUI and background auto-reconnecting daemon for SSH, GCloud IAP, and Cloud SQL Proxy tunnels | `ssh`, `docker` (for GCloud IAP / Cloud SQL Proxy) |
 | `sq update` | Updates `sq` itself to the latest GitHub release: `--check` only compares versions, `--force` reinstalls even when the installed `sq` is the same or newer | `curl`, built-in (`sha2`, `serde_json`) |
 | `sq y-secret` | Recursively scans directories for unencrypted `.secret.yml`/`.secret.yaml` files and optionally encrypts them | Built-in (`aes-gcm`, `pbkdf2`, `sha2`) |
-| `sq version` | Prints the current CLI version (`2.1.34`) — aliases: `--version`, `-v` | Built-in |
+| `sq version` | Prints the current CLI version (`2.1.35`) — aliases: `--version`, `-v` | Built-in |
 | `sq -i` | Opens an interactive `fzf` grouped command launcher (`--interactive`) with section headers, blank separators, and live search, up to 90% of the terminal height. Shares its menu engine (`src/cli/menu.rs`) with `sq choose` | `fzf` (≥ 0.52) |
 | `sq help` | Prints categorized top-level command usage — aliases: `--help`, `-h` | Built-in |
 
@@ -53,7 +53,7 @@ Optimized for small, fast-starting binaries:
 
 ### `src/main.rs`
 
-- Defines `const VERSION: &str = "2.1.34";`.
+- Defines `const VERSION: &str = "2.1.35";`.
 - Parses `std::env::args().skip(1)` manually (no heavy CLI parser crate) and routes the first argument to the matching `src/cli/*` module.
 
 ### `src/color.rs`
@@ -91,7 +91,7 @@ Centralizes shell execution, resilient `kubectl` invocation, container-proxied e
 Implemented in `src/cli/update.rs`. Usage: `sq update [--check] [--force]`.
 
 1. **Latest release:** `curl -fsSL https://api.github.com/repos/andypangaribuan/squirrel/releases/latest` gives `tag_name` and each asset's `browser_download_url` and `digest` (`sha256:…`). Unauthenticated, the API allows 60 requests per hour per IP address. When it refuses, sq says so and changes nothing.
-2. **Version check:** the tag (`v2.1.34`) is compared numerically with `VERSION` (`2.1.9` < `2.1.10`).
+2. **Version check:** the tag (`v2.1.35`) is compared numerically with `VERSION` (`2.1.9` < `2.1.10`).
    - Older installed version: update.
    - Same version: `✓ already up to date`.
    - Newer installed version (a local build): reports it and does nothing.

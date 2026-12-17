@@ -1051,6 +1051,163 @@ pub fn plan_commands(s: &FwState, wanted: &[String], ssh_rule: &str) -> Vec<Stri
     cmds
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// `update --allow` / `--blocked`: change only the ports named
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// `--allow` / `--blocked` values, comma-separated: `443/tcp`, `51820/udp`, `6000:6007/tcp`. A port or range without a
+/// protocol means both: `443` → `443/tcp`, `443/udp`.
+pub fn expand_ports(raw: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
+        let err = |_| {
+            format!(
+                "invalid port '{}': use a port (443 = tcp and udp), port/proto (443/tcp, 51820/udp) or a range (6000:6007, 6000:6007/tcp)",
+                item
+            )
+        };
+        let specs = if item.contains('/') {
+            vec![sys::normalize_port_spec(item).map_err(err)?]
+        } else {
+            vec![
+                sys::normalize_port_spec(&format!("{}/tcp", item)).map_err(err)?,
+                sys::normalize_port_spec(&format!("{}/udp", item)).map_err(err)?,
+            ]
+        };
+        for spec in specs {
+            if !out.contains(&spec) {
+                out.push(spec);
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("enter at least one port, e.g. 443 (tcp and udp) or 443/tcp".to_string());
+    }
+    Ok(out)
+}
+
+/// `443/tcp` → (`443`, `tcp`); a spec without a protocol has an empty one.
+fn spec_parts(spec: &str) -> (&str, &str) {
+    spec.split_once('/').unwrap_or((spec, ""))
+}
+
+/// Simple rules for everyone (no address, no interface, one port or range), IPv4 line only, as (spec, action, comment):
+/// the ones that open a port (`allow` / `limit`) or the ones that close it (`deny` / `reject`).
+fn simple_rules(status: &UfwStatus, opening: bool) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for r in status.rules.iter().filter(|r| !r.v6 && rule_iface(r).is_none() && r.from.starts_with("Anywhere")) {
+        let incoming = !r.action.contains("OUT") && !r.action.contains("FWD");
+        let action = r.action.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        let kind_ok = if opening { matches!(action.as_str(), "allow" | "limit") } else { matches!(action.as_str(), "deny" | "reject") };
+        if !incoming || !kind_ok {
+            continue;
+        }
+        if let Ok(spec) = sys::normalize_port_spec(&r.to)
+            && !out.iter().any(|(s, ..)| *s == spec)
+        {
+            out.push((spec, action, r.comment.clone()));
+        }
+    }
+    out
+}
+
+/// What `update --allow` / `--blocked` runs, and notes on ports that need nothing or stay as they are.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PortPlan {
+    pub cmds: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// Plan `--allow` / `--blocked` (specs with a protocol, from `expand_ports`) against the current rules. Only these ports
+/// change: every other rule stays.
+/// - allow: a `deny` / `reject` rule for the port is deleted first (ufw uses the first rule that matches), then
+///   `ufw allow <port> comment 'sq'`, unless a rule already opens it to everyone.
+/// - blocked: the simple rules that open the port to everyone are deleted. With `deny` / `reject` incoming that blocks
+///   it; with `allow` incoming a `ufw deny` rule is added. A port kept open by a rule sq doesn't edit (`80,443/tcp`, an
+///   app profile, a range) is reported, not hidden, and so are rules for some addresses or interfaces, which stay.
+/// - A rule for both protocols (`443`) that covers only one of the ports named is deleted and written again for the
+///   other protocol, so that one stays as it was.
+pub fn plan_ports(status: &UfwStatus, allow: &[String], block: &[String]) -> PortPlan {
+    let mut deletes: Vec<String> = Vec::new();
+    let mut readds: Vec<(String, String, String)> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    let mut removed_for: Vec<String> = Vec::new();
+    let mut remove = |rules: Vec<(String, String, String)>, targets: &[String]| {
+        for (spec, action, comment) in rules {
+            let hits: Vec<&String> =
+                targets.iter().filter(|t| **t == spec || (spec_parts(&spec).1.is_empty() && spec_parts(t).0 == spec)).collect();
+            if hits.is_empty() || removed.contains(&spec) {
+                continue;
+            }
+            deletes.push(format!("ufw delete {} {}", action, spec));
+            removed.push(spec.clone());
+            removed_for.extend(hits.into_iter().cloned());
+            if spec_parts(&spec).1.is_empty() {
+                // `443` was both protocols: keep the one not named as it was
+                for proto in ["tcp", "udp"] {
+                    let other = format!("{}/{}", spec, proto);
+                    if !targets.contains(&other) {
+                        let comment = if comment.is_empty() { "sq".to_string() } else { comment.replace('\'', "") };
+                        readds.push((action.clone(), other, comment.clone()));
+                    }
+                }
+            }
+        }
+    };
+    remove(simple_rules(status, false), allow);
+    remove(simple_rules(status, true), block);
+
+    let mut notes = Vec::new();
+    let mut adds = Vec::new();
+    let readded =
+        |spec: &str, opening: bool| readds.iter().any(|(a, s, _)| s == spec && matches!(a.as_str(), "allow" | "limit") == opening);
+    for t in allow {
+        if status.covers_spec(t, &removed) || readded(t, true) {
+            notes.push(format!("{} is already open to everyone", t));
+        } else {
+            adds.push(format!("ufw allow {} comment 'sq'", t));
+        }
+    }
+    let deny_default = matches!(status.incoming.as_str(), "deny" | "reject");
+    for t in block {
+        let (ports, proto) = spec_parts(t);
+        if status.covers_spec(t, &removed) {
+            let port = ports.parse::<u16>().unwrap_or(0);
+            let rule = status
+                .rules
+                .iter()
+                .find(|r| {
+                    is_open_rule(r)
+                        && rule_iface(r).is_none()
+                        && !sys::normalize_port_spec(&r.to).is_ok_and(|s| removed.contains(&s))
+                        && to_covers(&r.to, port, proto)
+                })
+                .map(|r| r.to.clone())
+                .unwrap_or_default();
+            notes.push(format!(
+                "{} stays open through the rule {}, which sq doesn't edit: sudo ufw status numbered, then sudo ufw delete <number>",
+                t, rule
+            ));
+            continue;
+        }
+        if !deny_default && !readded(t, false) {
+            adds.push(format!("ufw deny {} comment 'sq: blocked'", t));
+        } else if !removed_for.contains(t) {
+            notes.push(format!("{} is already blocked (no rule opens it, and ufw denies incoming by default)", t));
+        }
+        if let Ok(port) = ports.parse::<u16>() {
+            let only = status.restricted_to(port, proto);
+            if !only.is_empty() {
+                notes.push(format!("{} stays allowed {}: those rules are kept", t, only.join(", ")));
+            }
+        }
+    }
+    let mut cmds = deletes;
+    cmds.extend(readds.into_iter().map(|(action, spec, comment)| format!("ufw {} {} comment '{}'", action, spec, comment)));
+    cmds.extend(adds);
+    PortPlan { cmds, notes }
+}
+
 /// One port question of `update`: keep a port open, or open a listener nothing lets in.
 struct PortQuestion {
     key: String,
@@ -1305,7 +1462,7 @@ fn run_review(args: &[String]) {
 }
 
 fn run_update(args: &[String]) {
-    let opts = sys::parse_or_exit(CMD, args, &["--allow", "--ssh"], &["--no-revert"]);
+    let opts = sys::parse_or_exit(CMD, args, &["--allow", "--blocked", "--ssh"], &["--no-revert"]);
     if opts.help {
         return print_help();
     }
@@ -1345,12 +1502,16 @@ fn run_update(args: &[String]) {
         }
     }
 
+    if opts.value("--allow").is_some() || opts.value("--blocked").is_some() {
+        return run_port_update(&opts, real, &state);
+    }
+
     println!("{}", summary_line(&state));
 
     let ssh_specs: Vec<String> = state.ssh_ports.iter().map(|p| format!("{}/tcp", p)).collect();
     let ssh_list = ssh_specs.join(", ");
     let (keep, open, notes) = port_questions(&state);
-    let interactive = opts.value("--allow").is_none() && !opts.yes && sys::stdin_is_terminal();
+    let interactive = !opts.yes && sys::stdin_is_terminal();
     let allow = if interactive {
         for note in &notes {
             println!("{} {}", color::gray("·"), color::gray(note));
@@ -1545,6 +1706,132 @@ fn run_update(args: &[String]) {
     util::print(render_show(&load_state()));
 }
 
+/// `update --allow <ports>` / `--blocked <ports>`: open or close only the ports named. Nothing else is asked or changed
+/// (the SSH rule only with `--ssh`). Closing a port can cut a connection that runs through it (a VPN), so a plan that
+/// removes access, and `--ssh`, keep the fresh-login check; one that only opens ports applies without it.
+fn run_port_update(opts: &sys::ActionArgs, real: bool, state: &FwState) {
+    let read = |flag: &str| match opts.value(flag) {
+        None => Vec::new(),
+        Some(raw) => expand_ports(raw).unwrap_or_else(|e| {
+            eprintln!("{} {}: {}", color::bold_red("error:"), flag, e);
+            std::process::exit(1);
+        }),
+    };
+    let (allow, block) = (read("--allow"), read("--blocked"));
+    let refuse = |msg: String| -> ! {
+        eprintln!("{} {}", color::bold_red("refused:"), msg);
+        std::process::exit(1);
+    };
+    let both: Vec<&String> = allow.iter().filter(|a| block.contains(a)).collect();
+    if !both.is_empty() {
+        refuse(format!("{} is in both --allow and --blocked", both.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+    }
+    for t in &block {
+        if let Some(p) = state.ssh_ports.iter().find(|p| to_covers(t, **p, "tcp")) {
+            refuse(format!("{} includes the SSH port {}/tcp: sq always keeps SSH reachable, or you would be locked out", t, p));
+        }
+    }
+    // dry run off Linux: preview against an active ufw that denies incoming and has no rules yet
+    let status = match (&state.ufw, real) {
+        (Some(u), _) if u.active => u.clone(),
+        (_, false) => UfwStatus { active: true, incoming: "deny".into(), outgoing: "allow".into(), rules: Vec::new() },
+        _ => refuse(format!(
+            "ufw is not {} yet: run {} first (it turns ufw on and keeps SSH open), then open or close single ports with --allow / --blocked",
+            if state.ufw_installed { "active" } else { "installed" },
+            FIX
+        )),
+    };
+    println!("{}  {}", color::bold_green("firewall"), backend_label(state));
+
+    let mut plan = plan_ports(&status, &allow, &block);
+    if let Some(rule) = opts.value("--ssh") {
+        let Ok(rule) = sys::validate_value(ValueKind::Choice(SSH_RULE), false, rule) else {
+            refuse(format!("--ssh {}: use allow or limit", rule));
+        };
+        let managed = status.managed_rules();
+        for spec in state.ssh_ports.iter().map(|p| format!("{}/tcp", p)) {
+            if !managed.iter().any(|(m, action)| *m == spec && *action == rule) {
+                plan.cmds.push(format!("ufw {} {} comment 'sq: ssh'", rule, spec));
+            }
+        }
+    }
+    for note in &plan.notes {
+        println!("{} {}", color::gray("·"), color::gray(note));
+    }
+    // ufw never sees the traffic of a port Docker publishes: neither rule changes anything for it
+    let published = docker_published(state);
+    for t in allow.iter().chain(block.iter()) {
+        let (ports, proto) = spec_parts(t);
+        let docker: Vec<String> = public_ports(&state.listeners)
+            .into_iter()
+            .filter(|((p, pr), (_, process))| pr == proto && to_covers(ports, *p, proto) && state.docker_listener(*p, process))
+            .map(|((p, pr), _)| match published.get(&(p, pr.clone())) {
+                Some((name, _)) => format!("{}/{} (container {})", p, pr, name),
+                None => format!("{}/{}", p, pr),
+            })
+            .collect();
+        if !docker.is_empty() {
+            println!(
+                "{} {} is published by Docker, which skips ufw: this rule changes nothing for it (see sq linux docker review)",
+                color::yellow("⚠"),
+                docker.join(", ")
+            );
+        }
+    }
+    if plan.cmds.is_empty() {
+        println!("{} nothing to change", color::green("✓"));
+        return;
+    }
+
+    println!();
+    println!("will run:");
+    for c in &plan.cmds {
+        println!("  {}", color::yellow(&sys::sudo(c)));
+    }
+    // only a change that takes access away needs the fresh-login check
+    let closes =
+        plan.cmds.iter().any(|c| ["ufw delete allow ", "ufw delete limit ", "ufw deny ", "ufw reject "].iter().any(|p| c.starts_with(p)));
+    let check = (closes || opts.value("--ssh").is_some()) && !opts.has("--no-revert");
+    if check {
+        println!(
+            "{}",
+            color::gray(&format!(
+                "safety: closing a port can cut a connection that runs through it; if you don't confirm a fresh login within {}s, the previous ufw state is restored",
+                sys::REVERT_SECS
+            ))
+        );
+    }
+    if real && !opts.dry_run {
+        sys::require_revert_tools(!check);
+    }
+    if !sys::confirm_apply(opts, "apply these ufw changes now?") {
+        return;
+    }
+    if !sys::sudo_validate() {
+        std::process::exit(1);
+    }
+    let backup = sys::FileBackup::new("firewall", UFW_FILES);
+    if let Err(e) = backup.take() {
+        eprintln!("{} {}", color::bold_red("error:"), e);
+        std::process::exit(1);
+    }
+    let revert_script = format!("{}; ufw reload", backup.restore_script());
+    let ssh_port = sys::ssh_session_endpoint().map(|(_, p)| p).unwrap_or_else(|| state.ssh_ports.first().copied().unwrap_or(22));
+    let kept = sys::guarded_apply("firewall", &revert_script, &sys::ssh_test_command(ssh_port), !check, || {
+        for c in &plan.cmds {
+            if !sys::run_shown(&sys::sudo(c)) {
+                return Err(format!("command failed: {}", c));
+            }
+        }
+        Ok(())
+    });
+    if !kept {
+        std::process::exit(1);
+    }
+    println!();
+    util::print(render_show(&load_state()));
+}
+
 pub fn print_help() {
     let actions = color::bold_green("actions:");
     let update_opts = color::bold_green("update options:");
@@ -1562,12 +1849,13 @@ usage: sq linux firewall [show|review|update] [options]
   update    ufw: install if missing, default deny incoming (allow outgoing when enabling ufw), keep the
             SSH port open to everyone, ask one question per port (keep it / open it), remove the
             other simple port rules, enable; then asks you to confirm a fresh login (auto-revert)
+            with --allow / --blocked: open or close only the ports named, nothing else is asked or changed
 
 {update_opts}
-  --allow <ports>       skip the per-port questions: ports open to everyone besides SSH, e.g. 80/tcp,443/tcp;
-                        '-' = none
-                        (default: the simple rules that exist; when ufw is turned on for the first time,
-                        also 80/443 if a web server listens there)
+  --allow <ports>       open only these ports to everyone, e.g. 443/tcp,51820/udp; other rules stay as they are
+  --blocked <ports>     close only these ports for everyone (the SSH port is refused); other rules stay
+                        a port without /tcp or /udp means both: 443 = 443/tcp and 443/udp
+                        (needs ufw active; closing a port asks you to confirm a fresh login, opening one doesn't)
   --ssh <allow|limit>   how the SSH port is opened; limit blocks an IP after 6 connections in 30s
   --no-revert           apply without the auto-revert timer / confirmation
 
@@ -1585,7 +1873,9 @@ notes: hosts already filtered by firewalld, an nftables ruleset or iptables rule
   sq linux firewall
   sq linux firewall review
   sq linux firewall update
-  sq linux firewall update --allow 80/tcp,443/tcp --ssh limit -y"#
+  sq linux firewall update --allow 443/tcp
+  sq linux firewall update --allow 8443 --blocked 8080/tcp
+  sq linux firewall update --ssh limit -y"#
     ));
 }
 
@@ -1903,6 +2193,80 @@ To                         Action      From
         assert_eq!(cmds, vec!["ufw allow 53 comment 'sq'", "ufw delete allow 8080/tcp"], "80/tcp is already open via 80,443/tcp");
         assert!(plan_commands(&existing, &["8080/tcp".into()], "limit").is_empty());
         assert_eq!(plan_commands(&existing, &["8080/tcp".into()], "allow"), vec!["ufw allow 22/tcp comment 'sq: ssh'"]);
+    }
+
+    #[test]
+    fn test_expand_ports() {
+        assert_eq!(expand_ports("443").unwrap(), vec!["443/tcp", "443/udp"]);
+        assert_eq!(expand_ports("443/TCP, 51820/udp,443").unwrap(), vec!["443/tcp", "51820/udp", "443/udp"]);
+        assert_eq!(expand_ports("6000:6007").unwrap(), vec!["6000:6007/tcp", "6000:6007/udp"]);
+        assert!(expand_ports("-").unwrap_err().contains("invalid port '-'"));
+        assert!(expand_ports("").is_err());
+        assert!(expand_ports("70000").is_err());
+        assert!(expand_ports("443/icmp").is_err());
+    }
+
+    const UFW_PORTS: &str = "Status: active
+Default: deny (incoming), allow (outgoing), disabled (routed)
+
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW IN    Anywhere                   # sq: ssh
+443/tcp                    ALLOW IN    Anywhere                   # sq
+65056/tcp                  ALLOW IN    Anywhere                   # tailscale
+53                         ALLOW IN    Anywhere                   # dns
+80,443/tcp                 ALLOW IN    Anywhere
+8080/tcp                   DENY IN     Anywhere                   # sq: blocked
+5432/tcp                   ALLOW IN    10.0.0.0/8
+22/tcp (v6)                ALLOW IN    Anywhere (v6)              # sq: ssh
+443/tcp (v6)               ALLOW IN    Anywhere (v6)              # sq
+65056/tcp (v6)             ALLOW IN    Anywhere (v6)              # tailscale
+";
+
+    #[test]
+    fn test_plan_ports_touches_only_the_ports_named() {
+        let u = parse_ufw_status(UFW_PORTS);
+        let allow = |a: &str| plan_ports(&u, &expand_ports(a).unwrap(), &[]);
+        let block = |b: &str| plan_ports(&u, &[], &expand_ports(b).unwrap());
+
+        // the user's case: 443/tcp is already open, nothing else (65056/tcp) is deleted
+        assert_eq!(allow("443/tcp"), PortPlan { cmds: vec![], notes: vec!["443/tcp is already open to everyone".into()] });
+        // a bare port opens tcp and udp
+        assert_eq!(allow("8443").cmds, vec!["ufw allow 8443/tcp comment 'sq'", "ufw allow 8443/udp comment 'sq'"]);
+        // a deny rule for the port goes first: ufw uses the first rule that matches
+        assert_eq!(allow("8080/tcp").cmds, vec!["ufw delete deny 8080/tcp", "ufw allow 8080/tcp comment 'sq'"]);
+
+        // blocking deletes only that port's simple rules
+        assert_eq!(block("65056/tcp"), PortPlan { cmds: vec!["ufw delete allow 65056/tcp".into()], notes: vec![] });
+        // a rule for both protocols that covers only the one named is written again for the other
+        assert_eq!(block("53/udp").cmds, vec!["ufw delete allow 53", "ufw allow 53/tcp comment 'dns'"]);
+        assert_eq!(block("53").cmds, vec!["ufw delete allow 53"]);
+        // a port kept open by a rule sq doesn't edit is reported
+        let p = block("443/tcp");
+        assert_eq!(p.cmds, vec!["ufw delete allow 443/tcp"]);
+        assert!(p.notes[0].starts_with("443/tcp stays open through the rule 80,443/tcp"), "{:?}", p.notes);
+        // nothing opens it: already blocked; rules for some addresses stay and are named
+        let p = block("5432/tcp");
+        assert!(p.cmds.is_empty());
+        assert_eq!(
+            p.notes,
+            vec![
+                "5432/tcp is already blocked (no rule opens it, and ufw denies incoming by default)",
+                "5432/tcp stays allowed from 10.0.0.0/8: those rules are kept"
+            ]
+        );
+        // both at once
+        let p = plan_ports(&u, &expand_ports("9000/tcp").unwrap(), &expand_ports("65056/tcp").unwrap());
+        assert_eq!(p.cmds, vec!["ufw delete allow 65056/tcp", "ufw allow 9000/tcp comment 'sq'"]);
+    }
+
+    #[test]
+    fn test_plan_ports_with_allow_incoming_adds_deny() {
+        let u = parse_ufw_status(
+            "Status: active\nDefault: allow (incoming), allow (outgoing), disabled (routed)\n\nTo                         Action      From\n--                         ------      ----\n3000/tcp                   ALLOW IN    Anywhere\n",
+        );
+        let p = plan_ports(&u, &[], &expand_ports("3000/tcp").unwrap());
+        assert_eq!(p.cmds, vec!["ufw delete allow 3000/tcp", "ufw deny 3000/tcp comment 'sq: blocked'"]);
     }
 
     #[test]

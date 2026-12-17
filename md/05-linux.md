@@ -41,7 +41,7 @@ Options without an action belong to `show`: `sq linux updates --no-sudo` is `sq 
 | Group | Topic | Actions | Description |
 | :--- | :--- | :--- | :--- |
 | security | `ssh` | show · review · update | Password & root login, keyboard-interactive, empty passwords, MaxAuthTries, X11, port, `Match` blocks that switch passwords back on, a config sshd itself rejects. Auto-revert. |
-| security | `firewall` | show · review · update | ufw: default deny incoming, SSH always open, the ports you keep; databases and the like open to everyone, ufw not enabled at boot. Auto-revert. |
+| security | `firewall` | show · review · update | ufw: default deny incoming, SSH always open, the ports you keep, or single ports opened / closed with `--allow` / `--blocked`; databases and the like open to everyone, ufw not enabled at boot. Auto-revert. |
 | security | `users` | show · review | Extra UID 0 accounts, empty passwords, root password vs. sshd, no non-root sudo user, NOPASSWD rules, `Defaults !authenticate`, rules for ALL users, groups that give root without sudo (lxd, disk, …). Google Cloud's `google-sudoers` and OS Login rules are not flagged |
 | security | `logins` | show · review | SSH logins per user and address, password logins, failed SSH attempts per address, sudo use and refusals, who is logged in |
 | security | `sysctl` | show · review · update | 19 kernel / network hardening settings (never `ip_forward` / `rp_filter`); AppArmor switched off, missing from the kernel, or on without a profile loaded |
@@ -267,7 +267,7 @@ Re-running with the same values prints `✓ already up to date`. When the drop-i
   `·` when Docker is installed but publishes nothing on all interfaces.
 - With `"iptables": false` in Docker's `daemon.json`, Docker writes no firewall rules. Its published ports are then filtered like any other port: a `·` line says so, the per-container warnings are left out, and a `docker-proxy` listener is rated (and asked about in `update`) like any other listener.
 
-**`update [--allow <ports>|-] [--ssh allow|limit] [--no-revert] [-y] [--dry-run]`** (ufw only):
+**`update [--ssh allow|limit] [--no-revert] [-y] [--dry-run]`** (ufw only; for single ports see [`--allow` / `--blocked`](#open-or-close-single-ports---allow----blocked) below):
 - Refuses when firewalld or another packet filter (an nftables ruleset, iptables rules) is already filtering: running both conflicts.
 - Asks one question per port (the SSH port is always kept and not asked, including the port of the current session):
   - **`keep 80/tcp open to everyone? [Y/n]`** for each simple rule open now, and `open 80/tcp …? [Y/n]` for 80 / 443 when a web server listens there. `now:` says whether it is open and what listens (`open to everyone · caddy listens`, or `nothing listens on it now`).
@@ -278,7 +278,7 @@ Re-running with the same values prints `✓ already up to date`. When the drop-i
   - **other ports to open?** (comma-separated, `-` = none) for services you'll start later.
   - **SSH rule:** `allow`, or `limit` (an address that opens 6 or more connections within 30 s is blocked for a while).
   - `your answers:` lists `· 80/tcp  open (unchanged)`, `✓ 443/tcp  open → closed`, `✓ 9000/tcp  blocked → open`.
-  - `--allow <ports>|-` skips the port questions and sets the whole list at once. Its default (used with `-y`) is the simple rules that exist. When ufw is turned on for the first time, `80/tcp` / `443/tcp` are added if a web server of this host listens there, so enabling the firewall doesn't take a website down. With ufw already active, a blocked web port stays blocked unless you ask for it.
+  - With `-y` nothing is asked: the simple rules that exist stay. When ufw is turned on for the first time, `80/tcp` / `443/tcp` are added if a web server of this host listens there, so enabling the firewall doesn't take a website down. With ufw already active, a blocked web port stays blocked unless you ask for it.
 - Plans the commands:
   - installs ufw if missing (before the backup, so a revert restores the fresh defaults);
   - `ufw default deny incoming` unless the incoming policy already is `deny` or `reject`;
@@ -292,6 +292,27 @@ Re-running with the same values prints `✓ already up to date`. When the drop-i
 - Rules restricted to an address or interface, multi-port rules, and app profiles are listed as `kept as is (not managed by sq)`.
 - A rerun with nothing to change prints `✓ already up to date (ufw active, rules match)`.
 - Applied with the keep-or-revert confirmation. The revert restores `/etc/ufw/user*.rules`, `/etc/default/ufw`, and `/etc/ufw/ufw.conf`, then runs `ufw reload` (or `ufw --force disable` if ufw was inactive before).
+
+#### Open or close single ports: `--allow` / `--blocked`
+
+```bash
+sq linux firewall update --allow 443/tcp                 # open 443/tcp to everyone
+sq linux firewall update --allow 8443 --blocked 8080/tcp  # 8443 = tcp and udp
+sq linux firewall update --blocked 9000 --ssh limit       # also change the SSH rule
+```
+
+`--allow <ports>` and `--blocked <ports>` change **only the ports named**. Nothing is asked (no per-port questions, no SSH rule question), and every other rule stays as it is. The SSH rule changes only when `--ssh` is given too. A plan is shown first, then `apply these ufw changes now? [y/N]` (`-y` skips it).
+
+- **Values:** comma-separated `port/proto` (`443/tcp`, `51820/udp`) or ranges (`6000:6007/tcp`). A port or range **without a protocol means both**: `443` → `443/tcp` and `443/udp`, as two rules.
+- **`--allow`:** `ufw allow <port> comment 'sq'`, unless a rule already opens the port to everyone (`· 443/tcp is already open to everyone`). A `deny` / `reject` rule for the port is deleted first, because ufw uses the first rule that matches.
+- **`--blocked`:** deletes the simple rules that open the port to everyone (`ufw delete allow 9000/tcp`). With ufw denying incoming by default, that blocks it. With an `allow` incoming policy, `ufw deny <port> comment 'sq: blocked'` is added. Notes instead of commands:
+  - `· 5432/tcp is already blocked (no rule opens it, and ufw denies incoming by default)`;
+  - `· 443/tcp stays open through the rule 80,443/tcp, which sq doesn't edit` (a multi-port rule, an app profile, a range), with how to delete it by hand;
+  - `· 5432/tcp stays allowed from 10.0.0.0/8: those rules are kept` (rules for some addresses or interfaces).
+- **A rule for both protocols** (`ufw allow 53`) that covers only one of the ports named is deleted and written again for the other protocol, with its comment: `--blocked 53/udp` runs `ufw delete allow 53`, then `ufw allow 53/tcp comment 'dns'`.
+- **Refused** (nothing changes): the SSH port in `--blocked` (also inside a range or as a bare `22`), the same port in both lists, an invalid value, and ufw that isn't installed or active yet. For the last one, run `sq linux firewall update` first: it turns ufw on with SSH kept open.
+- **Docker:** a port Docker publishes skips ufw, so `⚠ 5241/tcp (container alist) is published by Docker, which skips ufw: this rule changes nothing for it`.
+- **Fresh-login check:** only when the plan takes access away (a rule that opens a port is deleted, or a `deny` rule is added), or with `--ssh`. Closing a port can cut a connection that runs through it, e.g. a VPN your SSH session uses. Opening ports only adds rules and applies without the check. `--no-revert` skips it.
 
 ---
 
@@ -1133,7 +1154,7 @@ Exit codes are explained where they have a meaning: 125 (Docker could not start 
 - **Unit tests (any OS):**
   - **Parsers:** sshd config (first-value-wins, includes, ports, Match blocks, trailing comments, values read before sq's drop-in), `sshd -T`, `sshd -V`, `ss`, `ufw status` / `ufw show added`, `iptables -S INPUT`, shadow / passwd / group / sudoers (`%group`, user lists, aliases, `Defaults !authenticate`, rules for some commands, `google-sudoers`, OS Login), sysctl files (boot order, patterns, interface gaps), `apt-get -s` simulations with versions and origins, `apt-cache policy` sources, `apt-config dump`, `dpkg-query` states, processes that still map replaced files, distro-info CSV files, `df`, `docker system df` (incl. `-v` unique image sizes) / full `docker inspect` JSON / `iptables -S DOCKER-USER` / compose `ports:` entries (short & long syntax, flow lists, IPv6, ranges, `${VAR:-default}`, the `# sq-firewall-exception` marker), the journal `cat-config` / disk usage and the values journald skips, sshd / sudo journal lines, `who`, `timedatectl` / `chronyc tracking` / `timesync-status` / `systemctl list-unit-files`, `/proc/meminfo` / `swaps` / `vmstat` / `pressure`, OOM kill reports (kernel 6.x lines captured from real container and service OOMs, plus a server-wide one) and cgroup paths, `systemctl show` of a unit (incl. one that no longer exists), `systemctl show` blocks of services and timers (timestamps, time spans, restarts, triggers), cron's journal lines (captured from a real Debian 12 cron with `-L 5`) and its `-L` option, `dpkg-query -S` for cron files, NFS mounts, the exim4 configuration type, full `docker inspect` state (exit code, OOM kill, restarts, health check, AppArmor profile), `docker image ls` dates and image names, the `SecurityOptions` of `docker info`, the AppArmor profile list and kernel command line, container detection, and `ps`.
   - **Review logic:** findings and fixes for every topic.
-  - **Guards and planning:** lockout guards, the port plan, ufw command planning and the per-port questions, the upgrade preview (version changes and what the upgrade does), release support dates and their merge with distro-info data, the release briefing (advice, version rows, notes per host, readiness checks, steps), and the time sync plan.
+  - **Guards and planning:** lockout guards, the port plan, ufw command planning, the per-port questions and the `--allow` / `--blocked` plan (bare ports for tcp and udp, rules for both protocols split, deny rules, ports kept open by other rules), the upgrade preview (version changes and what the upgrade does), release support dates and their merge with distro-info data, the release briefing (advice, version rows, notes per host, readiness checks, steps), and the time sync plan.
   - **Output:** drop-in rendering, `daemon.json` merging (log limits, default bind for `docker run` and compose networks), the swapfile plan and the `/etc/fstab` append script, the atomic root write script, value validation (incl. timezones), dates, and the revert backup scripts.
 - **Not testable in a container:** the AppArmor "on" states need a kernel with AppArmor (a Docker Desktop VM has none), so they are covered by unit tests only.
 - **On a real host:** build with `./.taskfile release-linux` (x86_64 and aarch64 musl, or pass `x86_64` / `aarch64`), copy `.releases/sq-linux-<arch>` to the server, and run `sq linux review`. For a local end-to-end check on an Apple Silicon Mac, compile in a `rust:1-bookworm` container and run the binary in a disposable Debian container booted with systemd (`--privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock`, `CMD /lib/systemd/systemd`, plus `openssh-server` and `iproute2`). Note that a privileged container shares the Docker VM's kernel: global `kernel.*` / `fs.*` / `vm.*` sysctls written there change the VM itself (exclude them, and don't run a real `memory update`), and `swapon` would switch swap on for the whole VM.
