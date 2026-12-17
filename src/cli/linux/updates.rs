@@ -1113,6 +1113,17 @@ pub fn review(s: &UpdatesState) -> Vec<Finding> {
         rel::current_support(&s.os, &s.releases, s.today, paid),
         Some(rel::Support::Full(_) | rel::Support::Lts(_) | rel::Support::Paid(_))
     );
+    if let Some(details) = archived_security(s) {
+        f.push(
+            sys::warn(format!(
+                "{}'s security archive is past its end of life: Debian moves its files to archive.debian.org, \
+                 and installing a security update from {} fails with \"404 Not Found\"",
+                s.os.label(),
+                details.0
+            ))
+            .with_details(details.1),
+        );
+    }
     if supported && !s.sources.is_empty() && !s.sources.iter().any(AptSource::security) {
         f.push(sys::fail("no security archive in the apt sources: security updates never reach this server").with_details(vec![gray(
             &format!(
@@ -1515,6 +1526,54 @@ fn run_update(args: &[String]) {
     util::print(render_show(&after));
 }
 
+/// A Debian release past its end of life whose apt sources still use the regular security archive: Debian moves the
+/// files of such a release to archive.debian.org, while the package list there still names them, so downloading one
+/// fails with "404 Not Found". Returns the site in use and what to do.
+fn archived_security(s: &UpdatesState) -> Option<(String, Vec<String>)> {
+    let paid = rel::has_paid_source(&s.sources);
+    if rel::distro(&s.os) != Some(rel::Distro::Debian)
+        || !matches!(rel::current_support(&s.os, &s.releases, s.today, paid), Some(rel::Support::Ended(_)))
+    {
+        return None;
+    }
+    let src = s
+        .sources
+        .iter()
+        .find(|x| x.security() && x.origin.starts_with("Debian") && ["security.debian.org", "deb.debian.org"].contains(&x.site.as_str()))?;
+    let site = format!("{}/debian-security", src.site);
+    Some((
+        site.clone(),
+        vec![
+            color::gray(&format!(
+                "to install its last fixes, change http://{} to http://archive.debian.org/debian-security in /etc/apt/sources.list \
+                 (or the file in sources.list.d that has it), then: sudo apt-get update",
+                site
+            )),
+            color::gray(&format!("the archive gets no new fixes: the lasting fix is the upgrade to the next release ({})", FIX_RELEASE)),
+        ],
+    ))
+}
+
+/// What to say when `apt-get upgrade` failed. Its most common cause is a package file the server no longer has
+/// ("Failed to fetch … 404 Not Found"): apt downloads every package before it installs one, so that changed nothing.
+fn upgrade_failure_hints(s: &UpdatesState) -> Vec<String> {
+    let mut lines = vec![color::gray(
+        "if apt stopped at \"Failed to fetch … 404 Not Found\": nothing was installed, apt downloads every package first",
+    )];
+    match archived_security(s) {
+        Some((site, details)) => {
+            lines.push(color::gray(&format!(
+                "{} is past its end of life: Debian moved its security updates from {} to archive.debian.org",
+                s.os.label(),
+                site
+            )));
+            lines.extend(details);
+        }
+        None => lines.push(color::gray("a mirror can be in the middle of an update: run it again later")),
+    }
+    lines
+}
+
 fn upgrade_cmd(yes: bool) -> String {
     if yes {
         sys::sudo(
@@ -1619,6 +1678,9 @@ fn run_upgrade(args: &[String]) {
         }
         if !sys::run_shown(&upgrade_cmd(opts.yes)) {
             eprintln!("{} apt-get upgrade failed", color::bold_red("error:"));
+            for line in upgrade_failure_hints(&state) {
+                eprintln!("  {}", line);
+            }
             std::process::exit(1);
         }
     }
@@ -2350,6 +2412,40 @@ Pinned packages:
         s.security_lists_age_days = Some(21);
         let f = review(&s);
         assert!(f.iter().any(|x| x.level == sys::Level::Warn && x.message.contains("security archive's package list is 21 days old")));
+    }
+
+    #[test]
+    fn test_archived_security_archive() {
+        // Debian 11 after its LTS: security.debian.org no longer has its files (the jq 404 of 2026-12)
+        let src = |site: &str| AptSource {
+            site: site.into(),
+            origin: "Debian".into(),
+            label: "Debian-Security".into(),
+            codename: "bullseye-security".into(),
+            ..Default::default()
+        };
+        let mut s = healthy();
+        s.os = debian("11");
+        s.sources = vec![src("security.debian.org")];
+        let f = review(&s);
+        let w = f.iter().find(|x| x.message.contains("security archive is past its end of life")).unwrap();
+        assert_eq!(w.level, sys::Level::Warn);
+        assert!(w.message.contains("from security.debian.org/debian-security fails with \"404 Not Found\""), "{}", w.message);
+        assert!(w.details[0].contains("http://archive.debian.org/debian-security") && w.details[1].contains(FIX_RELEASE));
+        let hints = plain(&upgrade_failure_hints(&s).join("\n"));
+        assert!(
+            hints.contains("nothing was installed") && hints.contains("moved its security updates from security.debian.org"),
+            "{}",
+            hints
+        );
+        // already on the archive, a paid source, or a supported release: nothing to say
+        s.sources = vec![src("archive.debian.org")];
+        assert!(archived_security(&s).is_none());
+        s.sources = vec![src("security.debian.org"), AptSource { site: "deb.freexian.com".into(), ..Default::default() }];
+        assert!(archived_security(&s).is_none(), "ELTS keeps it supported");
+        let s = healthy();
+        assert!(archived_security(&s).is_none());
+        assert!(plain(&upgrade_failure_hints(&s).join("\n")).contains("run it again later"));
     }
 
     #[test]

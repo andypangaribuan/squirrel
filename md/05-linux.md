@@ -382,7 +382,7 @@ Recommended set (19 keys):
 -net.ipv4.conf.*.send_redirects = 0
 ```
 
-Pattern lines need procps ≥ 3.3.17 and systemd ≥ 247 (Debian 11+). On older systems the review names the interface and the line to add by hand. Source routing needs no pattern: there `all` decides for every interface.
+Pattern lines need systemd ≥ 247 (Debian 11+), whose systemd-sysctl applies the file at boot. procps' `sysctl -p` reads them only from 4.0 on (Debian 12+): version 3.3.17 (Debian 11, Ubuntu 22.04) takes the `*` literally and fails with `cannot stat /proc/sys/net/ipv4/conf/*/…`, so there sq applies the file with systemd-sysctl itself (`sudo /lib/systemd/systemd-sysctl /etc/sysctl.d/90-sq-hardening.conf`), exactly as at boot. On older systems the review names the interface and the line to add by hand. Source routing needs no pattern: there `all` decides for every interface.
 
 - **`show`:** a table of key, current value (from `/proc/sys`, no root needed), recommended value, and the file that sets it. Files are read the way `systemd-sysctl` does at boot: `*.conf` from `/etc/sysctl.d` → `/run/sysctl.d` → `/usr/local/lib/sysctl.d` → `/usr/lib/sysctl.d`, sorted by file name (a file in `/etc` replaces one of the same name further down), the last assignment winning. `/etc/sysctl.conf` counts only through its `99-sysctl.conf` link. When ufw is enabled, its own file (`IPT_SYSCTL` in `/etc/default/ufw`, by default `/etc/ufw/sysctl.conf`) is applied after all of them each time ufw starts, so its values have the last word. Globs and the `-key` / `a/b/c` forms are understood.
 - **`review`:** `⚠ key = current → recommended: why` per difference, with indented `why:` (the risk) and `breaks:` (side effects) lines, once per kind of key (e.g. the `all` and `default` variants share them), plus `leave it out … if …` when there's a case for skipping it. A key you excluded is `·` instead. Keys missing on this kernel are skipped. Also:
@@ -408,7 +408,7 @@ Pattern lines need procps ≥ 3.3.17 and systemd ≥ 247 (Debian 11+). On older 
 
   - Enter takes the answer in capitals: yes, or no for a key you left out last time (`you left this out last time`). Anything but y / n asks again. Ctrl-D cancels without changes.
   - `your answers:` then lists `✓ key  0 → 1` or `· key  stays 0 (left out)`. sq shows the drop-in it will write (the keys you said yes to, plus the ones that already match) and asks `write this file and apply it now? [y/N]`.
-  - It then runs `sudo sysctl -p <file>` and verifies the values are active. Keys you said no to keep their current value. In a container, where `kernel.*` and `fs.*` belong to the host, a failing `sysctl -p` is explained: leave those keys out with `--exclude`.
+  - It then runs `sudo sysctl -p <file>` (`sudo …/systemd-sysctl <file>` where procps is older than 4.0, see above) and verifies the values are active. When it fails, only its error lines are shown, not the settings it applied. Keys you said no to keep their current value. In a container, where `kernel.*` and `fs.*` belong to the host, a failing `sysctl -p` is explained: leave those keys out with `--exclude`.
   - `--exclude <keys|->` or `-y` skips the questions: the explanations are still printed, and `-y` keeps the keys left out last time. Without a terminal, one of them is required.
 
   | Setting | Recommended | Why | Can break | Advice |
@@ -481,6 +481,7 @@ sq never runs a release upgrade. It tells you what happens, so you can decide be
 | Package lists older than 7 days, or never downloaded | `⚠`, same fix (`✓ all packages up to date (package lists from today)` otherwise) |
 | No security archive among the apt sources (on a supported release) | `✗`: security updates never reach this server |
 | The security archive's list is over 7 days old while other lists are fresh | `⚠`: `apt-get update` isn't reaching it |
+| A Debian release past its end of life (no paid ELTS source) still uses `security.debian.org` / `deb.debian.org/debian-security` | `⚠`: Debian moves such a release's files to `archive.debian.org` while the old package list still names them, so installing one of its security updates fails with `404 Not Found` (seen with Debian 11 after 2026-08-31). Details: change the URL to `http://archive.debian.org/debian-security` in `/etc/apt/sources.list`, then `sudo apt-get update`; the archive gets no new fixes, the lasting fix is `sq linux updates release` |
 | Packages on hold that miss security updates | `⚠` with `name old → new`, fix: `sudo apt-mark unhold <packages>` |
 | Other packages on hold, packages kept back | `·` (kept back: upgrading them would remove or replace another package, which `upgrade` never does; `sudo apt full-upgrade` shows it and asks) |
 | Reboot required (a newer kernel is installed, or `/run/reboot-required`) | `⚠`, fix: `sudo reboot` |
@@ -515,7 +516,7 @@ Ubuntu LTS releases 20.04–26.04 are built in as well (standard support and ESM
 1. Runs `sudo apt-get update`. If it reports an error (one dead source fails the whole run), sq says so and asks whether to continue with the lists that did download; with `-y` it stops.
 2. Shows the **preview**: every package with its version change, security first, then what the upgrade does to the running server.
 3. Asks `upgrade now? [y/N]`.
-4. Runs `sudo apt-get upgrade --with-new-pkgs -y`. With `-y` it runs non-interactively and keeps your modified config files (`--force-confdef --force-confold`).
+4. Runs `sudo apt-get upgrade --with-new-pkgs -y`. With `-y` it runs non-interactively and keeps your modified config files (`--force-confdef --force-confold`). When it fails, sq adds what the usual cause means: `Failed to fetch … 404 Not Found` changed nothing (apt downloads every package before it installs one); on a Debian release past its end of life it names the move to `archive.debian.org` and the line to change, as in the review; otherwise a mirror can be mid-update, so run it again later.
 5. Reports what is left to do: a needed reboot, services that still run replaced code (with the restart command), packages still pending, and unused packages.
 
 `upgrade --dry-run` shows the same preview from the package lists already downloaded and changes nothing: it is the way to look before deciding.

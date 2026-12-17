@@ -10,7 +10,8 @@
 //! `sq linux sysctl` — show, review & update kernel / network hardening settings.
 //!
 //! The recommended set is safe for servers that run Docker or a VPN: it never touches `ip_forward` or
-//! `rp_filter`. `update` writes `/etc/sysctl.d/90-sq-hardening.conf` and applies it with `sysctl -p`.
+//! `rp_filter`. `update` writes `/etc/sysctl.d/90-sq-hardening.conf` and applies it with `sysctl -p`, or with
+//! systemd-sysctl where procps is older than 4.0 and would take the file's pattern lines literally.
 //!
 //! Three rules keep the picture honest:
 //! - a value stricter than the recommended one (`kptr_restrict = 2`) matches, and sq never loosens it;
@@ -25,6 +26,7 @@ use super::apparmor::{self, AppArmor};
 use super::sys::{self, Finding, PromptSpec, ValueKind, wildcard_match};
 use crate::{color, util};
 use std::collections::BTreeMap;
+use std::path::Path;
 
 pub const DROPIN_PATH: &str = "/etc/sysctl.d/90-sq-hardening.conf";
 const CMD: &str = "sq linux sysctl";
@@ -492,8 +494,11 @@ pub struct SysctlState {
     pub ip_forward: Option<String>,
     /// Interfaces that are still open although `all` / `default` are hardened.
     pub ifaces: Vec<IfaceGap>,
-    /// `sysctl -p` and systemd-sysctl both understand pattern lines (`net.ipv4.conf.*.…`): procps ≥ 3.3.17, systemd ≥ 247.
+    /// The drop-in may carry pattern lines (`net.ipv4.conf.*.…`): systemd-sysctl reads them at boot (systemd ≥ 247), and
+    /// sq can apply them now (see `pattern_support`).
     pub globs: bool,
+    /// Apply the drop-in with this systemd-sysctl instead of `sysctl -p` (procps < 4.0 reads `*` as a literal name).
+    pub loader: Option<String>,
     /// Settings in /etc/sysctl.conf that nothing applies at boot.
     pub orphan_conf: Vec<String>,
     /// Ubuntu's crash reporter is running (it owns `kernel.core_pattern`): it sets `fs.suid_dumpable = 2` every time
@@ -546,9 +551,46 @@ pub fn first_version(text: &str) -> Option<(u32, u32, u32)> {
     Some((parts.next()?, parts.next().unwrap_or(0), parts.next().unwrap_or(0)))
 }
 
-fn globs_supported() -> bool {
+/// Whether the drop-in may use pattern lines, and the loader that applies it now (`None`: `sysctl -p`).
+/// systemd-sysctl applies the file at boot and reads patterns from systemd 247 on. procps' `sysctl -p` reads them only
+/// from 4.0 on: 3.3.17 (Debian 11, Ubuntu 22.04) fails with "cannot stat /proc/sys/net/ipv4/conf/*/…", so there the
+/// file is applied with systemd-sysctl itself, exactly as at boot.
+pub fn pattern_support(
+    procps: Option<(u32, u32, u32)>,
+    systemd: Option<(u32, u32, u32)>,
+    systemd_sysctl: Option<&str>,
+) -> (bool, Option<String>) {
+    if !systemd.is_some_and(|v| v >= (247, 0, 0)) {
+        return (false, None);
+    }
+    if procps.is_some_and(|v| v >= (4, 0, 0)) {
+        return (true, None);
+    }
+    match systemd_sysctl {
+        Some(path) => (true, Some(path.to_string())),
+        None => (false, None),
+    }
+}
+
+fn load_pattern_support() -> (bool, Option<String>) {
     let version = |cmd: &str| first_version(util::exec(&format!("{} 2>/dev/null", cmd), false, false).1.lines().next().unwrap_or(""));
-    version("sysctl --version").is_some_and(|v| v >= (3, 3, 17)) && version("systemctl --version").is_some_and(|v| v >= (247, 0, 0))
+    let loader = ["/usr/lib/systemd/systemd-sysctl", "/lib/systemd/systemd-sysctl"].into_iter().find(|p| Path::new(p).exists());
+    pattern_support(version("sysctl --version"), version("systemctl --version"), loader)
+}
+
+/// The command that applies the drop-in now (without sudo).
+pub fn apply_cmd(loader: Option<&str>) -> String {
+    match loader {
+        Some(path) => format!("{} {}", path, DROPIN_PATH),
+        None => format!("sysctl -p {}", DROPIN_PATH),
+    }
+}
+
+/// What a failed apply printed that matters: `sysctl -p` also echoes every setting it applied, so only its own
+/// `sysctl: …` lines are kept (all of it when there are none).
+pub fn apply_errors(out: &str) -> String {
+    let errors: Vec<&str> = out.lines().filter(|l| l.trim_start().starts_with("sysctl:")).collect();
+    if errors.is_empty() { out.trim().to_string() } else { errors.join("\n") }
 }
 
 fn read_value(key: &str) -> Option<String> {
@@ -566,13 +608,15 @@ pub fn load_state() -> SysctlState {
         .unwrap_or_default();
     let mut ifaces = external_ifaces(&names);
     ifaces.sort();
+    let (globs, loader) = load_pattern_support();
     SysctlState {
         current: KEYS.iter().map(|k| (k.to_string(), read_value(k))).collect(),
         sources,
         dropin: std::fs::read_to_string(DROPIN_PATH).ok(),
         ip_forward: read_value("net.ipv4.ip_forward"),
         ifaces: iface_gaps(&ifaces, &read_value),
-        globs: globs_supported(),
+        globs,
+        loader,
         orphan_conf: orphan_sysctl_conf(&files),
         apport: read_value("kernel.core_pattern").is_some_and(|p| p.starts_with('|') && p.contains("apport")),
         apparmor: Some(apparmor::load()),
@@ -668,7 +712,8 @@ pub fn review(s: &SysctlState) -> Vec<Finding> {
         f.push(if s.globs {
             finding.with_fix(FIX)
         } else {
-            // procps < 3.3.17 or systemd < 247: no pattern lines, and a file of sq's own would need the interface name
+            // systemd < 247, or procps < 4.0 without systemd-sysctl: no pattern lines, and a file of sq's own would need the
+            // interface name
             finding.with_details(vec![color::gray(&format!(
                 "this system's sysctl is too old for sq to set it for every interface: add \"{} = 0\" to a file in /etc/sysctl.d/",
                 g.key
@@ -923,7 +968,14 @@ fn run_update(args: &[String]) {
     println!();
     println!("will write {}:", color::cyan(DROPIN_PATH));
     println!("{}", color::gray(&sys::indent(content.trim_end())));
-    println!("then: {}", color::yellow(&sys::sudo(&format!("sysctl -p {}", DROPIN_PATH))));
+    let apply = apply_cmd(state.loader.as_deref());
+    println!("then: {}", color::yellow(&sys::sudo(&apply)));
+    if state.loader.is_some() {
+        println!(
+            "{}",
+            color::gray("(systemd-sysctl, the loader that applies the file at boot: this sysctl is too old for its pattern lines)")
+        );
+    }
     for (k, cur) in keys.iter().filter_map(|k| stricter.get(*k).map(|cur| (k, cur))) {
         println!("{}", color::gray(&format!("{} stays {}: stricter than the recommended value, sq never loosens a setting", k, cur)));
     }
@@ -949,9 +1001,10 @@ fn run_update(args: &[String]) {
         std::process::exit(1);
     }
     println!("{} wrote {}", color::green("✓"), DROPIN_PATH);
-    let (bad, out) = sys::exec_capture(&sys::sudo(&format!("sysctl -p {}", DROPIN_PATH)));
+    let loader_name = if state.loader.is_some() { "systemd-sysctl" } else { "sysctl -p" };
+    let (bad, out) = sys::exec_capture(&sys::sudo(&apply));
     if bad {
-        eprintln!("{} sysctl -p reported errors:\n{}", color::bold_red("error:"), sys::indent(out.trim()));
+        eprintln!("{} {} reported errors:\n{}", color::bold_red("error:"), loader_name, sys::indent(&apply_errors(&out)));
         if sys::container_guest().is_some() {
             eprintln!(
                 "{}",
@@ -960,7 +1013,8 @@ fn run_update(args: &[String]) {
         }
         std::process::exit(1);
     }
-    println!("{} applied with sysctl -p", color::green("✓"));
+    // systemd-sysctl skips some failed writes without an error: the values read back below decide
+    println!("{}", color::gray(&format!("ran {}, checking the values", loader_name)));
 
     let after = load_state();
     for f in review(&after).iter().filter(|f| f.message.contains("overrides")) {
@@ -1001,7 +1055,8 @@ usage: sq linux sysctl [show|review|update] [options]
             and files that override sq's at boot (a value stricter than recommended counts as matching);
             AppArmor switched off, missing from the kernel, or on without any profile loaded
   update    explain each difference (what it does, why, what it can break) and ask one yes/no question
-            per setting, then write {DROPIN_PATH} and apply it with sysctl -p
+            per setting, then write {DROPIN_PATH} and apply it with sysctl -p (with systemd-sysctl
+            where sysctl is older than procps 4.0)
 
 {update_opts}
   --exclude <keys>   skip the questions: comma-separated keys to leave out, e.g. kernel.yama.ptrace_scope;
@@ -1272,6 +1327,28 @@ mod tests {
         assert_eq!(first_version("systemd 252 (252.39-1~deb12u2)"), Some((252, 0, 0)));
         assert_eq!(first_version("sysctl from procps-ng 3.3.17"), Some((3, 3, 17)));
         assert!(first_version("sysctl from procps-ng 3.3.16").is_some_and(|v| v < (3, 3, 17)));
+
+        // pattern lines: systemd-sysctl reads them at boot from 247 on; sysctl -p only from procps 4.0 on
+        let loader = Some("/lib/systemd/systemd-sysctl");
+        assert_eq!(pattern_support(Some((4, 0, 2)), Some((252, 0, 0)), loader), (true, None), "Debian 12: sysctl -p");
+        assert_eq!(
+            pattern_support(Some((3, 3, 17)), Some((247, 0, 0)), loader),
+            (true, Some("/lib/systemd/systemd-sysctl".to_string())),
+            "Debian 11: procps 3.3.17 takes * literally, so systemd-sysctl applies the file"
+        );
+        assert_eq!(pattern_support(Some((3, 3, 17)), Some((247, 0, 0)), None), (false, None));
+        assert_eq!(pattern_support(Some((4, 0, 2)), Some((245, 0, 0)), loader), (false, None), "the boot loader decides");
+        assert_eq!(pattern_support(None, None, None), (false, None));
+        assert_eq!(apply_cmd(None), format!("sysctl -p {}", DROPIN_PATH));
+        assert_eq!(apply_cmd(loader), format!("/lib/systemd/systemd-sysctl {}", DROPIN_PATH));
+        // the Debian 11 output: every applied setting echoed, then the real errors
+        let out = "net.ipv4.tcp_syncookies = 1\nkernel.kptr_restrict = 1\n\
+                   sysctl: cannot stat /proc/sys/net/ipv4/conf/*/accept_redirects: No such file or directory\n";
+        assert_eq!(apply_errors(out), "sysctl: cannot stat /proc/sys/net/ipv4/conf/*/accept_redirects: No such file or directory");
+        assert_eq!(
+            apply_errors("Couldn't write '1' to 'kernel/kptr_restrict': Permission denied\n"),
+            "Couldn't write '1' to 'kernel/kptr_restrict': Permission denied"
+        );
         assert_eq!(first_version("BusyBox multi-call binary"), None);
 
         // /etc/sysctl.conf that nothing reads at boot
