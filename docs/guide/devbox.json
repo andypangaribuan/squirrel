@@ -1,0 +1,9 @@
+{
+  "$schema": "https://raw.githubusercontent.com/jetify-com/devbox/0.22.0/.schema/devbox.schema.json",
+  "packages": [
+    "github:NixOS/nixpkgs/55ba7f49ef2962b42cbd126522b7df5f95037679#pandoc",
+    "github:NixOS/nixpkgs/55ba7f49ef2962b42cbd126522b7df5f95037679#python3Packages.weasyprint",
+    "github:NixOS/nixpkgs/55ba7f49ef2962b42cbd126522b7df5f95037679#liberation_ttf",
+    "github:NixOS/nixpkgs/55ba7f49ef2962b42cbd126522b7df5f95037679#dejavu_fonts"
+  ]
+}

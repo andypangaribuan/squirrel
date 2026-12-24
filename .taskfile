@@ -14,6 +14,7 @@ function main {
     "check          check the code with cargo check, build, clippy and fmt"
     "test           run tests"
     "spell          run cspell to check the project words"
+    "docs           rebuild docs/squirrel-guide.pdf from md/ (macOS and Linux)"
     "clean          clean the project"
     "rmd            remove unused directories"
     "udeps          show unused dependencies"
@@ -23,9 +24,9 @@ function main {
     "debug          build the debug version of sq cli"
     "cp-release     copy the sq release version into local machine"
     "cp-debug       copy sq debug version into local machine"
-    "upload         publish a GitHub release: pick the version, build, commit, push, upload   [opt]: --dry-run"
+    "upload         publish a GitHub release: pick the version, docs, build, commit, push, upload   [opt]: --dry-run"
     "# environment"
-    "shell          open devbox shell        [opt]: --fresh (delete .cargo and .rustup directories first)"
+    "shell          open devbox shell        [opt]: --fresh (reset the global .cargo and .rustup first)"
   )
 
   local selected="$1"
@@ -38,11 +39,20 @@ function main {
     check) __run_devbox sh -c 'cargo check && cargo build && cargo clippy && cargo fmt --check' ;;
     test)  __run_devbox cargo test -q -- --test-threads=1 ;;
     spell) spell-rs ;;
+    docs)  devbox run --config docs/guide/devbox.json -- "$PWD/docs/guide/build.sh" ;;
     clean) __run_devbox cargo clean ;;
     rmd)   rm -rf .cargo .devbox .rustup debug target test-debug ;;
-    udeps) __run_devbox cargo +nightly udeps ;;
+    udeps)
+      # cargo-udeps needs a nightly compiler: installed next to 1.100.0 on first use, the default toolchain stays 1.100.0
+      __run_devbox sh -c 'rustup toolchain list | grep -q "^nightly" || rustup toolchain install nightly --profile minimal' || exit 1
+      __run_devbox cargo +nightly udeps
+      ;;
 
     release)
+      if [[ "$(uname -s)" != "Darwin" ]]; then
+        echo "❌ task release builds the macOS binary: run it on the Mac, or use release-linux here"
+        exit 1
+      fi
       mkdir -p .releases
       rm -rf .releases/sq-darwin-arm64
       __build_macos_release || exit 1
@@ -75,15 +85,13 @@ function main {
 
     debug)      __run_devbox cargo build ;;
     cp-release)
-      sudo rm -f /usr/local/bin/sq
-      sudo cp .releases/sq-darwin-arm64 /usr/local/bin/sq
-      sudo codesign -s - -f /usr/local/bin/sq
+      if [[ "$(uname -s)" == "Darwin" ]]; then
+        __install_local .releases/sq-darwin-arm64
+      else
+        __install_local ".releases/sq-linux-$(uname -m)"
+      fi
       ;;
-    cp-debug)
-      sudo rm -f /usr/local/bin/sq
-      sudo cp target/debug/sq /usr/local/bin/sq
-      sudo codesign -s - -f /usr/local/bin/sq
-      ;;
+    cp-debug) __install_local target/debug/sq ;;
 
     upload) __upload "$2" ;;
 
@@ -100,6 +108,7 @@ function main {
 
 UPLOAD_REPO="andypangaribuan/squirrel"
 UPLOAD_ASSETS=(sq-darwin-arm64 sq-linux-x86_64 sq-linux-aarch64)
+UPLOAD_DOCS=(AGENTS.md README.md md docs/squirrel-guide.pdf)
 
 # curl with the GitHub token. The token goes in on stdin (-K -), so it never appears in the process list.
 function __gh {
@@ -151,6 +160,30 @@ function __release_stale_reason {
   fi
 }
 
+# the version the docs describe (AGENTS.md)
+function __docs_version {
+  sed -nE 's/^- \*\*`sq` \(`squirrel`\):\*\* `([^`]+)`.*/\1/p' AGENTS.md
+}
+
+# write version $1 in the docs in place of the one they describe now, then rebuild the PDF
+function __sync_docs {
+  local version="$1" old
+  old=$(__docs_version)
+  if [[ -z "$old" ]]; then
+    echo "❌ the sq version was not found in AGENTS.md"
+    return 1
+  fi
+  if [[ "$old" != "$version" ]]; then
+    sed -i '' -E "s/(^|[^0-9.])${old//./\\.}(\$|[^0-9])/\\1${version}\\2/g" AGENTS.md README.md md/*.md || return 1
+    if [[ "$(__docs_version)" != "$version" ]]; then
+      echo "❌ could not set the version in the docs"
+      return 1
+    fi
+    echo "✅ docs: $old → $version (AGENTS.md, README.md, md/)"
+  fi
+  ( main docs )
+}
+
 function __upload {
   local dry_run=""
   [[ "$1" == "--dry-run" ]] && dry_run=1
@@ -161,7 +194,7 @@ function __upload {
     return 1
   fi
   local tool
-  for tool in git curl plutil shasum; do
+  for tool in git curl plutil shasum devbox; do
     command -v "$tool" >/dev/null 2>&1 || { echo "❌ $tool not found"; return 1; }
   done
 
@@ -248,18 +281,34 @@ function __upload {
     reason=$(__release_stale_reason "$version")
     [[ -n "$reason" ]] && build=1
   fi
-  [[ -n "$bump" ]] || (( ahead > 0 )) && push=1
+  (( ahead > 0 )) && push=1
   echo
   echo "plan for v$version:"
   [[ -n "$bump" ]] && { echo "  $n. set VERSION in src/main.rs: $current → $version"; n=$((n + 1)); }
+  local docs_version
+  docs_version=$(__docs_version)
+  if [[ "$docs_version" != "$version" ]]; then
+    echo "  $n. set the version in AGENTS.md, README.md and md/ ($docs_version → $version), rebuild docs/squirrel-guide.pdf"
+  else
+    echo "  $n. rebuild docs/squirrel-guide.pdf"
+  fi
+  n=$((n + 1))
   if [[ -n "$build" ]]; then
     echo "  $n. build ${UPLOAD_ASSETS[*]} ($reason)"
   else
     echo "  $n. use the binaries already in .releases (built for $version, newer than the source)"
   fi
   n=$((n + 1))
-  [[ -n "$bump" ]] && { echo "  $n. commit \"release v$version\" (src/main.rs)"; n=$((n + 1)); }
-  [[ -n "$push" ]] && { echo "  $n. push $branch to ${upstream%%/*}"; n=$((n + 1)); }
+  if [[ -n "$bump" || "$docs_version" != "$version" ]]; then
+    echo "  $n. commit \"release v$version\" (VERSION, docs and PDF), push $branch to ${upstream%%/*}"
+    n=$((n + 1))
+  elif [[ -n "$push" ]]; then
+    echo "  $n. commit the PDF if it changed, push $branch to ${upstream%%/*}"
+    n=$((n + 1))
+  else
+    echo "  $n. commit and push the PDF if it changed"
+    n=$((n + 1))
+  fi
   echo "  $n. create the GitHub release v$version as a draft, upload the ${#UPLOAD_ASSETS[@]} binaries, check their sha256, publish it"
   echo
   if [[ -n "$dry_run" ]]; then
@@ -270,7 +319,8 @@ function __upload {
   read -r -p "publish v$version? [y/N] " answer
   [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "cancelled: nothing changed"; return 0; }
 
-  # 5. bump & build (a failed build leaves the bump uncommitted)
+  # 5. bump, docs & build (a failure leaves the changes uncommitted; nothing else was uncommitted, see step 1)
+  local undo="   to undo the changes: git checkout -- src/main.rs ${UPLOAD_DOCS[*]}"
   if [[ -n "$bump" ]]; then
     sed -i '' -E "s/^const VERSION: &str = \"[^\"]+\";/const VERSION: \\&str = \"$version\";/" src/main.rs
     if [[ "$(sed -nE 's/^const VERSION: &str = "([^"]+)";.*/\1/p' src/main.rs)" != "$version" ]]; then
@@ -279,23 +329,30 @@ function __upload {
     fi
     echo "✅ VERSION = $version (src/main.rs)"
   fi
+  if ! __sync_docs "$version"; then
+    echo "❌ docs update failed: nothing was committed, pushed or released"
+    echo "$undo"
+    return 1
+  fi
   if [[ -n "$build" ]]; then
     if ! ( main release ) || ! ( main release-linux ); then
       echo "❌ build failed: nothing was committed, pushed or released"
-      [[ -n "$bump" ]] && echo "   to undo the VERSION change: git checkout src/main.rs"
+      echo "$undo"
       return 1
     fi
     reason=$(__release_stale_reason "$version")
     if [[ -n "$reason" ]]; then
       echo "❌ after the build, $reason: nothing was committed, pushed or released"
+      echo "$undo"
       return 1
     fi
   fi
 
   # 6. commit & push
-  if [[ -n "$bump" ]]; then
-    git commit -q -m "release v$version" -- src/main.rs || { echo "❌ git commit failed"; return 1; }
+  if [[ -n "$(git status --porcelain -- src/main.rs "${UPLOAD_DOCS[@]}")" ]]; then
+    git commit -q -m "release v$version" -- src/main.rs "${UPLOAD_DOCS[@]}" || { echo "❌ git commit failed"; return 1; }
     echo "✅ committed \"release v$version\""
+    push=1
   fi
   if [[ -n "$push" ]]; then
     git push -q || { echo "❌ git push failed: the release was not created (run task upload again after fixing it)"; return 1; }
@@ -339,6 +396,21 @@ function __upload {
   echo
   echo "🎉 published v$version: $(__json html_url)"
   echo "   update a machine with: sq update"
+}
+
+
+# install a built binary as /usr/local/bin/sq (macOS only runs signed binaries, Linux has no codesign)
+function __install_local {
+  local bin="$1"
+  if [[ ! -f "$bin" ]]; then
+    echo "❌ $bin not found: build it first"
+    return 1
+  fi
+  sudo rm -f /usr/local/bin/sq
+  sudo cp "$bin" /usr/local/bin/sq || return 1
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    sudo codesign -s - -f /usr/local/bin/sq
+  fi
 }
 
 
@@ -423,17 +495,32 @@ function __shell {
     echo "✅ Verified Nix daemon is running."
   fi
 
+  local user_home="$HOME"
+  if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
+    user_home=$(eval echo "~${SUDO_USER}")
+  fi
+
   if [[ $1 == "--fresh" ]]; then
-    rm -rf .cargo .rustup
+    __reset_global_rust "${user_home}/.devbox/global/rust-1.100" || return 1
   fi
 
   if [[ $EUID -eq 0 && -n "${SUDO_USER:-}" ]]; then
-    local user_home
-    user_home=$(eval echo "~${SUDO_USER}")
     sudo -u "$SUDO_USER" -H env DEVBOX_PROJECT_CWD="$PWD" devbox shell --config "${user_home}/.devbox/global/rust-1.100/devbox.json"
   else
     DEVBOX_PROJECT_CWD="$PWD" devbox shell --config ~/.devbox/global/rust-1.100/devbox.json
   fi
+}
+
+
+# delete the global CARGO_HOME / RUSTUP_HOME: the devbox init hook then installs Rust 1.100.0 again
+function __reset_global_rust {
+  local rust_dir="$1" answer
+  echo "⚠️  --fresh deletes these directories, shared by every project that uses this Devbox:"
+  echo "   ${rust_dir}/.cargo"
+  echo "   ${rust_dir}/.rustup"
+  read -r -p "delete them and download Rust again? [y/N] " answer
+  [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "cancelled: nothing deleted"; return 1; }
+  rm -rf "${rust_dir}/.cargo" "${rust_dir}/.rustup"
 }
 
 

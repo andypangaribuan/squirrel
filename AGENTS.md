@@ -8,12 +8,18 @@ Current CLI version:
 - **Cargo package:** `squirrel` (`edition = "2024"`, binary name `sq` in `Cargo.toml`)
 - **Rust toolchain:** `1.100.0` via global Devbox (`~/.devbox/global/rust-1.100/devbox.json`)
 
-Whenever you bump the version or add, modify, or remove CLI commands, flags, templates, encryption formats, or configuration schemas, you **MUST** synchronize all of the following in the same task:
+## Keep the Docs in Sync: Every Change, Every Machine
 
-1. **`src/main.rs`:** Update `VERSION` when cutting a new release.
-2. **Markdown Knowledge Base (`./md/`):** Update the affected specification files under `md/*.md` and `md/README.md`.
-3. **PDF Documentation (`./docs/`):** Regenerate `docs/squirrel-guide.pdf` so the published PDF manual stays in sync with the codebase and `./md/`.
-4. **Root `README.md`:** Update command summaries, installation steps, or prerequisites when user-facing behavior changes.
+The docs always describe the project as it is now. This applies to **every** change, enhancement, fix, or update in this repository (code, `.taskfile` tasks, templates, configuration, tooling, workflow), not only releases, and on **every** machine (Mac, Linux, or any other). In the same task as the change, you **MUST**:
+
+1. **`src/main.rs`:** Update `VERSION` when cutting a new release. `./.taskfile upload` does this itself, along with the version in the docs and the PDF. It finds the current version in the `sq` line at the top of this file, so keep that line's format.
+2. **Markdown Knowledge Base (`./md/`):** Update every `md/*.md` file (and `md/README.md`) that describes what changed.
+3. **Root `README.md` and `AGENTS.md`:** Update them when what they describe changed (commands, installation, prerequisites, workflow, rules).
+4. **PDF Documentation (`./docs/`):** After the last Markdown edit, run `./.taskfile docs` to rebuild `docs/squirrel-guide.pdf` from `md/`. Commit the PDF together with the change.
+
+- `./.taskfile docs` works the same on macOS and Linux (tools and fonts come from `docs/guide/devbox.json`), so "it can't be built on this machine" is not a reason to skip it. If it fails, fix the cause, or tell the user plainly that the PDF is out of date.
+- Never edit the PDF by hand or build it another way. Its content is `md/NN-*.md`; its cover page and styling are `docs/guide/template.html` and `docs/guide/style.css`.
+- A task is not finished while the docs are out of date. If a change needs no docs update (e.g. an internal refactor), say so.
 
 ## Read Project Documentation First (`./md`)
 

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Squirrel (sq) — CLI Reference &amp; Architecture Guide</title>
+<meta name="author" content="Andy Pangaribuan">
+</head>
+<body>
+<section class="cover">
+  <p class="kicker">CLI Reference &amp; Architecture Guide</p>
+  <p class="title">Squirrel (<span>sq</span>) CLI<br>Documentation</p>
+  <p class="lead">A fast, single-binary Rust CLI toolkit for Kubernetes operations, YAML templating &amp; AES-256-GCM secret encryption, SSH/GCP tunnel management, Linux host / VPS review &amp; configuration (ssh, firewall, users, updates, memory, disk, journal, docker), Docker formatting, git workflows, interactive selection, and Taskfile execution.</p>
+  <table class="facts">
+    <tr><th>CLI version</th><th>Rust toolchain</th><th>Edition</th><th>Binary</th></tr>
+    <tr><td>$version$</td><td>$rust$ (Global Devbox)</td><td>Rust $edition$</td><td>sq</td></tr>
+  </table>
+  <p class="contents">Contents</p>
+  $toc$
+  <p class="subtitle">Quick Install</p>
+<pre><code>sudo rm -rf /usr/local/bin/sq &amp;&amp; \
+sudo curl -L https://github.com/andypangaribuan/squirrel/releases/latest/download/sq-`uname -s`-`uname -m` -o /usr/local/bin/sq &amp;&amp; \
+sudo chmod +x /usr/local/bin/sq</code></pre>
+  <p>Run <code>sq prereq</code> to check third-party tools for your OS, <code>sq --help</code> for commands, and <code>sq -i</code> for the interactive launcher.</p>
+</section>
+$body$
+</body>
+</html>

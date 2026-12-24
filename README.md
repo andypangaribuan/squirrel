@@ -76,10 +76,11 @@ This project uses Rust `1.100.0` via global Devbox (`~/.devbox/global/rust-1.100
 ./.taskfile shell       # Open Devbox shell (starts Nix daemon if needed)
 ./.taskfile check       # cargo check, build, clippy, and rustfmt check
 ./.taskfile test        # Run unit tests
-./.taskfile release     # Build release binary (.releases/sq-darwin-arm64)
+./.taskfile docs        # Rebuild docs/squirrel-guide.pdf from md/ (macOS and Linux)
+./.taskfile release     # Build the macOS release binary, on a Mac (.releases/sq-darwin-arm64)
 ./.taskfile release-linux [x86_64|aarch64]  # Static musl binaries via cross (.releases/sq-linux-<arch>, both by default)
-./.taskfile cp-release  # Install release binary to /usr/local/bin/sq
-./.taskfile upload [--dry-run]  # Publish a GitHub release (version prompt, build, commit, push, upload)
+./.taskfile cp-release  # Install this machine's release binary (macOS or Linux) to /usr/local/bin/sq
+./.taskfile upload [--dry-run]  # Publish a GitHub release (version prompt, docs & PDF, build, commit, push, upload)
 ```
 
 ## Versioning
@@ -90,9 +91,10 @@ We use [SemVer](http://semver.org/) for versioning. For the versions available, 
 
 1. Shows the latest release on GitHub, `VERSION` in `src/main.rs`, and a recommended version (`VERSION` when it is newer than the latest release, otherwise the next patch), then asks `version [2.1.24]:`.
 2. Shows the plan and asks `publish v2.1.24? [y/N]`:
-   - When the version differs from `VERSION`, it is set in `src/main.rs` and committed as `release v2.1.24`.
+   - When the version differs from `VERSION`, it is set in `src/main.rs`.
+   - The docs follow: the version is updated in `AGENTS.md`, `README.md` and `md/`, and `docs/squirrel-guide.pdf` is rebuilt.
    - The 3 binaries (`sq-darwin-arm64`, `sq-linux-x86_64`, `sq-linux-aarch64`) are rebuilt when `VERSION` changes or `.releases` is missing a binary, holds one older than the source, or holds one built for another version.
-   - The branch is pushed if needed.
+   - Whatever changed (`VERSION`, docs, PDF) is committed together as `release v2.1.24`, and the branch is pushed if needed. If the docs or a build fail, nothing is committed, and the command to undo the changes is shown.
 3. Creates the release as a **draft**, uploads the binaries, checks each SHA-256 against what GitHub stored, then publishes it as the latest release. If an upload fails, the draft is deleted, so `sq update` never sees a release with a missing binary.
 
 It refuses before changing anything when there are uncommitted or untracked files, the branch is behind its upstream, the version isn't newer than the latest release, or the tag already exists. The GitHub token is `$GITHUB_TOKEN` or the one `git push` uses (`git credential fill`, e.g. the macOS keychain or `sq git`), and it is passed to curl on stdin, never on the command line. `--dry-run` stops after the plan.

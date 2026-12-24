@@ -1,0 +1,52 @@
+/* fonts come from docs/guide/devbox.json, so the PDF looks the same whatever machine builds it */
+@font-face { font-family: Guide; src: url(.devbox/nix/profile/default/share/fonts/truetype/LiberationSans-Regular.ttf); }
+@font-face { font-family: Guide; font-weight: bold; src: url(.devbox/nix/profile/default/share/fonts/truetype/LiberationSans-Bold.ttf); }
+@font-face { font-family: Guide; font-style: italic; src: url(.devbox/nix/profile/default/share/fonts/truetype/LiberationSans-Italic.ttf); }
+@font-face { font-family: Guide Mono; src: url(.devbox/nix/profile/default/share/fonts/truetype/DejaVuSansMono.ttf); }
+@font-face { font-family: Guide Mono; font-weight: bold; src: url(.devbox/nix/profile/default/share/fonts/truetype/DejaVuSansMono-Bold.ttf); }
+@font-face { font-family: Guide Symbols; src: url(.devbox/nix/profile/default/share/fonts/truetype/DejaVuSans.ttf); }
+
+@page {
+  size: A4;
+  margin: 16mm 16mm 18mm;
+  @bottom-right { content: counter(page) " / " counter(pages); font: 7.5pt Guide; color: #6b7280; }
+}
+@page :first { margin-top: 28mm; @bottom-right { content: none; } }
+
+body { margin: 0; font: 9.5pt/1.55 Guide, Guide Symbols; color: #1f2328; }
+a { color: #0b57a4; text-decoration: none; }
+hr { border: 0; border-top: 0.75pt solid #d8dee4; margin: 14pt 0; }
+
+h1 { break-before: page; font-size: 19pt; line-height: 1.25; margin: 0 0 14pt; padding-bottom: 7pt; border-bottom: 1.5pt solid #0f7b5f; }
+h2 { font-size: 14pt; color: #0b57a4; margin: 20pt 0 10pt; padding-bottom: 5pt; border-bottom: 0.75pt solid #d8dee4; }
+h3 { font-size: 11.5pt; margin: 16pt 0 6pt; }
+h4 { font-size: 10pt; margin: 12pt 0 5pt; }
+h1, h2, h3, h4 { break-after: avoid; }
+
+ul, ol { padding-left: 17pt; margin: 6pt 0; }
+li { margin: 2pt 0; }
+li > p { margin: 2pt 0; }
+li > ul, li > ol { margin: 0; }
+
+code { font: 0.86em Guide Mono, Guide Symbols; background: #eff1f4; border-radius: 3pt; padding: 1pt 3pt; overflow-wrap: anywhere; }
+h1 code, h2 code, h3 code, h4 code { font-weight: bold; }
+pre { break-inside: avoid; background: #f5f6f8; border-left: 1.5pt solid #0f7b5f; padding: 7pt 9pt; margin: 8pt 0; font: 7.6pt/1.5 Guide Mono, Guide Symbols; white-space: pre-wrap; overflow-wrap: anywhere; }
+pre code { font: inherit; background: none; padding: 0; }
+
+table { width: 100%; border-collapse: collapse; margin: 9pt 0; font-size: 8pt; line-height: 1.5; }
+th, td { border: 0.75pt solid #d8dee4; padding: 4pt 5pt; text-align: left; vertical-align: top; }
+th { background: #eef1f6; }
+td code { overflow-wrap: break-word; }  /* columns are never narrower than their longest word */
+tr { break-inside: avoid; }
+
+.cover .kicker { font-size: 7.5pt; font-weight: bold; letter-spacing: 1.4pt; text-transform: uppercase; color: #0f7b5f; margin: 0 0 6pt; }
+.cover .title { font-size: 30pt; font-weight: bold; line-height: 1.2; margin: 0 0 16pt; }
+.cover .title span { font-family: Guide Mono; color: #0f7b5f; }
+.cover .lead { font-size: 11pt; line-height: 1.65; color: #424a53; margin: 0 0 16pt; }
+.cover .facts { width: auto; margin: 0 0 16pt; }
+.cover .facts th, .cover .facts td { border: 0; background: none; padding: 0 22pt 2pt 0; }
+.cover .facts th { font-size: 6.5pt; letter-spacing: 1pt; text-transform: uppercase; color: #57606a; }
+.cover .contents { border-top: 0.75pt solid #d8dee4; padding-top: 9pt; margin: 0 0 6pt; font-weight: bold; font-size: 9pt; letter-spacing: 1.2pt; text-transform: uppercase; color: #0b57a4; }
+.cover ul { list-style: none; padding-left: 0; margin-bottom: 16pt; }
+.cover ul a { color: inherit; }
+.cover .subtitle { font-size: 11.5pt; font-weight: bold; margin: 0 0 6pt; }

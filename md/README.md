@@ -10,7 +10,7 @@ Welcome to **Squirrel (`sq`)**, a fast, single-binary Rust CLI toolkit (`v2.1.35
 >
 > 1. **Read First:** Whenever a new agent session starts on this repository, read the markdown files in `./md/` first to understand the CLI's commands, flags, architecture, file formats, and conventions.
 > 2. **Always Use Global Devbox Rust (`rust-1.100`):** Never invoke local/Homebrew `cargo`, `rustc`, `clippy`, or `rustfmt` directly when `DEVBOX_SHELL_ENABLED` is not `"1"`. Always run Rust commands through `~/.devbox/global/rust-1.100/devbox.json` (see `AGENTS.md`).
-> 3. **Keep `./md/`, `./docs/`, and `README.md` Synchronized:** Whenever any command, flag, template directive, tunnel schema field, encryption format, or `.taskfile` task is added, updated, or removed, update the corresponding files in `./md/`, regenerate `docs/squirrel-guide.pdf`, and update `README.md` in the same task.
+> 3. **Keep `./md/`, `./docs/`, and `README.md` Synchronized:** This applies to every change, enhancement, or update, on every machine (Mac, Linux, or any other). In the same task, update the files in `./md/` that describe what changed and `README.md`, then run `./.taskfile docs` to rebuild `docs/squirrel-guide.pdf` (see `AGENTS.md`).
 
 ---
 
@@ -27,6 +27,7 @@ squirrel/
 ├── cspell.json         # Spell-check configuration
 ├── entitlements.plist  # macOS codesigning entitlements
 ├── docs/               # Published PDF documentation (`squirrel-guide.pdf`)
+│   └── guide/          # PDF generator: `build.sh`, cover template, stylesheet, pinned tools (`devbox.json`)
 ├── md/                 # Detailed Markdown specifications & agent knowledge base (Single Source of Truth)
 ├── src/                # Rust source code
 │   ├── main.rs         # CLI entry point, version constant (`2.1.35`), top-level command dispatch
@@ -69,7 +70,10 @@ All build and test commands use the global Devbox `rust-1.100` toolchain (`~/.de
 # Run all unit tests
 ./.taskfile test
 
-# Build release binary for macOS arm64 (.releases/sq-darwin-arm64)
+# Rebuild docs/squirrel-guide.pdf from md/ (macOS and Linux)
+./.taskfile docs
+
+# Build release binary for macOS arm64 (.releases/sq-darwin-arm64); on Linux use release-linux
 ./.taskfile release
 
 # Install built release binary to /usr/local/bin/sq
@@ -95,4 +99,4 @@ All build and test commands use the global Devbox `rust-1.100` toolchain (`~/.de
 
 ## Published PDF Guide (`./docs/`)
 
-- **[docs/squirrel-guide.pdf](../docs/squirrel-guide.pdf)** — Complete printable/shareable documentation covering installation, every `sq` command, configuration schemas, Kubernetes templating, secret encryption, and tunnel management.
+- **[docs/squirrel-guide.pdf](../docs/squirrel-guide.pdf)** — Complete printable/shareable documentation covering installation, every `sq` command, configuration schemas, Kubernetes templating, secret encryption, and tunnel management. Built from the numbered files above by `./.taskfile docs`; never edited by hand.
