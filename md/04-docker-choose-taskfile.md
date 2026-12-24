@@ -363,3 +363,53 @@ Implemented in `src/cli/tmux.rs`:
 | `sq tmux --w<num>` | `tmux resize-pane -x <num>%` | Resize pane width percentage (requires `$TMUX`) |
 | `sq tmux --h<num>` | `tmux resize-pane -y <num>%` | Resize pane height percentage (requires `$TMUX`) |
 | `sq tmux <other...>` | `tmux <other...>` | Direct pass-through to `tmux` |
+
+---
+
+## 9. Listening Ports (`sq port`)
+
+Implemented in `src/cli/port.rs`. Shows which TCP and UDP ports are in use on this machine, who can reach them, and which process holds them.
+
+```bash
+sq port                  # help
+sq port show             # every listening port
+sq port show local       # bound to loopback only (127.0.0.1)
+sq port show public      # bound to every address (0.0.0.0)
+sq port 15683            # search one port
+sq port 1568%            # search with wildcards, like SQL LIKE
+```
+
+### Scope
+
+| Scope | Bound to | Who can reach it | Shown by |
+| :--- | :--- | :--- | :--- |
+| `local` | `127.0.0.0/8`, `::1` | This machine only | `show`, `show local`, search |
+| `public` | `0.0.0.0`, `::`, `*` | Every network the machine is on, unless a firewall blocks it | `show`, `show public`, search |
+| `interface` | One address of the machine (LAN, VPN such as Tailscale, Docker bridge) | That network only | `show`, search |
+
+`show public` ends with a note that counts the `interface` ports it left out.
+
+### Search
+
+- A plain number matches that port only: `80` does not find `8080`.
+- `%` stands for any digits (also none) and `_` for exactly one: `1568%` starts with 1568, `%80` ends with 80, `%56%` contains 56, `1_683` matches 15683.
+- The search covers all scopes. The exit code is `1` when nothing matches, so a script can test whether a port is free.
+
+### Columns
+
+| Column | Content |
+| :--- | :--- |
+| `SCOPE`, `PORT`, `PROTO`, `ADDRESS` | IPv4 and IPv6 sockets of one process on the same port are one row |
+| `PROCESS` | Full process name; the container name for a port published by Docker; the systemd service when the process is not visible |
+| `PID` | `1616 +1` means one more process shares the port; `-` means not visible without root |
+| `USER` | Owner of the process |
+| `LOCATION` | The executable, and the directory it runs in when that differs: `/usr/bin/node (in ~/app)`. For a container: its image and the port inside the container. For a systemd service: the program it starts |
+
+Rows are sorted by scope, then port. Colors are off when the output is not a terminal or `NO_COLOR` is set. Notes go to stderr, so the table can be piped.
+
+### Sources & Privileges
+
+- **Linux:** `ss -tulnpeH`, and `/proc/<pid>` for the executable and directory. Without root, the PID of another user's process is hidden, but its port, user, and systemd service are still shown.
+- **macOS** (or a Linux without `ss`): `lsof`, once for TCP and once for UDP, plus `ps` for the executable. Without root, `lsof` lists your own processes only, and a note says so.
+- `sq port` never calls `sudo` itself. Run `sudo sq port show` to see every process.
+- **Containers:** `docker ps` is read only when a listed port may belong to Docker. A helper command that does not answer within 5 seconds is skipped.

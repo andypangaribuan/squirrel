@@ -35,6 +35,7 @@ const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
         "utilities",
         &[
             ("ls", "show files and directories in a colorized tree list"),
+            ("port", "show listening ports (local & public) and the process behind each"),
             ("tmux", "manage tmux sessions, splits & panes with shortcuts"),
             ("choose", "interactive fuzzy item selector with fzf"),
             ("taskfile", "parse and execute .taskfile tasks"),
@@ -74,6 +75,7 @@ fn dispatch_command(cmd: &str, args: &[String]) {
         "kube" => cli::kube::run(args),
         "linux" => cli::linux::run(args),
         "ls" => cli::ls::run(args),
+        "port" => cli::port::run(args),
         "prereq" => cli::prereq::run(args),
         "ssh" => cli::ssh::run(args),
         "ssh-tunnel" => cli::ssh_tunnel::run(args),
@@ -185,8 +187,8 @@ mod tests {
     fn test_render_interactive_commands_groups_and_separators() {
         let full = render_interactive_commands("");
         let lines: Vec<&str> = full.lines().collect();
-        // 4 headers + 3 separators + 14 commands = 21 lines
-        assert_eq!(lines.len(), 21);
+        // 4 headers + 3 separators + 15 commands = 22 lines
+        assert_eq!(lines.len(), 22);
         assert!(lines[0].starts_with("H\t") && lines[0].contains("git"));
         assert!(lines[1].starts_with("I\t") && key_of(lines[1]) == "git");
         // separator: moving down skips it and the next header, moving up returns to the item above

@@ -834,3 +834,45 @@ fn test_docker_flags_tunnel_unset_home_and_prereq() {
     let prereq_out = String::from_utf8_lossy(&prereq.stdout);
     assert!(prereq_out.contains("fzf") && prereq_out.contains("kubectl"), "unexpected prereq output:\n{}", prereq_out);
 }
+
+#[test]
+fn test_port_lists_and_searches_listening_ports() {
+    let tmp = TempDir::new("port");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let sq = |args: &[&str]| sq_cmd(&home, tmp.path()).arg("port").args(args).output().unwrap();
+    let text = |o: &Output| String::from_utf8_lossy(&o.stdout).into_owned();
+
+    let help = sq(&[]);
+    assert!(help.status.success() && text(&help).contains("sq port <command>"));
+    for bad in [&["show", "nope"][..], &["nope"], &["0"], &["65536"], &["80", "81"], &["show", "local", "x"]] {
+        assert_eq!(sq(bad).status.code(), Some(1), "sq port {:?} must be refused", bad);
+    }
+
+    // the rest needs ss or lsof
+    if !["ss", "lsof"].iter().any(|bin| Command::new(bin).arg("-v").output().is_ok()) {
+        return;
+    }
+    let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let public = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let (tcp, udp) = (local.local_addr().unwrap().port().to_string(), public.local_addr().unwrap().port().to_string());
+    let pid = std::process::id().to_string();
+    let has = |out: &str, scope: &str, port: &str, proto: &str| {
+        out.lines().any(|l| {
+            let cols: Vec<&str> = l.split_whitespace().collect();
+            cols.starts_with(&[scope, port, proto]) && cols.contains(&pid.as_str())
+        })
+    };
+
+    let all = text(&sq(&["show"]));
+    assert!(has(&all, "local", &tcp, "tcp") && has(&all, "public", &udp, "udp"), "{}", all);
+    let only_local = text(&sq(&["show", "local"]));
+    assert!(has(&only_local, "local", &tcp, "tcp") && !has(&only_local, "public", &udp, "udp"));
+    let only_public = text(&sq(&["show", "public"]));
+    assert!(has(&only_public, "public", &udp, "udp") && !has(&only_public, "local", &tcp, "tcp"));
+
+    assert!(has(&text(&sq(&[&tcp])), "local", &tcp, "tcp"));
+    assert!(has(&text(&sq(&[&format!("{}%", &tcp[..3])])), "local", &tcp, "tcp"));
+    drop(local);
+    assert_eq!(sq(&[&tcp]).status.code(), Some(1), "a free port is exit code 1");
+}
