@@ -11,25 +11,49 @@
 //!
 //! Each topic exposes `show` / `review` and, where it makes sense, `update` / `clean` (+ `upgrade` and the
 //! read-only `release` briefing for updates), and contributes its findings to the all-topics `sq linux review`.
+//! Three commands work across the topics: `accept` (findings that are fine here), `history` (what sq changed, and
+//! undo) and the topic `watch` (the review by itself, with a message when something changes).
 
+mod accept;
 mod apparmor;
+mod auth_log;
+mod backup;
+mod certs;
+mod crontab;
 mod disk;
 mod docker;
+mod finding;
 mod firewall;
+mod history;
+mod intrusion;
+mod jobs;
 mod journal;
 mod logins;
 mod memory;
+mod net;
+mod netfilter;
+mod notify;
+mod proc;
+mod revert;
+mod review;
+mod root_shell;
 mod services;
+mod shell;
 mod ssh;
-mod sys;
+mod ssh_keys;
+mod ssh_live;
+mod sudoers;
+pub mod sys;
 mod sysctl;
 mod time;
+mod unused;
 mod updates;
 mod updates_release;
 mod users;
+mod watch;
 
 use crate::{color, util};
-use sys::{Finding, Level};
+use sys::Finding;
 
 pub struct Topic {
     pub name: &'static str,
@@ -45,7 +69,7 @@ const TOPICS: &[Topic] = &[
         name: "ssh",
         group: "security",
         actions: "show review update",
-        about: "sshd login: password & root login, MaxAuthTries, port (auto-revert)",
+        about: "who can log in and how: passwords, root, keys, port (auto-revert)",
         review: ssh::collect_review,
         run: ssh::run,
     },
@@ -53,7 +77,7 @@ const TOPICS: &[Topic] = &[
         name: "firewall",
         group: "security",
         actions: "show review update",
-        about: "ufw: deny incoming, SSH always open, allowed ports (auto-revert)",
+        about: "ufw: deny incoming, SSH stays open, allowed ports (auto-revert)",
         review: firewall::collect_review,
         run: firewall::run,
     },
@@ -61,7 +85,7 @@ const TOPICS: &[Topic] = &[
         name: "users",
         group: "security",
         actions: "show review",
-        about: "accounts, empty passwords, sudo / NOPASSWD, SSH keys (review only)",
+        about: "accounts, empty passwords, sudo / NOPASSWD, SSH keys",
         review: users::collect_review,
         run: users::run,
     },
@@ -69,7 +93,7 @@ const TOPICS: &[Topic] = &[
         name: "logins",
         group: "security",
         actions: "show review",
-        about: "SSH logins, failed SSH attempts per address, sudo use & refusals (review only)",
+        about: "SSH logins, failed attempts per address, sudo use & refusals",
         review: logins::collect_review,
         run: logins::run,
     },
@@ -77,15 +101,31 @@ const TOPICS: &[Topic] = &[
         name: "sysctl",
         group: "security",
         actions: "show review update",
-        about: "kernel & network hardening settings; AppArmor state",
+        about: "kernel & network hardening, forwarding for containers, AppArmor",
         review: sysctl::collect_review,
         run: sysctl::run,
+    },
+    Topic {
+        name: "certs",
+        group: "security",
+        actions: "show review",
+        about: "TLS certificates that run out, or were renewed but not loaded",
+        review: certs::collect_review,
+        run: certs::run,
+    },
+    Topic {
+        name: "intrusion",
+        group: "security",
+        actions: "show review update",
+        about: "signs of a break-in; keys, accounts & jobs that are new since then",
+        review: intrusion::collect_review,
+        run: intrusion::run,
     },
     Topic {
         name: "updates",
         group: "maintenance",
         actions: "show review release update upgrade clean",
-        about: "pending & security updates, reboot needed, unattended-upgrades, release briefing",
+        about: "pending & security updates, reboot needed, the next Debian release",
         review: updates::collect_review,
         run: updates::run,
     },
@@ -93,7 +133,7 @@ const TOPICS: &[Topic] = &[
         name: "time",
         group: "maintenance",
         actions: "show review update",
-        about: "clock sync (chrony / timesyncd) & timezone",
+        about: "clock sync (chrony, timesyncd, ntpd) & timezone",
         review: time::collect_review,
         run: time::run,
     },
@@ -101,7 +141,7 @@ const TOPICS: &[Topic] = &[
         name: "memory",
         group: "maintenance",
         actions: "show review update",
-        about: "RAM, swap, OOM kills & pressure; swapfile & vm.swappiness",
+        about: "RAM, swap, OOM kills, pressure, crashes; swapfile & swappiness",
         review: memory::collect_review,
         run: memory::run,
     },
@@ -109,7 +149,7 @@ const TOPICS: &[Topic] = &[
         name: "disk",
         group: "maintenance",
         actions: "show review clean",
-        about: "filesystem & inode usage, space users, guided cleanup",
+        about: "how full & how fast it fills, disk errors, RAID, SMART, cleanup",
         review: disk::collect_review,
         run: disk::run,
     },
@@ -117,7 +157,7 @@ const TOPICS: &[Topic] = &[
         name: "journal",
         group: "maintenance",
         actions: "show review update clean",
-        about: "systemd-journald disk usage, size limit & cleanup",
+        about: "how far back the system log goes, its size limit, cleanup",
         review: journal::collect_review,
         run: journal::run,
     },
@@ -125,7 +165,7 @@ const TOPICS: &[Topic] = &[
         name: "docker",
         group: "maintenance",
         actions: "show review update clean",
-        about: "container log limits & cleanup; published ports past ufw, privileged, socket; image age",
+        about: "log limits, ports past ufw, privileged containers, image age, cleanup",
         review: docker::collect_review,
         run: docker::run,
     },
@@ -133,21 +173,49 @@ const TOPICS: &[Topic] = &[
         name: "services",
         group: "maintenance",
         actions: "show review",
-        about: "failed & restarting services, scheduled jobs (timers, cron), containers (review only)",
+        about: "failed & restarting services, timers & cron jobs, containers",
         review: services::collect_review,
         run: services::run,
     },
+    Topic {
+        name: "backup",
+        group: "maintenance",
+        actions: "show review update",
+        about: "databases nobody backs up; backups that failed, stopped or shrank",
+        review: backup::collect_review,
+        run: backup::run,
+    },
+    Topic {
+        name: "watch",
+        group: "maintenance",
+        actions: "show review update test remove",
+        about: "the review by itself, with a message when something changes",
+        review: watch::collect_review,
+        run: watch::run,
+    },
 ];
+
+/// What can follow this command (`sq linux ssh`), for the word closest to a mistyped one.
+fn actions_of(cmd: &str) -> Vec<&'static str> {
+    let topic = cmd.rsplit(' ').next().unwrap_or("");
+    TOPICS.iter().find(|t| t.name == topic).map_or(vec!["show", "undo"], |t| t.actions.split(' ').collect())
+}
 
 pub fn run(args: &[String]) {
     sys::init_env();
+    history::begin(args);
     match args.first().map(String::as_str) {
         None | Some("-h" | "--help" | "help") => print_help(),
-        Some("review") => run_review_all(&args[1..]),
+        Some("review") => review::run(&args[1..]),
+        Some("accept") => accept::run(&args[1..]),
+        Some("history") => history::run(&args[1..]),
         Some(name) => match TOPICS.iter().find(|t| t.name == name) {
             Some(topic) => (topic.run)(&args[1..]),
             None => {
                 eprintln!("{} unknown topic or action: {}", color::bold_red("sq linux:"), name);
+                if let Some(near) = util::closest_word(name, TOPICS.iter().map(|t| t.name).chain(["review", "accept", "history"])) {
+                    eprintln!("  did you mean {}?", color::yellow(&format!("sq linux {}", near)));
+                }
                 eprintln!("  see {}", color::yellow("sq linux --help"));
                 std::process::exit(1);
             }
@@ -155,92 +223,17 @@ pub fn run(args: &[String]) {
     }
 }
 
-fn run_review_all(args: &[String]) {
-    let mut no_sudo = false;
-    let mut selected: Vec<&Topic> = Vec::new();
-    for a in args {
-        match a.as_str() {
-            "-h" | "--help" => return print_help(),
-            "--no-sudo" => no_sudo = true,
-            name => match TOPICS.iter().find(|t| t.name == name) {
-                Some(t) => selected.push(t),
-                None => {
-                    eprintln!("{} unknown topic or option for review: {}", color::bold_red("sq linux:"), name);
-                    eprintln!("  see {}", color::yellow("sq linux --help"));
-                    std::process::exit(1);
-                }
-            },
-        }
-    }
-    if selected.is_empty() {
-        selected = TOPICS.iter().collect();
-    }
-
-    sys::require_linux(false);
-    sys::prepare_root_reads(no_sudo);
-    let os = sys::read_os_release();
-    let results: Vec<(&str, Vec<Finding>)> = selected.iter().map(|t| (t.name, (t.review)())).collect();
-    util::print(render_review_all(&os.label(), sys::root_reads_available(), &results));
-}
-
-fn render_review_all(os_label: &str, root: bool, results: &[(&str, Vec<Finding>)]) -> String {
-    let mut header = format!("{} {}", color::bold_green("linux review"), color::gray(os_label));
-    if !root {
-        header.push_str(&color::gray("   (without root: some checks skipped)"));
-    }
-    let mut lines = vec![header];
-    let mut attention: Vec<&str> = Vec::new();
-
-    // a finding two topics share (Docker's public ports: firewall and docker) is shown under the first one only
-    let mut printed: Vec<(&str, &str)> = Vec::new();
-    for (name, findings) in results {
-        lines.push(String::new());
-        lines.push(color::cyan(name));
-        let mut earlier: Vec<&str> = Vec::new();
-        let own: Vec<&Finding> = findings
-            .iter()
-            .filter(|f| match printed.iter().find(|(_, msg)| *msg == f.message) {
-                Some((topic, _)) => {
-                    if !earlier.contains(topic) {
-                        earlier.push(topic);
-                    }
-                    false
-                }
-                None => true,
-            })
-            .collect();
-        let mut shown: Vec<Finding> = own.iter().map(|f| (*f).clone()).collect();
-        if sys::worst_level(&shown) >= Level::Warn {
-            attention.push(name);
-        }
-        if !earlier.is_empty() {
-            let n = findings.len() - own.len();
-            shown.push(Finding::new(Level::Info, format!("{} more shown under {} above", n, earlier.join(", "))));
-        }
-        lines.extend(sys::render_findings(&shown));
-        printed.extend(own.iter().map(|f| (*name, f.message.as_str())));
-    }
-
-    let ok = results.len() - attention.len();
-    let topic_word = if results.len() == 1 { "topic" } else { "topics" };
-    let attention_label = if attention.is_empty() {
-        "0 need attention".to_string()
-    } else {
-        color::yellow(&format!("{} need attention ({})", attention.len(), attention.join(", ")))
-    };
-    lines.push(String::new());
-    lines.push(format!("{} {} {} · {} ok · {}", color::gray("summary:"), results.len(), topic_word, ok, attention_label));
-    lines.join("\n")
-}
-
 fn topic_lines(group: &str) -> String {
+    // `show` and `review` are the same everywhere: only what a topic can do besides them
+    let more = |t: &Topic| t.actions.split(' ').filter(|a| !matches!(*a, "show" | "review")).collect::<Vec<_>>().join("|");
     let name_w = TOPICS.iter().map(|t| t.name.len()).max().unwrap_or(8);
-    let actions_w = TOPICS.iter().map(|t| t.actions.len()).max().unwrap_or(10) + 2;
+    let actions_w = TOPICS.iter().map(|t| more(t).len()).max().unwrap_or(10) + 2;
     TOPICS
         .iter()
         .filter(|t| t.group == group)
         .map(|t| {
-            let actions = format!("{:<w$}", format!("[{}]", t.actions.replace(' ', "|")), w = actions_w);
+            let more = more(t);
+            let actions = format!("{:<w$}", if more.is_empty() { more } else { format!("[{}]", more) }, w = actions_w);
             format!("  {:<name_w$}   {} {}", t.name, color::gray(&actions), t.about, name_w = name_w)
         })
         .collect::<Vec<_>>()
@@ -253,15 +246,18 @@ fn print_help() {
     let actions = color::bold_green("actions:");
     let examples = color::bold_green("examples:");
     let options = color::bold_green("options:");
+    let review_options = color::bold_green("review options:");
+    let every = color::gray("each has show and review; what else it can do is in brackets");
     let security_lines = topic_lines("security");
     let maintenance_lines = topic_lines("maintenance");
     util::print(format!(
         r#"
 info : show, review & update Linux host configuration (Debian / Ubuntu), e.g. a VPS
-usage: sq linux review [topic ...] [--no-sudo]
+usage: sq linux review [topic ...] [options]
        sq linux <topic> [action] [options]
+       sq linux accept | history [options]
 
-{security}
+{security} {every}
 {security_lines}
 
 {maintenance}
@@ -269,16 +265,28 @@ usage: sq linux review [topic ...] [--no-sudo]
 
 {actions}
   review             review every topic (or the ones listed) and summarize what needs attention
+  accept             pick the findings that are fine here: they stay out of the review until they get worse
+  history            what sq changed on this server; `history undo` takes the last change back
   <topic>            show the topic's current state (same as `<topic> show`)
   <topic> review     check the topic against recommended values and print the fix
   <topic> update     write recommended configuration (prompts for each value with a hint)
   <topic> clean      one-off cleanup (prompts for each step)
   updates upgrade    install this release's pending updates: every version change is shown before you decide
   updates release    read-only briefing for the upgrade to the next Debian release (sq never runs that one)
+  intrusion update   record today's keys, accounts and jobs as normal; the review then says what is new
+  watch update       set up the review by itself, with a message when something changes
+
+{review_options}
+  --host <a,b>       review other servers over SSH (names as for ssh; sq has to be installed there)
+  --all              also show what you accepted; with --host every finding, not only what needs attention
+  --exit-code        exit with 0 (nothing), 2 (⚠) or 3 (✗, or a server that did not answer); 1 is an error
+  --json             the result for a program
+  --ids              the name of each finding, for sq linux accept
 
 {examples}
   sq linux review
   sq linux review ssh firewall
+  sq linux review --host web-1,web-2
   sq linux ssh update
   sq linux firewall update --allow 80/tcp,443/tcp
   sq linux updates upgrade --dry-run
@@ -287,13 +295,15 @@ usage: sq linux review [topic ...] [--no-sudo]
   sq linux services review
   sq linux memory update --swap 2G
   sq linux disk clean
+  sq linux history undo
 
 {options}
-  --no-sudo     review/show: never ask for the sudo password (root-only checks are skipped)
-  -h, --help    show this help message (also: sq linux <topic> --help)
+  --no-sudo          review/show: never ask for the sudo password (root-only checks are skipped)
+  -h, --help         show this help message (also: sq linux <topic> --help)
 
 safety: ssh and firewall updates schedule an automatic revert (systemd-run) and ask you to confirm a
-        fresh SSH login within {secs}s; without a "yes" (or if your session drops) the change is undone."#,
+        fresh SSH login within {secs}s; without a "yes" (or if your session drops) the change is undone.
+        Every file sq changes is copied first: sq linux history shows the change and takes it back."#,
         secs = sys::REVERT_SECS
     ));
 }
@@ -303,45 +313,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_render_review_all_counts_attention() {
-        let results = vec![
-            ("journal", vec![Finding::new(Level::Fail, "SystemMaxUse not set").with_fix("sq linux journal update")]),
-            ("other", vec![Finding::new(Level::Ok, "fine"), Finding::new(Level::Info, "optional")]),
-        ];
-        let out = render_review_all("Debian GNU/Linux 12 (bookworm)", true, &results);
-        assert!(out.contains("Debian GNU/Linux 12 (bookworm)"));
-        assert!(out.contains("journal") && out.contains("SystemMaxUse not set"));
-        assert!(out.contains("2 topics · 1 ok · "));
-        assert!(out.contains("1 need attention (journal)"));
-        assert!(!out.contains("without root"));
-        assert!(render_review_all("x", false, &results).contains("without root"));
-    }
-
-    #[test]
-    fn test_review_all_shared_findings() {
-        let port = || Finding::new(Level::Warn, "container alist publishes 5244/tcp to everyone");
-        let results = vec![
-            ("firewall", vec![Finding::new(Level::Ok, "ufw active"), port()]),
-            ("docker", vec![port(), Finding::new(Level::Ok, "log limits set")]),
-        ];
-        let out = render_review_all("x", true, &results);
-        assert_eq!(out.matches("container alist publishes 5244/tcp").count(), 1, "{}", out);
-        assert!(out.contains("1 more shown under firewall above"), "{}", out);
-        assert!(out.contains("1 need attention (firewall)"), "{}", out);
-    }
-
-    #[test]
     fn test_topics_registry() {
         let names: Vec<&str> = TOPICS.iter().map(|t| t.name).collect();
         assert_eq!(
             names,
-            vec!["ssh", "firewall", "users", "logins", "sysctl", "updates", "time", "memory", "disk", "journal", "docker", "services"]
+            vec![
+                "ssh",
+                "firewall",
+                "users",
+                "logins",
+                "sysctl",
+                "certs",
+                "intrusion",
+                "updates",
+                "time",
+                "memory",
+                "disk",
+                "journal",
+                "docker",
+                "services",
+                "backup",
+                "watch"
+            ]
         );
         assert!(TOPICS.iter().all(|t| t.group == "security" || t.group == "maintenance"));
         assert!(TOPICS.iter().all(|t| t.actions.starts_with("show review")));
         // every action the help lists for a topic is one its runner knows (updates: the release briefing too)
         let updates = TOPICS.iter().find(|t| t.name == "updates").unwrap();
         assert_eq!(updates.actions, "show review release update upgrade clean");
-        assert!(topic_lines("maintenance").contains("[show|review|release|update|upgrade|clean]"));
+        assert!(topic_lines("maintenance").contains("[release|update|upgrade|clean]"));
     }
 }

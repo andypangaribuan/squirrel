@@ -18,7 +18,7 @@
 
 use super::sys::{self, Finding, Level};
 use super::updates::{self, UpdatesState};
-use super::{docker, memory, sysctl};
+use super::{docker, memory, sysctl, unused};
 use crate::{color, util};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -256,7 +256,7 @@ pub fn support(r: &Release, os: &sys::OsRelease, today: i64, paid: bool) -> Supp
 
 /// The server gets paid extended security updates: an Ubuntu Pro (ESM) or a Freexian ELTS source is configured.
 pub fn has_paid_source(sources: &[updates::AptSource]) -> bool {
-    sources.iter().any(|s| s.site == "esm.ubuntu.com" || s.site.ends_with("freexian.com"))
+    sources.iter().any(updates::AptSource::paid)
 }
 
 pub fn current_support(os: &sys::OsRelease, releases: &[Release], today: i64, paid: bool) -> Option<Support> {
@@ -321,8 +321,11 @@ pub fn release_finding(os: &sys::OsRelease, releases: &[Release], today: i64, pa
     };
     let Some(r) = find_release(os, releases) else {
         if older_than_all(os, releases) {
-            return sys::fail(format!("{} {} is long past its end of life: it gets no security updates", d.name(), os.version_id))
-                .with_details(vec![color::gray("upgrade one release at a time, or move to a new server")]);
+            return sys::fail(
+                "release-end-of-life",
+                format!("{} {} is long past its end of life: it gets no security updates", d.name(), os.version_id),
+            )
+            .with_details(vec![color::gray("upgrade one release at a time, or move to a new server")]);
         }
         return sys::info(format!("{}: not in sq's release table, support dates unknown", os.label()));
     };
@@ -331,11 +334,14 @@ pub fn release_finding(os: &sys::OsRelease, releases: &[Release], today: i64, pa
     let newest = newer.last().map(|n| format!("{} {}", d.name(), n.version));
     let date = sys::format_date;
     match support(r, os, today, paid) {
-        Support::Unreleased => sys::warn(format!(
-            "{} {} is a development release (testing / unstable): security fixes arrive late and without a promise",
-            d.name(),
-            r.codename
-        )),
+        Support::Unreleased => sys::warn(
+            "release-development",
+            format!(
+                "{} {} is a development release (testing / unstable): security fixes arrive late and without a promise",
+                d.name(),
+                r.codename
+            ),
+        ),
         Support::Unknown => sys::info(format!("{}: sq has no support dates for it (update sq)", name)),
         Support::Full(eol) => {
             let then = r.eol_lts.map(|l| format!(", then LTS until {}", date(l))).unwrap_or_default();
@@ -346,8 +352,11 @@ pub fn release_finding(os: &sys::OsRelease, releases: &[Release], today: i64, pa
                 sys::info(format!("{}: regular security support ends on {} ({}){}", name, date(eol), in_days(eol - today), then))
             } else {
                 let plan = newest.map(|n| format!(": plan the upgrade to {}", n)).unwrap_or_default();
-                sys::warn(format!("{}: security support ends on {} ({}){}", name, date(eol), in_days(eol - today), plan))
-                    .with_details(vec![pointer()])
+                sys::warn(
+                    "release-support-ends",
+                    format!("{}: security support ends on {} ({}){}", name, date(eol), in_days(eol - today), plan),
+                )
+                .with_details(vec![pointer()])
             }
         }
         Support::Lts(until) => {
@@ -356,8 +365,11 @@ pub fn release_finding(os: &sys::OsRelease, releases: &[Release], today: i64, pa
                 sys::info(format!("{} is in LTS: security updates until {}, from Debian's LTS team{}", name, date(until), out))
             } else {
                 let plan = newest.map(|n| format!(": plan the upgrade to {}", n)).unwrap_or_default();
-                sys::warn(format!("{}: LTS security updates end on {} ({}){}", name, date(until), in_days(until - today), plan))
-                    .with_details(vec![pointer()])
+                sys::warn(
+                    "release-support-ends",
+                    format!("{}: LTS security updates end on {} ({}){}", name, date(until), in_days(until - today), plan),
+                )
+                .with_details(vec![pointer()])
             }
         }
         Support::Paid(until) => {
@@ -366,7 +378,7 @@ pub fn release_finding(os: &sys::OsRelease, releases: &[Release], today: i64, pa
             if until - today > SOON_DAYS {
                 sys::info(msg)
             } else {
-                sys::warn(format!("{} ({})", msg, in_days(until - today))).with_details(vec![pointer()])
+                sys::warn("release-support-ends", format!("{} ({})", msg, in_days(until - today))).with_details(vec![pointer()])
             }
         }
         Support::Ended(since) => {
@@ -379,8 +391,11 @@ pub fn release_finding(os: &sys::OsRelease, releases: &[Release], today: i64, pa
             if let Some(p) = r.eol_paid.filter(|p| *p >= today) {
                 details.push(color::gray(&format!("or buy time: {} sells security updates for it until {}", d.paid_name(), date(p))));
             }
-            sys::fail(format!("{} reached its end of life on {}: it gets no security updates anymore", name, date(since)))
-                .with_details(details)
+            sys::fail(
+                "release-end-of-life",
+                format!("{} reached its end of life on {}: it gets no security updates anymore", name, date(since)),
+            )
+            .with_details(details)
         }
     }
 }
@@ -434,6 +449,8 @@ pub struct HostFacts {
     pub ifaces: Vec<String>,
     /// apt source files that name this release's codename: (path, number of lines).
     pub source_files: Vec<(String, usize)>,
+    /// One of them points to archive.debian.org, where Debian moves the files of old releases.
+    pub archive_source: bool,
     /// Installed packages that do not come from the distribution.
     pub foreign_pkgs: Vec<String>,
     /// `~/.pam_environment` files, and authorized_keys files with a DSA key.
@@ -446,6 +463,9 @@ pub struct HostFacts {
     pub resolved_active: bool,
     /// What a Docker restart does to the running containers; `None` without Docker.
     pub docker: Option<docker::RestartFacts>,
+    /// Container engines and databases that count as installed automatically: once the package that brought them in is
+    /// replaced, apt calls them unused and removes them.
+    pub auto_data: Vec<String>,
 }
 
 impl HostFacts {
@@ -460,12 +480,13 @@ impl HostFacts {
 }
 
 /// `ii |adduser|3.134` lines of `dpkg-query -W -f='${db:Status-Abbrev}|${Package}|${Version}\n'`: installed packages.
+/// The first letter is what is wanted (`h`: on hold), the second what is there: a database on hold is installed too.
 pub fn parse_dpkg_list(out: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for line in out.lines() {
         let mut f = line.splitn(3, '|');
         if let (Some(status), Some(name), Some(version)) = (f.next(), f.next(), f.next())
-            && status.starts_with("ii")
+            && status.chars().nth(1) == Some('i')
         {
             map.insert(name.to_string(), version.trim().to_string());
         }
@@ -523,14 +544,15 @@ fn find_login_files() -> (Vec<String>, Vec<String>) {
     let quoted = |suffix: &str| {
         homes.iter().map(|h| util::shell_single_quote(&format!("{}/{}", h.trim_end_matches('/'), suffix))).collect::<Vec<_>>().join(" ")
     };
+    // these files belong to the accounts: a pipe or a device in the place of one would never end
     let script = format!(
-        "for f in {}; do [ -e \"$f\" ] && echo \"pam|$f\"; done; for f in {} {}; do grep -q 'ssh-dss ' \"$f\" 2>/dev/null && echo \"dsa|$f\"; done; true",
+        "for f in {}; do [ -e \"$f\" ] && echo \"pam|$f\"; done; for f in {} {}; do [ -f \"$f\" ] && \
+         timeout 2 head -c 4194304 \"$f\" | grep -q 'ssh-dss ' && echo \"dsa|$f\"; done; true",
         quoted(".pam_environment"),
         quoted(".ssh/authorized_keys"),
         quoted(".ssh/authorized_keys2")
     );
-    let cmd = format!("sh -c {}", util::shell_single_quote(&script));
-    let out = sys::exec_root_noninteractive(&cmd).unwrap_or_else(|| util::exec(&format!("{} 2>/dev/null", cmd), false, false).1);
+    let out = sys::read_script(&script, &[], 60).0;
     let pick = |tag: &str| out.lines().filter_map(|l| l.strip_prefix(tag)).map(String::from).collect::<Vec<_>>();
     (pick("pam|"), pick("dsa|"))
 }
@@ -538,7 +560,7 @@ fn find_login_files() -> (Vec<String>, Vec<String>) {
 pub fn load_host_facts(os: &sys::OsRelease) -> HostFacts {
     let run = |cmd: &str| util::exec(&format!("{} 2>/dev/null", cmd), false, false);
     let pkgs = parse_dpkg_list(&run("dpkg-query -W -f='${db:Status-Abbrev}|${Package}|${Version}\\n'").1);
-    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+    let read = |p: &str| sys::read_text(p).unwrap_or_default();
 
     let df = parse_df_pk(&run("df -Pk / /var /usr /boot").1);
     let boot = df.get(3).filter(|(mount, ..)| mount == "/boot").map(|(_, size, free)| (*size, *free));
@@ -550,6 +572,7 @@ pub fn load_host_facts(os: &sys::OsRelease) -> HostFacts {
     }
 
     let mut source_files = Vec::new();
+    let mut archive_source = false;
     if !os.version_codename.is_empty() {
         let mut files = vec!["/etc/apt/sources.list".to_string()];
         if let Ok(dir) = std::fs::read_dir("/etc/apt/sources.list.d") {
@@ -562,9 +585,11 @@ pub fn load_host_facts(os: &sys::OsRelease) -> HostFacts {
             files.extend(extra);
         }
         for f in files {
-            let n = sys::read_file_maybe_root(&f).map(|c| count_codename_lines(&c, &os.version_codename)).unwrap_or(0);
+            let content = sys::read_file_maybe_root(&f).unwrap_or_default();
+            let n = count_codename_lines(&content, &os.version_codename);
             if n > 0 {
                 source_files.push((f, n));
+                archive_source |= content.lines().any(|l| !l.trim_start().starts_with('#') && l.contains("//archive.debian.org/"));
             }
         }
     }
@@ -598,13 +623,15 @@ pub fn load_host_facts(os: &sys::OsRelease) -> HostFacts {
         timezone: read_timezone(),
         ifaces,
         source_files,
+        archive_source,
         foreign_pkgs,
         pam_env,
         dsa_keys,
         ssh_needs_update,
         merged_usr: std::fs::symlink_metadata("/bin").map(|m| m.file_type().is_symlink()).unwrap_or(false),
         resolved_active: sys::unit_active("systemd-resolved.service"),
-        docker: pkgs.keys().any(|p| DOCKER_PKGS.contains(&p.as_str())).then(docker::load_restart_facts).flatten(),
+        docker: pkgs.keys().any(|p| DOCKER_PKGS.contains(&p.as_str())).then(updates::docker_facts).flatten(),
+        auto_data: unused::auto_data_packages(),
         pkgs,
     }
 }
@@ -766,34 +793,27 @@ fn common_notes(h: &HostFacts, kernel: &str, python: (&str, &str), out: &mut Vec
         ));
     }
     if h.has(DOCKER_PKGS) {
-        let text = match &h.docker {
-            Some(d) if !d.stay_stopped.is_empty() => format!(
-                "Docker: containers stop while Docker is upgraded and again at the reboot. {} of the {} running now will stay \
-                 stopped, for lack of a restart policy: {}{}",
-                d.stay_stopped.len(),
+        // Docker's own packages restart the daemon; Debian's docker.io leaves the running one alone
+        let when = if h.has(&["docker-ce", "moby-engine"]) { "while Docker is upgraded and again at the reboot" } else { "at the reboot" };
+        let mut text = match &h.docker {
+            Some(d) if d.not_back() > 0 => format!(
+                "Docker: the {} running container(s) stop {}; {} (one that was started with --rm is deleted when it stops)",
                 d.running,
-                joined(&d.stay_stopped),
-                if d.on_failure.is_empty() {
-                    String::new()
-                } else {
-                    format!("; with on-failure, back only after an error exit: {}", joined(&d.on_failure))
-                }
-            ),
-            Some(d) if !d.on_failure.is_empty() => format!(
-                "Docker: the {} running container(s) stop while Docker is upgraded and again at the reboot. With the restart \
-                 policy on-failure, back only after an error exit: {}",
-                d.running,
-                joined(&d.on_failure)
+                when,
+                d.outcome(4)
             ),
             Some(d) if d.running > 0 => format!(
-                "Docker: the {} running container(s) stop while Docker is upgraded and again at the reboot; all have a restart \
-                 policy and come back by themselves",
-                d.running
+                "Docker: the {} running container(s) stop {}; all have a restart policy and come back by themselves",
+                d.running, when
             ),
-            _ => "Docker: containers stop while Docker is upgraded and again at the reboot; only those with the restart policy \
-                  always or unless-stopped come back by themselves"
-                .to_string(),
+            _ => format!(
+                "Docker: containers stop {}; only those with the restart policy always or unless-stopped come back by themselves",
+                when
+            ),
         };
+        if let Some(d) = h.docker.as_ref().filter(|d| !d.revived.is_empty()) {
+            text.push_str(&format!(". {} (to keep one down: docker update --restart no <name>)", d.revival(4)));
+        }
         out.push(note(if h.docker.as_ref().is_some_and(|d| d.at_risk() > 0) { Level::Warn } else { Level::Info }, text));
     }
 }
@@ -804,7 +824,7 @@ fn notes_11_12(h: &HostFacts) -> Vec<Note> {
         out.push(note(
             Level::Warn,
             "systemd-resolved becomes a package of its own, and the upgrade does not install it: after the reboot the server \
-             cannot resolve names anymore. Install it right after apt full-upgrade, before the reboot (step 6)",
+             cannot resolve names anymore. Install it right after apt full-upgrade, before the reboot (see the steps below)",
         ));
     }
     let firmware = h.installed(&[
@@ -897,7 +917,7 @@ fn notes_12_13(h: &HostFacts) -> Vec<Note> {
             Level::Warn,
             format!(
                 "/etc/sysctl.conf is no longer read at boot in Debian 13: its {} setting(s) ({}) silently stop applying. Before \
-                 the upgrade, move them to where they are read: sudo mv /etc/sysctl.conf /etc/sysctl.d/99-local.conf",
+                 the upgrade, move them to where they are read: sudo mv -i /etc/sysctl.conf /etc/sysctl.d/99-local.conf",
                 h.sysctl_conf.len(),
                 joined(&h.sysctl_conf)
             ),
@@ -907,15 +927,15 @@ fn notes_12_13(h: &HostFacts) -> Vec<Note> {
         out.push(note(
             Level::Warn,
             "encrypted disks (/etc/crypttab): install the systemd-cryptsetup package after apt full-upgrade and before the reboot \
-             (step 6), or they are not opened at boot. Plain dm-crypt devices (not LUKS) also need their old defaults written \
-             into /etc/crypttab: cipher=aes-cbc-essiv:sha256,size=256,hash=ripemd160",
+             (see the steps below), or they are not opened at boot. Plain dm-crypt devices (not LUKS) also need their old defaults \
+             written into /etc/crypttab: cipher=aes-cbc-essiv:sha256,size=256,hash=ripemd160",
         ));
     }
     if h.arch == "arm64" && h.efi && !h.container {
         out.push(note(
             Level::Warn,
             "arm64 with UEFI: a VM built from a cloud.debian.org image may not boot after the upgrade. Update its bootloader \
-             after apt full-upgrade and before the reboot (step 6)",
+             after apt full-upgrade and before the reboot (see the steps below)",
         ));
     }
     if !h.dsa_keys.is_empty() {
@@ -1054,6 +1074,11 @@ const MIB: u64 = 1024 * 1024;
 /// unpacks it next to the old one.
 const MIN_FREE: u64 = 3 * GIB;
 
+/// Who else than the distribution has a source here: `Docker (download.docker.com)`.
+fn third_parties(s: &UpdatesState) -> Vec<String> {
+    updates::display_all(s.sources.iter().filter(|x| !x.official()))
+}
+
 /// The checks Debian's upgrade guide asks for (chapter 4), answered for this server.
 pub fn readiness(s: &UpdatesState, h: &HostFacts, d: Distro, current: &Release, next: &Release, steps: usize) -> Vec<Finding> {
     let mut f = Vec::new();
@@ -1061,51 +1086,85 @@ pub fn readiness(s: &UpdatesState, h: &HostFacts, d: Distro, current: &Release, 
     let t = transition(&current.version, &next.version);
 
     if t.is_some_and(|t| t.dropped_arch.contains(&h.arch.as_str())) {
-        f.push(sys::fail(format!(
-            "{} {} no longer supports this architecture ({}) as a regular one: do not upgrade this system",
-            d.name(),
-            next.version,
-            h.arch
-        )));
+        f.push(sys::fail(
+            "architecture-dropped",
+            format!(
+                "{} {} no longer supports this architecture ({}) as a regular one: do not upgrade this system",
+                d.name(),
+                next.version,
+                h.arch
+            ),
+        ));
     }
     if steps > 1 {
-        f.push(sys::warn(format!(
-            "this server is {} releases behind: upgrade one release at a time, with a reboot and a check after each (skipping a \
-             release is not supported)",
-            steps
-        )));
+        f.push(sys::warn(
+            "releases-behind",
+            format!(
+                "this server is {} releases behind: upgrade one release at a time, with a reboot and a check after each (skipping a \
+                 release is not supported)",
+                steps
+            ),
+        ));
     }
 
     // --- a clean, fully updated system
-    if s.dpkg_interrupted || !s.audit.is_empty() {
+    if let Some(tool) = &s.holder {
+        f.push(sys::unchecked(format!("{} is installing or removing packages right now: look again when it has finished", tool.who())));
+    } else if s.broken() {
         f.push(
-            sys::fail("the package system is in a broken state (a cut-off or half-configured installation)")
-                .with_fix("sudo dpkg --configure -a"),
+            sys::fail("package-system-broken", "the package system is in a broken state (a cut-off or half-configured installation)")
+                .with_fix(updates::FIX_DPKG),
         );
     }
-    if let Some(e) = &s.pending.error {
-        f.push(sys::fail(format!("apt cannot work out updates right now: {}", e)));
+    let gaps = s.gaps();
+    if let Some(o) = &s.other {
+        if o.newer && !o.mixed {
+            // `upgrade` refuses to run like this, so the way to the last updates leads back
+            let back = s.rename_sources(&current.codename).map(|c| format!("{} && sudo apt-get update && sq linux updates upgrade", c));
+            let how = back.unwrap_or_else(|| format!("name {} in the source files, then: sq linux updates upgrade", current.codename));
+            f.push(
+                sys::warn(
+                    "sources-switched",
+                    format!(
+                        "the apt sources name {} already: whether the last updates of {} {} are installed can't be told any more, and \
+                         they belong before the upgrade",
+                        o.codename,
+                        d.name(),
+                        current.version
+                    ),
+                )
+                .with_details(vec![gray(&format!("not sure? Go back, install them and reboot, then begin again: {}", how))]),
+            );
+        } else {
+            let mut finding = updates::other_release_finding(s, o);
+            // the way it names is this briefing
+            finding.details.retain(|l| !l.contains(updates::FIX_RELEASE));
+            f.push(finding);
+        }
+    } else if let Some(e) = s.pending.error.as_ref().filter(|_| s.holder.is_none()) {
+        f.push(sys::fail("apt-broken", format!("apt cannot work out updates right now: {}", e)));
     } else if s.pending.total() > 0 {
         f.push(
-            sys::warn(format!(
-                "{} update(s) of {} {} are not installed yet: an upgrade must start from a fully updated system",
-                s.pending.total(),
-                d.name(),
-                current.version
-            ))
+            sys::warn(
+                "updates-pending",
+                format!(
+                    "{} update(s) of {} {} are not installed yet: an upgrade must start from a fully updated system",
+                    s.pending.total(),
+                    d.name(),
+                    current.version
+                ),
+            )
             .with_fix("sq linux updates upgrade"),
         );
-    } else if s.lists_age_days.is_none() {
-        // apt has no lists to compare with: "nothing pending" says nothing then
+    } else if !gaps.is_empty() {
+        // "nothing pending" says nothing then
+        let see = if s.lists_age_days.is_some() { vec![gray("what is missing, and why: sq linux updates review")] } else { Vec::new() };
         f.push(
-            sys::warn(format!(
-                "whether {} {} is fully updated is not known: the package lists were never downloaded",
-                d.name(),
-                current.version
-            ))
-            .with_fix("sudo apt-get update"),
+            sys::warn("updates-unknown", format!("{} {} may not be fully updated: {}", d.name(), current.version, gaps.join("; ")))
+                .with_details(see)
+                .with_fix("sq linux updates upgrade"),
         );
-    } else {
+    } else if s.pending.error.is_none() && s.withheld.kernel.is_none() {
         let lists = match s.lists_age_days {
             Some(n) if n > 0 => format!(" (package lists are {} day(s) old: refresh them to be sure)", n),
             _ => String::new(),
@@ -1114,44 +1173,60 @@ pub fn readiness(s: &UpdatesState, h: &HostFacts, d: Distro, current: &Release, 
         f.push(sys::ok(format!("{} {} is fully updated{}{}", d.name(), current.version, point, lists)));
     }
     if h.ssh_needs_update && h.ssh_session {
-        f.push(
-            sys::warn(format!(
+        let finding = sys::warn(
+            "ssh-needs-update",
+            format!(
                 "openssh-server {} has a bug that can lock you out when an upgrade over SSH is interrupted: update it first \
                  (1:9.2p1-2+deb12u7 or later)",
                 h.pkgs.get("openssh-server").cloned().unwrap_or_default()
-            ))
-            .with_fix("sq linux updates upgrade"),
+            ),
         );
+        f.push(if s.other.is_none() { finding.with_fix("sq linux updates upgrade") } else { finding });
     }
+    f.extend(s.withheld.kernel.as_ref().map(|k| k.finding()));
     if s.reboot_needed() {
-        f.push(
-            sys::warn("a reboot is pending: reboot first, so the upgrade starts from a system that runs what is installed")
-                .with_fix("sudo reboot"),
+        let finding = sys::warn(
+            "reboot-needed",
+            "a reboot is pending: reboot first, so the upgrade starts from a system that runs what is installed",
         );
+        let unfinished = s.broken() || s.holder.is_some();
+        f.push(if unfinished { finding.with_details(vec![gray(updates::NOT_NOW)]) } else { finding.with_fix("sudo reboot") });
     }
 
     // --- packages and sources the upgrade can trip over
-    if !s.held.is_empty() {
+    let held = &s.withheld.held;
+    if !held.is_empty() {
         f.push(
-            sys::warn(format!("{} package(s) on hold: a release upgrade cannot replace them: {}", s.held.len(), joined(&s.held)))
-                .with_fix(&format!("sudo apt-mark unhold {}", s.held.join(" "))),
+            sys::warn(
+                "packages-on-hold",
+                format!("{} package(s) on hold: a release upgrade cannot replace them: {}", held.len(), joined(held)),
+            )
+            .with_fix(&format!("sudo apt-mark unhold {}", held.join(" "))),
         );
     }
-    let third: Vec<String> = s.sources.iter().filter(|x| !x.official()).map(|x| x.display()).collect();
+    if !h.auto_data.is_empty() {
+        let brought = if h.auto_data.len() == 1 { "the package that brought it in" } else { "the packages that brought them in" };
+        f.push(
+            sys::warn("counts-as-automatic", format!("apt removes {} as unused once the upgrade drops {}", joined(&h.auto_data), brought))
+                .with_fix(&keep_command(&h.auto_data)),
+        );
+    }
+    let third = third_parties(s);
     if !third.is_empty() {
-        f.push(sys::warn(format!("third-party sources: {}", joined(&third))).with_details(vec![gray(&format!(
+        f.push(sys::warn("third-party-sources", format!("third-party sources: {}", joined(&third))).with_details(vec![gray(&format!(
             "each one must offer packages for {} (change its source line too), or be disabled for the upgrade",
             next.codename
         ))]));
     }
     if d == Distro::Debian && s.sources.iter().any(updates::AptSource::backports) {
-        f.push(sys::warn(format!("{}-backports is enabled: remove that source before the upgrade", current.codename)));
+        f.push(sys::warn("backports-source", format!("{}-backports is enabled: remove that source before the upgrade", current.codename)));
     }
     // apt only knows where a version comes from while a source still offers it: a package with an update pending is
-    // listed too, and without package lists everything is. Neither says the package is foreign.
+    // listed too, and without package lists (or with those of another release) nearly everything is
     let foreign: Vec<String> =
-        h.foreign_pkgs.iter().filter(|p| !s.pending.upgrades.iter().any(|u| &u.name == *p) && !s.held.contains(p)).cloned().collect();
-    if !foreign.is_empty() && s.lists_age_days.is_some() && foreign.len() * 2 < h.pkgs.len().max(1) {
+        h.foreign_pkgs.iter().filter(|p| !s.pending.upgrades.iter().any(|u| &u.name == *p) && !held.contains(p)).cloned().collect();
+    let known = s.lists_age_days.is_some() && s.other.is_none();
+    if !foreign.is_empty() && known && foreign.len() * 2 < h.pkgs.len().max(1) {
         f.push(
             sys::info(format!("{} installed package(s) do not come from {}: {}", foreign.len(), d.name(), joined(&foreign)))
                 .with_details(vec![gray("the upgrade does not update them and they can block it: remove what you no longer need")]),
@@ -1162,11 +1237,14 @@ pub fn readiness(s: &UpdatesState, h: &HostFacts, d: Distro, current: &Release, 
     for (mount, free) in &h.free {
         if *free < MIN_FREE {
             f.push(
-                sys::warn(format!(
-                    "only {} free on {}: a release upgrade downloads most of the system again and unpacks it",
-                    sys::format_size(*free),
-                    mount
-                ))
+                sys::warn(
+                    format!("low-space:{}", mount),
+                    format!(
+                        "only {} free on {}: a release upgrade downloads most of the system again and unpacks it",
+                        sys::format_size(*free),
+                        mount
+                    ),
+                )
                 .with_details(vec![
                     gray("free some space first (sq linux disk · sq linux updates clean)"),
                     gray("the exact need, once the sources point to the new release: apt -o APT::Get::Trivial-Only=true full-upgrade"),
@@ -1179,15 +1257,18 @@ pub fn readiness(s: &UpdatesState, h: &HostFacts, d: Distro, current: &Release, 
     if let (Some((size, free)), Some((min_size, min_free))) = (h.boot, t.and_then(|t| t.boot_mb)) {
         if size < min_size * MIB * 95 / 100 || free < min_free * MIB {
             f.push(
-                sys::warn(format!(
-                    "/boot is {} with {} free: {} {} needs it at least {} MB big with about {} MB free",
-                    sys::format_size(size),
-                    sys::format_size(free),
-                    d.name(),
-                    next.version,
-                    min_size,
-                    min_free
-                ))
+                sys::warn(
+                    "boot-too-small",
+                    format!(
+                        "/boot is {} with {} free: {} {} needs it at least {} MB big with about {} MB free",
+                        sys::format_size(size),
+                        sys::format_size(free),
+                        d.name(),
+                        next.version,
+                        min_size,
+                        min_free
+                    ),
+                )
                 .with_details(vec![gray(
                     "old kernels take the space: sq linux updates clean removes them; a too small partition must be enlarged",
                 )]),
@@ -1231,7 +1312,8 @@ pub fn advice(d: Distro, current: &Release, sup: Support, next: Option<&Release>
             }
             _ => (
                 Level::Ok,
-                "nothing to decide: this is the newest release. Keep updating (unattended-upgrades does the security part)".to_string(),
+                "nothing to decide: this is the newest release. Keep updating (unattended-upgrades can do the security part by itself)"
+                    .to_string(),
             ),
         };
     };
@@ -1312,30 +1394,100 @@ fn step(text: impl Into<String>, cmds: &[&str]) -> Step {
     Step { text: text.into(), cmds: cmds.iter().map(|c| c.to_string()).collect() }
 }
 
+/// Marks packages as wanted, so that neither the upgrade nor the clean-up after it takes them away.
+fn keep_command(packages: &[String]) -> String {
+    format!("sudo apt-mark manual {}", packages.join(" "))
+}
+
+/// The `sed` that moves the source files to the next release. `archive`: they point to archive.debian.org, which has
+/// the old release only: the new one is on the regular servers.
+fn switch_command(files: &[&str], from: &str, to: &str, archive: bool) -> String {
+    let mut edits = Vec::new();
+    if from == "buster" {
+        // Debian 11 renamed the suite of its security archive
+        edits.push(format!("s#buster/updates#{}-security#g", to));
+    }
+    edits.push(format!("s/{}/{}/g", from, to));
+    if archive {
+        edits.push("s#//archive\\.debian\\.org/#//deb.debian.org/#g".to_string());
+    }
+    let edits = match &edits[..] {
+        [one] => format!("'{}'", one),
+        many => many.iter().map(|e| format!("-e '{}'", e)).collect::<Vec<_>>().join(" "),
+    };
+    format!("sudo sed -i {} {}", edits, files.join(" "))
+}
+
 /// The upgrade steps of Debian's guide (chapter 4), with this server's files and names filled in.
 fn debian_steps(s: &UpdatesState, h: &HostFacts, current: &Release, next: &Release, t: Option<&Transition>) -> Vec<Step> {
-    let mut steps = vec![
-        step(
-            "take a snapshot of the server, or a backup you know how to restore (at least /etc, /var/lib/dpkg, your data and \
-             database dumps). There is no supported way back to the old release: restoring is the only undo",
+    let switched = s.other.as_ref().filter(|o| o.newer && !o.mixed);
+    let to_archive = updates::archive_command(s);
+    let mut steps = vec![step(
+        "take a snapshot of the server, or a backup you know how to restore (at least /etc, /var/lib/dpkg, your data and \
+         database dumps). There is no supported way back to the old release: restoring is the only undo",
+        &[],
+    )];
+    steps.push(match (&switched, &to_archive) {
+        (Some(o), _) => step(
+            format!(
+                "start from the last updates of Debian {}: the sources name {} already, so sq cannot install them now. How to go back \
+                 for them stands above, under \"is this server ready?\"",
+                current.version, o.codename
+            ),
             &[],
         ),
-        step(format!("install every update of Debian {} and reboot", current.version), &["sq linux updates upgrade", "sudo reboot"]),
-        step(
-            "work inside tmux (or screen), so a lost connection does not stop the upgrade halfway, and keep your provider's \
-             console open as a second way in",
-            &["tmux new -s upgrade"],
+        (None, Some(cmd)) => step(
+            format!(
+                "install every update of Debian {} and reboot. Its last security updates are on archive.debian.org now",
+                current.version
+            ),
+            &[cmd.as_str(), "sq linux updates upgrade", "sudo reboot"],
         ),
-    ];
+        (None, None) => {
+            step(format!("install every update of Debian {} and reboot", current.version), &["sq linux updates upgrade", "sudo reboot"])
+        }
+    });
+    if !h.auto_data.is_empty() {
+        let why = if h.auto_data.len() == 1 {
+            "for its own sake. It came in with another package, and when the upgrade drops that one, the clean-up removes both"
+        } else {
+            "for their own sake. They came in with other packages, and when the upgrade drops those, the clean-up removes them too"
+        };
+        steps.push(step(format!("tell apt that you want {} {}", joined(&h.auto_data), why), &[&keep_command(&h.auto_data)]));
+    }
+    steps.push(step(
+        "work inside tmux (or screen), so a lost connection does not stop the upgrade halfway, and keep your provider's console open \
+         as a second way in",
+        &["tmux new -s upgrade"],
+    ));
 
     let files: Vec<&str> = h.source_files.iter().map(|(f, _)| f.as_str()).collect();
-    let third: Vec<String> = s.sources.iter().filter(|x| !x.official()).map(|x| x.display()).collect();
+    let third = third_parties(s);
     let third_note = if third.is_empty() {
         String::new()
     } else {
         format!(". This also switches third-party sources ({}): check first that they offer {}", joined(&third), next.codename)
     };
-    if files.is_empty() {
+    let counted: Vec<String> = h.source_files.iter().map(|(f, n)| format!("{} ({} line(s))", f, n)).collect();
+    let archive = h.archive_source || to_archive.is_some();
+    if let Some(o) = switched {
+        let skips = o.codename != next.codename;
+        let mut cmds = Vec::new();
+        let mut text = if skips {
+            cmds.extend(s.rename_sources(&next.codename));
+            format!(
+                "the sources name {}, but the next release is {}: name that one, skipping a release is not supported",
+                o.codename, next.codename
+            )
+        } else {
+            format!("the sources name {} already", next.codename)
+        };
+        if !files.is_empty() {
+            text.push_str(&format!(". What still names {}: {}{}", current.codename, counted.join(", "), third_note));
+            cmds.push(switch_command(&files, &current.codename, &next.codename, archive));
+        }
+        steps.push(Step { text, cmds });
+    } else if files.is_empty() {
         steps.push(step(
             format!(
                 "point apt at {}: no source file names {} here (the sources may use a suite name like stable): check them with \
@@ -1345,18 +1497,18 @@ fn debian_steps(s: &UpdatesState, h: &HostFacts, current: &Release, next: &Relea
             &[],
         ));
     } else {
-        let counted: Vec<String> = h.source_files.iter().map(|(f, n)| format!("{} ({} line(s))", f, n)).collect();
-        steps.push(Step {
-            text: format!(
-                "point apt at {}: replace {} with {} in {}{}",
-                next.codename,
-                current.codename,
-                next.codename,
-                counted.join(", "),
-                third_note
-            ),
-            cmds: vec![format!("sudo sed -i 's/{}/{}/g' {}", current.codename, next.codename, files.join(" "))],
-        });
+        let mut text = format!(
+            "point apt at {}: replace {} with {} in {}{}",
+            next.codename,
+            current.codename,
+            next.codename,
+            counted.join(", "),
+            third_note
+        );
+        if archive {
+            text.push_str(". archive.debian.org only has old releases, so the command also goes back to deb.debian.org");
+        }
+        steps.push(Step { text, cmds: vec![switch_command(&files, &current.codename, &next.codename, archive)] });
     }
     steps.push(step(
         "upgrade in two steps. When it asks about a configuration file you changed, keeping your version (the default) keeps \
@@ -1375,7 +1527,7 @@ fn debian_steps(s: &UpdatesState, h: &HostFacts, current: &Release, next: &Relea
         cmds.push("sudo reboot".to_string());
         steps.push(Step { text: "before the reboot, on this server:".to_string(), cmds });
     }
-    let mut after = vec!["sudo apt autoremove --purge", "apt list '?obsolete'"];
+    let mut after = vec!["sq linux updates clean", "apt list '?obsolete'"];
     if next.version == "13" {
         after.push("sudo apt modernize-sources");
     }
@@ -1503,6 +1655,10 @@ pub fn render_release(s: &UpdatesState, h: &HostFacts) -> String {
     lines.extend(sys::labelled("advice", &text, 100, paint).into_iter().map(|l| format!("  {}", l)));
 
     let Some(next) = next else {
+        if let Some(o) = &s.other {
+            lines.push(String::new());
+            lines.extend(sys::render_findings(&[updates::other_release_finding(s, o)]));
+        }
         return lines.join("\n");
     };
     if d == Distro::Ubuntu {
@@ -1520,6 +1676,9 @@ pub fn render_release(s: &UpdatesState, h: &HostFacts) -> String {
             lines.push(l);
         }
         lines.push(format!("      {}", color::yellow("sq linux updates upgrade && sudo reboot")));
+        if !h.auto_data.is_empty() {
+            lines.push(format!("      {}", color::yellow(&keep_command(&h.auto_data))));
+        }
         lines.push(format!("      {}", color::yellow("sudo do-release-upgrade")));
         return lines.join("\n");
     }
@@ -1583,6 +1742,8 @@ pub fn render_release(s: &UpdatesState, h: &HostFacts) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::finding::plain;
+    use super::updates::{AptSource, OtherRelease, Target};
     use super::*;
 
     fn day(s: &str) -> i64 {
@@ -1592,24 +1753,6 @@ mod tests {
     fn os(id: &str, version: &str, codename: &str) -> sys::OsRelease {
         let version_line = if version.is_empty() { String::new() } else { format!("VERSION_ID=\"{}\"\n", version) };
         sys::parse_os_release(&format!("ID={}\n{}VERSION_CODENAME={}\nPRETTY_NAME=\"{} {}\"\n", id, version_line, codename, id, version))
-    }
-
-    /// Text without ANSI colors.
-    fn plain(t: &str) -> String {
-        let mut out = String::new();
-        let mut chars = t.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\x1b' && chars.peek() == Some(&'[') {
-                for s in chars.by_ref() {
-                    if ('@'..='~').contains(&s) && s != '[' {
-                        break;
-                    }
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        out
     }
 
     const DEBIAN_CSV: &str = "version,codename,series,created,release,eol,eol-lts,eol-elts
@@ -1706,9 +1849,9 @@ mod tests {
         let questing = ubuntu.iter().find(|r| r.codename == "questing").unwrap();
         assert_eq!(newer_releases(questing, &ubuntu, today).iter().map(|r| r.version.as_str()).collect::<Vec<_>>(), vec!["26.04"]);
 
-        assert!(has_paid_source(&[updates::AptSource { site: "esm.ubuntu.com".into(), ..Default::default() }]));
-        assert!(has_paid_source(&[updates::AptSource { site: "deb.freexian.com".into(), ..Default::default() }]));
-        assert!(!has_paid_source(&[updates::AptSource { site: "deb.debian.org".into(), ..Default::default() }]));
+        assert!(has_paid_source(&[AptSource { site: "esm.ubuntu.com".into(), ..Default::default() }]));
+        assert!(has_paid_source(&[AptSource { site: "deb.freexian.com".into(), ..Default::default() }]));
+        assert!(!has_paid_source(&[AptSource { site: "deb.debian.org".into(), ..Default::default() }]));
         assert_eq!(distro_id(&os("debian", "12", "bookworm")), "Debian");
         assert_eq!(distro_id(&os("ubuntu", "24.04", "noble")), "Ubuntu");
     }
@@ -1797,7 +1940,7 @@ mod tests {
     #[test]
     fn test_host_fact_parsers() {
         let pkgs = parse_dpkg_list("ii |adduser|3.134\nrc |oldpkg|1.0\nii |libc6|2.36-9+deb12u14\nhi |docker-ce|5:27.5.1-1\nun |gone|\n");
-        assert_eq!(pkgs.keys().map(String::as_str).collect::<Vec<_>>(), vec!["adduser", "libc6"], "only cleanly installed packages");
+        assert_eq!(pkgs.keys().map(String::as_str).collect::<Vec<_>>(), vec!["adduser", "docker-ce", "libc6"], "on hold is installed too");
         assert_eq!(pkgs["libc6"], "2.36-9+deb12u14");
 
         let df = "Filesystem     1024-blocks    Used Available Capacity Mounted on\n/dev/vda1         41152736 9876540  29463164      26% /\n/dev/vda1         41152736 9876540  29463164      26% /\n/dev/vda1         41152736 9876540  29463164      26% /\n/dev/vda15          486456   91000    370000      20% /boot\n";
@@ -1882,14 +2025,14 @@ mod tests {
         h.tmp_in_fstab = false;
         h.mem_total = 2 * GIB;
         h.dsa_keys = vec!["/home/old/.ssh/authorized_keys".into()];
-        h.pam_env = vec!["/home/andy/.pam_environment".into()];
+        h.pam_env = vec!["/home/old/.pam_environment".into()];
         h.timezone = "US/Eastern".into();
         h.docker = Some(docker::RestartFacts { running: 3, stay_stopped: vec!["web2".into()], ..Default::default() });
         let notes = notes_12_13(&h);
         let text = notes.iter().map(|n| format!("{:?} {}", n.level, n.text)).collect::<Vec<_>>().join("\n");
         for expected in [
             "Warn /etc/sysctl.conf is no longer read at boot in Debian 13: its 2 setting(s) (net.ipv4.ip_forward, vm.swappiness)",
-            "sudo mv /etc/sysctl.conf /etc/sysctl.d/99-local.conf",
+            "sudo mv -i /etc/sysctl.conf /etc/sysctl.d/99-local.conf",
             "Warn encrypted disks (/etc/crypttab): install the systemd-cryptsetup package",
             "Warn DSA keys no longer work with OpenSSH 10 (found in /home/old/.ssh/authorized_keys)",
             "Warn MariaDB 10.11 → 11.8 only upgrades reliably after a clean shutdown",
@@ -1901,8 +2044,9 @@ mod tests {
             "Warn PostgreSQL: the upgrade does not move your data. It stays on the version installed now (postgresql-15)",
             "Info PHP: the packages of the old version (php8.2-fpm) stay installed",
             "Info Python 3.11 → 3.13: virtual environments",
-            "Warn Docker: containers stop while Docker is upgraded and again at the reboot. 1 of the 3 running now will stay stopped, for lack of a restart policy: web2",
-            "Info sshd no longer reads ~/.pam_environment (found: /home/andy/.pam_environment)",
+            "Warn Docker: the 3 running container(s) stop while Docker is upgraded and again at the reboot; 1 of them will STAY stopped, \
+             for lack of a restart policy: web2",
+            "Info sshd no longer reads ~/.pam_environment (found: /home/old/.pam_environment)",
             "Info the timezone US/Eastern is an old name",
         ] {
             assert!(text.contains(expected), "missing: {}\n{}", expected, text);
@@ -1925,6 +2069,51 @@ mod tests {
         assert_eq!(before[1].1, "udevadm test-builtin net_setup_link /sys/class/net/enp0s1");
         arm.container = true;
         assert!(before_reboot_12_13(&arm).is_empty(), "a container has no bootloader and no interface names of its own");
+    }
+
+    #[test]
+    fn test_docker_notes_say_when_containers_stop() {
+        let note = |pkg: &str, facts: Option<docker::RestartFacts>| {
+            let mut h = host(&[pkg]);
+            h.docker = facts;
+            notes_12_13(&h).into_iter().find(|n| n.text.starts_with("Docker:")).unwrap()
+        };
+        let facts = |stay: &[&str]| {
+            Some(docker::RestartFacts { running: 2, stay_stopped: stay.iter().map(|s| s.to_string()).collect(), ..Default::default() })
+        };
+        // Debian's docker.io does not restart the daemon when it is upgraded, Docker's own package does
+        let n = note("docker.io", facts(&[]));
+        assert_eq!(n.level, Level::Info);
+        assert_eq!(n.text, "Docker: the 2 running container(s) stop at the reboot; all have a restart policy and come back by themselves");
+        let n = note("docker-ce", facts(&["job"]));
+        assert_eq!(n.level, Level::Warn);
+        assert!(
+            n.text.starts_with("Docker: the 2 running container(s) stop while Docker is upgraded and again at the reboot; 1 of them"),
+            "{}",
+            n.text
+        );
+        assert!(n.text.ends_with("(one that was started with --rm is deleted when it stops)"), "{}", n.text);
+        let n = note("docker.io", None);
+        assert_eq!(n.level, Level::Info);
+        assert!(n.text.starts_with("Docker: containers stop at the reboot; only those with the restart policy"), "{}", n.text);
+        let n = note("docker.io", Some(docker::RestartFacts { running: 2, revived: vec!["db-old".into()], ..Default::default() }));
+        assert_eq!(n.level, Level::Warn);
+        assert!(n.text.contains("come back by themselves. Docker also starts 1 that is stopped now, by its restart policy: db-old"));
+    }
+
+    #[test]
+    fn test_a_database_on_hold_is_briefed_too() {
+        // A11: `hi` instead of `ii` hid the package, and its warnings with it
+        let mut h = host(&[]);
+        h.pkgs = parse_dpkg_list(
+            "hi |postgresql-15|15.13-0+deb12u1\nhi |mariadb-server|1:10.11.11-0+deb12u1\nrc |rabbitmq-server|3.10.8-1.1+deb12u1\n",
+        );
+        let notes = notes_12_13(&h);
+        let warned = |t: &str| notes.iter().any(|n| n.level == Level::Warn && n.text.starts_with(t));
+        assert!(warned("PostgreSQL: the upgrade does not move your data") && warned("MariaDB 10.11 → 11.8"), "{:?}", notes);
+        assert!(!notes.iter().any(|n| n.text.contains("RabbitMQ")), "removed: only its configuration is left");
+        let rows = version_rows(transition("12", "13").unwrap(), &h);
+        assert!(rows.contains(&("PostgreSQL", "15", "17")) && rows.contains(&("MariaDB", "10.11", "11.8")), "{:?}", rows);
     }
 
     #[test]
@@ -1961,24 +2150,28 @@ mod tests {
             releases: builtin_releases("debian"),
             lists_age_days: Some(0),
             sources: vec![
-                updates::AptSource {
-                    site: "deb.debian.org".into(),
-                    origin: "Debian".into(),
-                    label: "Debian".into(),
-                    archive: "oldstable".into(),
-                    codename: codename.into(),
-                },
-                updates::AptSource {
-                    site: "deb.debian.org".into(),
-                    origin: "Debian".into(),
-                    label: "Debian-Security".into(),
-                    archive: "oldstable-security".into(),
-                    codename: format!("{}-security", codename),
-                },
+                debian_source("deb.debian.org", "Debian", "oldstable", codename),
+                debian_source("deb.debian.org", "Debian-Security", "oldstable-security", &format!("{}-security", codename)),
             ],
             today: day("2026-12-13"),
             ..Default::default()
         }
+    }
+
+    fn debian_source(site: &str, label: &str, archive: &str, codename: &str) -> AptSource {
+        AptSource {
+            site: site.into(),
+            origin: "Debian".into(),
+            label: label.into(),
+            archive: archive.into(),
+            codename: codename.into(),
+            ..Default::default()
+        }
+    }
+
+    /// A line of a source file: what it names.
+    fn target(uri: &str, suite: &str) -> Target {
+        Target { uri: uri.into(), suite: suite.into(), file: String::new(), entry: "/etc/apt/sources.list".into() }
     }
 
     #[test]
@@ -1995,9 +2188,9 @@ mod tests {
         let mut s2 = s.clone();
         s2.pending.upgrades = vec![updates::Upgrade { name: "libc6".into(), ..Default::default() }];
         s2.reboot_required_by = vec!["libc6".into()];
-        s2.held = vec!["docker-ce".into()];
-        s2.sources.push(updates::AptSource { site: "download.docker.com".into(), origin: "Docker".into(), ..Default::default() });
-        s2.sources.push(updates::AptSource {
+        s2.withheld.held = vec!["docker-ce".into()];
+        s2.sources.push(AptSource { site: "download.docker.com".into(), origin: "Docker".into(), ..Default::default() });
+        s2.sources.push(AptSource {
             origin: "Debian Backports".into(),
             archive: "oldstable-backports".into(),
             codename: "bookworm-backports".into(),
@@ -2029,7 +2222,7 @@ mod tests {
             "⚠ /boot is 480.0M with 120.0M free: Debian 13 needs it at least 768 MB big with about 300 MB free",
             "· you are connected over SSH",
             "· this is a container (lxc)",
-            "fix: sq linux updates upgrade && sudo reboot && sudo apt-mark unhold docker-ce",
+            "fix: sq linux updates upgrade\n       sudo apt-mark unhold docker-ce\n       sudo reboot",
         ] {
             assert!(text.contains(expected), "missing: {}\n{}", expected, text);
         }
@@ -2046,6 +2239,155 @@ mod tests {
         broken.pending.error = Some("Unmet dependencies.".into());
         let f = readiness(&broken, &host(&[]), Distro::Debian, cur, next, 1);
         assert!(f.iter().filter(|x| x.level == Level::Fail).count() == 2, "{:?}", f);
+        // no reboot into a kernel that is only half there
+        broken.reboot_required_by = vec!["linux-image-6.1.0-49-amd64".into()];
+        let f = readiness(&broken, &host(&[]), Distro::Debian, cur, next, 1);
+        let reboot = f.iter().find(|x| x.key == "reboot-needed").unwrap();
+        assert!(reboot.fix.is_none() && reboot.details[0].contains("may not start"), "{:?}", reboot);
+        // the upgrade would leave it on the old release's kernel
+        let mut alone = s.clone();
+        alone.withheld.kernel =
+            Some(updates::LoneKernel { package: "linux-image-6.1.0-49-amd64".into(), follower: Some("linux-image-amd64".into()) });
+        let f = readiness(&alone, &host(&[]), Distro::Debian, cur, next, 1);
+        assert_eq!(
+            (f[0].key.as_str(), f[0].fix.as_deref()),
+            ("kernel-without-updates", Some("sudo apt install linux-image-amd64")),
+            "{:?}",
+            f
+        );
+        // "nothing pending" is no news while the security archive is out of reach
+        let mut blind = s.clone();
+        blind.sources.pop();
+        let f = readiness(&blind, &host(&[]), Distro::Debian, cur, next, 1);
+        assert!(f[0].level == Level::Warn && f[0].key == "updates-unknown", "{:?}", f);
+        assert!(f[0].message.contains("no security archive is among the apt sources"), "{:?}", f);
+        assert!(!f.iter().any(|x| x.message.contains("is fully updated")), "{:?}", f);
+    }
+
+    #[test]
+    fn test_what_came_in_with_another_package_is_kept() {
+        // D1: Debian 12's docker-compose brings docker.io in, Debian 13's does not: `updates clean` after the upgrade took
+        // Docker away, and purged its images and volumes
+        let keep = "sudo apt-mark manual docker.io postgresql-15";
+        let mut h = host(&["docker.io", "postgresql-15", "systemd"]);
+        h.auto_data = vec!["docker.io".into(), "postgresql-15".into()];
+        let s = state("12", "bookworm", "12.15");
+        let out = plain(&render_release(&s, &h));
+        assert!(
+            out.contains("⚠ apt removes docker.io, postgresql-15 as unused once the upgrade drops the packages that brought them in"),
+            "{}",
+            out
+        );
+        let steps = &out[out.find("how to upgrade").unwrap()..];
+        assert!(steps.find(keep).unwrap() < steps.find("sudo apt full-upgrade").unwrap(), "{}", steps);
+        assert!(!plain(&render_release(&s, &host(&["docker.io"]))).contains("apt-mark manual"), "installed by the admin");
+
+        let mut u = state("24.04", "noble", "trixie/sid");
+        u.os = os("ubuntu", "24.04", "noble");
+        u.releases = builtin_releases("ubuntu");
+        let out = plain(&render_release(&u, &h));
+        let steps = &out[out.find("how to upgrade").unwrap()..];
+        assert!(steps.find(keep).unwrap() < steps.find("sudo do-release-upgrade").unwrap(), "{}", steps);
+    }
+
+    #[test]
+    fn test_steps_for_debian_11_go_to_the_archive() {
+        // security.debian.org and deb.debian.org no longer have the files of bullseye-security, archive.debian.org does
+        let mut s = state("11", "bullseye", "11.11");
+        s.targets = vec![
+            target("http://deb.debian.org/debian", "bullseye"),
+            target("http://deb.debian.org/debian-security", "bullseye-security"),
+            target("http://deb.debian.org/debian", "bullseye-updates"),
+        ];
+        let mut h = host(&["systemd"]);
+        let out = plain(&render_release(&s, &h));
+        let steps = &out[out.find("how to upgrade").unwrap()..];
+        let archive = "sudo sed -i -E 's#//(security|deb)\\.debian\\.org/debian-security#//archive.debian.org/debian-security#' \
+                       /etc/apt/sources.list && sudo apt-get update";
+        assert!(steps.contains("install every update of Debian 11 and reboot. Its last security updates are on"), "{}", steps);
+        assert!(steps.find(archive).unwrap() < steps.find("sq linux updates upgrade").unwrap(), "{}", steps);
+        // archive.debian.org has no bookworm: the sources have to come back
+        let switch = "sudo sed -i -e 's/bullseye/bookworm/g' -e 's#//archive\\.debian\\.org/#//deb.debian.org/#g' /etc/apt/sources.list";
+        assert!(steps.find(switch).unwrap() < steps.find("sudo apt full-upgrade").unwrap(), "{}", steps);
+        // it points there already
+        for x in s.sources.iter_mut().filter(|x| x.security()) {
+            x.site = "archive.debian.org".into();
+        }
+        s.targets[1].uri = "http://archive.debian.org/debian-security".into();
+        h.archive_source = true;
+        let out = plain(&render_release(&s, &h));
+        assert!(!out.contains("//archive.debian.org/debian-security#'") && out.contains(switch), "{}", out);
+    }
+
+    #[test]
+    fn test_steps_when_the_sources_name_the_next_release() {
+        // A4: `updates upgrade` refuses to run then, so the briefing must not send people there
+        let mut s = state("12", "bookworm", "12.15");
+        s.sources = vec![
+            debian_source("deb.debian.org", "Debian", "stable", "trixie"),
+            debian_source("deb.debian.org", "Debian-Security", "stable-security", "trixie-security"),
+        ];
+        s.targets =
+            vec![target("http://deb.debian.org/debian", "trixie"), target("http://deb.debian.org/debian-security", "trixie-security")];
+        s.other = Some(OtherRelease { version: "13".into(), codename: "trixie".into(), newer: true, mixed: false });
+        s.pending.upgrades = vec![updates::Upgrade { name: "libc6".into(), ..Default::default() }];
+        let mut h = host(&["systemd"]);
+        h.source_files.clear();
+        let out = plain(&render_release(&s, &h));
+        assert!(out.contains("⚠ the apt sources name trixie already"), "{}", out);
+        assert!(
+            out.contains(
+                "sudo sed -i 's/\\btrixie\\b/bookworm/g' /etc/apt/sources.list && sudo apt-get update && sq linux updates upgrade"
+            ),
+            "the way back: {}",
+            out
+        );
+        assert!(!out.contains("update(s) of Debian 12 are not installed yet"), "they are not updates of Debian 12: {}", out);
+        let steps = &out[out.find("how to upgrade").unwrap()..];
+        assert!(steps.contains("the sources name trixie already") && !steps.contains("sq linux updates upgrade"), "{}", steps);
+        assert!(!steps.contains("sed -i"), "nothing is left to switch: {}", steps);
+        // trixie was only added to the own release: the sources are not switched, and the way out is another one
+        let mut both = s.clone();
+        both.other.as_mut().unwrap().mixed = true;
+        let mut mixed_host = host(&["systemd", "libc6", "bash", "curl"]);
+        mixed_host.foreign_pkgs = vec!["libc6".into()];
+        let out = plain(&render_release(&both, &mixed_host));
+        assert!(out.contains("✗ Debian 13 (trixie) is among the apt sources of this Debian 12 (bookworm)"), "{}", out);
+        assert!(!out.contains("on purpose, completely"), "this is the briefing it points to: {}", out);
+        assert!(!out.contains("do not come from Debian"), "the updates of bookworm are not known, so neither is this: {}", out);
+        assert!(!out.contains("name trixie already") && out.contains("sudo sed -i 's/bookworm/trixie/g' /etc/apt/sources.list"), "{}", out);
+
+        // from Debian 11 straight to 13: not supported, the sources have to name 12
+        let mut s11 = s.clone();
+        s11.os = os("debian", "11", "bullseye");
+        s11.point = "11.11".into();
+        let out = plain(&render_release(&s11, &h));
+        assert!(out.contains("the sources name trixie, but the next release is bookworm"), "{}", out);
+        assert!(out.contains("       sudo sed -i 's/\\btrixie\\b/bookworm/g' /etc/apt/sources.list\n"), "{}", out);
+
+        // Debian 13 with the sources of the release after it, which is not out: there is no upgrade, only the way back
+        let mut s13 = state("13", "trixie", "13.8");
+        s13.targets = vec![target("http://deb.debian.org/debian", "forky")];
+        s13.sources = vec![debian_source("deb.debian.org", "Debian", "testing", "forky")];
+        s13.other = Some(OtherRelease { version: "14".into(), codename: "forky".into(), newer: true, mixed: false });
+        let out = plain(&render_release(&s13, &h));
+        assert!(out.contains("✗ the apt sources name Debian 14 (forky), but this server runs Debian 13 (trixie)"), "{}", out);
+        assert!(out.contains("fix: sudo sed -i 's/\\bforky\\b/trixie/g' /etc/apt/sources.list && sudo apt-get update"), "{}", out);
+    }
+
+    #[test]
+    fn test_switch_command() {
+        let files = ["/etc/apt/sources.list", "/etc/apt/sources.list.d/docker.list"];
+        assert_eq!(
+            switch_command(&files, "bookworm", "trixie", false),
+            "sudo sed -i 's/bookworm/trixie/g' /etc/apt/sources.list /etc/apt/sources.list.d/docker.list"
+        );
+        // Debian 10 called its security suite buster/updates
+        assert_eq!(
+            switch_command(&files[..1], "buster", "bullseye", true),
+            "sudo sed -i -e 's#buster/updates#bullseye-security#g' -e 's/buster/bullseye/g' \
+             -e 's#//archive\\.debian\\.org/#//deb.debian.org/#g' /etc/apt/sources.list"
+        );
     }
 
     #[test]

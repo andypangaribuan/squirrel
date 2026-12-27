@@ -11,6 +11,16 @@
 //! reboot-needed detection, unattended-upgrades, the release's support status with a release-upgrade briefing
 //! (`release`), and apt cleanup.
 //!
+//! apt is quiet about most of what goes wrong with updates: a source that can't be reached, a security fix it keeps
+//! back or ranks below an older version, sources that already name the next release. So "up to date" is only said when
+//! nothing speaks against it (`UpdatesState::doubts`). The parts:
+//! - `sources`: where packages come from, how old the lists are, a refresh that notices what failed;
+//! - `withheld`: updates that exist but do not come with `upgrade`;
+//! - `auto`: is unattended-upgrades really going to install security updates?
+//! - `restarts`: Docker, needrestart, services that still run replaced code;
+//! - `lock`: who is working on the packages, and why an upgrade failed;
+//! - `health`: is the server as well after the upgrade as before?
+//!
 //! `update` configures unattended-upgrades through the apt drop-in `/etc/apt/apt.conf.d/52sq-auto-upgrades`
 //! (read after Debian's `20auto-upgrades` and `50unattended-upgrades`, so its values win).
 //!
@@ -19,30 +29,56 @@
 //! - a *release upgrade* (Debian 12 → 13) replaces every package with a new version. sq never runs one: `release`
 //!   explains what it changes on this server, checks whether the server is ready, and lists the steps.
 
+mod auto;
+mod health;
+mod lock;
+mod restarts;
+mod sources;
+mod withheld;
+
+#[cfg(test)]
+use super::finding::plain;
 use super::sys::{self, Finding, Level, PromptSpec, ValueKind};
-use super::{docker, updates_release as rel};
+use super::unused::{self, Unused};
+use super::{docker, history, updates_release as rel};
 use crate::{color, util};
+use auto::{Auto, Verdict};
+use lock::Holder;
+use restarts::Needrestart;
+pub use restarts::docker_facts;
+pub use sources::{AptSource, OtherRelease, Target, display_all};
+use sources::{FailedSource, HiddenFix, Pins, VersionTable};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::Path;
+#[cfg(test)]
+pub use withheld::LoneKernel;
+use withheld::Withheld;
 
 pub const DROPIN_PATH: &str = "/etc/apt/apt.conf.d/52sq-auto-upgrades";
 const CMD: &str = "sq linux updates";
 const FIX_UPDATE: &str = "sq linux updates update";
 const FIX_UPGRADE: &str = "sq linux updates upgrade";
 pub const FIX_RELEASE: &str = "sq linux updates release";
+/// Lets dpkg finish what was cut off. Safe to repeat, and it changes nothing when there is nothing to finish.
+pub const FIX_DPKG: &str = "sudo dpkg --configure -a";
 const YES_NO: &[&str] = &["yes", "no"];
-const TIMERS: &[&str] = &["apt-daily.timer", "apt-daily-upgrade.timer"];
 const LISTS_DIR: &str = "/var/lib/apt/lists";
-/// Written by apt's daily job / update-notifier after an `apt-get update` that succeeded.
-const UPDATE_STAMPS: &[&str] = &["/var/lib/apt/periodic/update-success-stamp", "/var/lib/apt/periodic/update-stamp"];
-/// Touched when unattended-upgrades finishes a run: by the tool itself, and by apt's daily job after it succeeded.
-const UU_STAMPS: &[&str] = &["/var/lib/apt/periodic/unattended-upgrades-stamp", "/var/lib/apt/periodic/upgrade-stamp"];
-/// The youngest of these tells how long unattended-upgrades can have been running here at all.
-const UU_SETUP_FILES: &[&str] = &[DROPIN_PATH, "/var/lib/dpkg/info/unattended-upgrades.list", "/etc/machine-id"];
+/// apt's daily job writes this one after every refresh, also when no server answered …
+const UPDATE_STAMP: &str = "/var/lib/apt/periodic/update-stamp";
+/// … and update-notifier (Ubuntu) this one, when at least one source was refreshed.
+const UPDATE_SUCCESS_STAMP: &str = "/var/lib/apt/periodic/update-success-stamp";
+/// Package lists older than this (days) say nothing about today's updates.
+const LISTS_OLD: i64 = 7;
 pub const APT_CACHE_DIR: &str = "/var/cache/apt/archives";
+const APT_DIR: &str = "/etc/apt";
+/// What apt reads there before it answers anything: a file, a folder, and the endings that count in it (`""`: none).
+type AptFiles = (&'static str, &'static str, &'static [&'static str]);
+const APT_CONF: AptFiles = ("apt.conf", "apt.conf.d", &["", "conf"]);
+const APT_SOURCES: AptFiles = ("sources.list", "sources.list.d", &["list", "sources"]);
+const APT_PREFERENCES: AptFiles = ("preferences", "preferences.d", &["", "pref"]);
 
-pub const AUTOREMOVE_CMD: &str = "apt-get autoremove --purge -y";
 pub const APT_CLEAN_CMD: &str = "apt-get clean";
 
 /// How many packages of one group the upgrade preview lists before it cuts (`--all` lists every one).
@@ -59,15 +95,20 @@ pub struct Upgrade {
     /// The installed version; empty for a package that comes in new (a new kernel, a new dependency).
     pub old: String,
     pub new: String,
+    /// It brings a security fix: the new version, or one it replaces, comes from a security archive.
     pub security: bool,
     /// Where the new version comes from, as apt prints it: `Debian-Security:12/oldstable-security`, `Docker:bookworm`.
     pub origin: String,
+    /// unattended-upgrades is set up to install from there.
+    pub auto: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Pending {
     pub upgrades: Vec<Upgrade>,
     pub kept_back: Vec<String>,
+    /// Ubuntu hands updates out to a part of the servers first: these come later.
+    pub phased: Vec<String>,
     /// apt could not work out the upgrade (broken dependencies, a source list it can't read): its error message.
     pub error: Option<String>,
 }
@@ -77,12 +118,20 @@ impl Pending {
         self.upgrades.len()
     }
 
+    /// Installed packages that get a security fix.
     pub fn security(&self) -> Vec<&Upgrade> {
-        self.upgrades.iter().filter(|u| u.security).collect()
+        self.upgrades.iter().filter(|u| u.security && !u.old.is_empty()).collect()
     }
 
+    /// The other installed packages that get a new version.
     pub fn other(&self) -> Vec<&Upgrade> {
-        self.upgrades.iter().filter(|u| !u.security).collect()
+        self.upgrades.iter().filter(|u| !u.security && !u.old.is_empty()).collect()
+    }
+
+    /// Packages that come in new: what the others need, and the next kernel. They fix nothing that is installed, wherever
+    /// they come from: the package that brings them in tells.
+    pub fn fresh(&self) -> Vec<&Upgrade> {
+        self.upgrades.iter().filter(|u| u.old.is_empty()).collect()
     }
 }
 
@@ -102,31 +151,48 @@ fn parse_inst(rest: &str) -> Option<Upgrade> {
     let inner = rest[open + 1..close].trim();
     let (new, origin) = inner.split_once(' ').unwrap_or((inner, ""));
     let origin = origin.rfind(" [").map(|i| &origin[..i]).unwrap_or(origin).trim().to_string();
-    Some(Upgrade { name, old, new: new.to_string(), security: origin.to_ascii_lowercase().contains("security"), origin })
+    Some(Upgrade { name, old, new: new.to_string(), security: sources::origin_is_security(&origin), origin, auto: false })
 }
 
-/// Parse `apt-get -s upgrade` output: `Inst pkg [old] (new Debian-Security:12/stable-security [amd64])`
-/// lines, plus the "kept back" list.
+/// Parse `apt-get -s upgrade` output: `Inst pkg [old] (new Debian-Security:12/stable-security [amd64])` lines, plus the
+/// lists of what stays behind, each an indented block below its header.
 pub fn parse_simulation(out: &str) -> Pending {
+    const KEPT: &str = "The following packages have been kept back";
+    const PHASED: &[&str] = &["The following upgrades have been deferred due to phasing", "Not upgrading yet due to phasing"];
     let mut p = Pending::default();
-    let mut in_kept = false;
+    let mut block: Option<bool> = None; // which list the indented lines belong to: phased or kept back
     for line in out.lines() {
-        if line.starts_with("The following packages have been kept back") {
-            in_kept = true;
+        if line.starts_with(' ') {
+            let words = line.split_whitespace().map(String::from);
+            match block {
+                Some(true) => p.phased.extend(words),
+                Some(false) => p.kept_back.extend(words),
+                None => {}
+            }
             continue;
         }
-        if in_kept {
-            if line.starts_with(' ') {
-                p.kept_back.extend(line.split_whitespace().map(String::from));
-                continue;
-            }
-            in_kept = false;
-        }
+        block = if PHASED.iter().any(|h| line.starts_with(h)) { Some(true) } else { line.starts_with(KEPT).then_some(false) };
         if let Some(u) = line.strip_prefix("Inst ").and_then(parse_inst) {
             p.upgrades.push(u);
         }
     }
     p
+}
+
+/// Mark the updates that bring a security fix although apt does not say so. It names only the source of the version it
+/// installs: a fix from the security archive disappears behind a later regular update of the same package.
+fn mark_security(list: &mut [Upgrade], tables: &[VersionTable], sources: &[AptSource], codename: &str) {
+    for u in list.iter_mut().filter(|u| !u.security) {
+        u.security = tables.iter().find(|t| t.name == u.name).is_some_and(|t| t.gains_fix(&u.new, sources, codename));
+    }
+}
+
+/// Mark the updates unattended-upgrades is set up to install: their version comes from a source its patterns name.
+fn mark_automatic(list: &mut [Upgrade], tables: &[VersionTable], sources: &[AptSource], auto: &Auto, os: &sys::OsRelease) {
+    for u in list.iter_mut() {
+        let row = tables.iter().find(|t| t.name == u.name).and_then(|t| t.rows.iter().find(|r| r.version == u.new));
+        u.auto = row.is_some_and(|r| r.from(sources).any(|s| auto.installs_from(s, os)));
+    }
 }
 
 /// apt's first error line (`E: Unmet dependencies. …`), without the prefix; the last line when there is none.
@@ -140,12 +206,8 @@ pub fn first_apt_error(out: &str) -> String {
     if short.len() < line.len() { format!("{}…", short) } else { short }
 }
 
-/// `Remv pkg [ver]` lines of `apt-get -s autoremove`.
-pub fn parse_autoremove(out: &str) -> Vec<String> {
-    out.lines().filter_map(|l| l.strip_prefix("Remv ")).filter_map(|r| r.split_whitespace().next()).map(String::from).collect()
-}
-
-/// `Key "value";` lines of `apt-config dump` (last assignment wins).
+/// `Key "value";` lines of `apt-config dump` (last assignment wins), the keys in lower case: apt does not care how they
+/// are written, and prints the spelling of the first file that has them.
 pub fn parse_apt_config(out: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for line in out.lines() {
@@ -153,16 +215,21 @@ pub fn parse_apt_config(out: &str) -> BTreeMap<String, String> {
             continue;
         };
         let value = rest.trim().trim_end_matches(';').trim_matches('"').to_string();
-        map.insert(key.to_string(), value);
+        map.insert(key.to_ascii_lowercase(), value);
     }
     map
+}
+
+/// The value of an option, empty when it is not set.
+pub fn apt_option<'a>(config: &'a BTreeMap<String, String>, key: &str) -> &'a str {
+    config.get(&key.to_ascii_lowercase()).map(String::as_str).unwrap_or("")
 }
 
 /// The entries of an apt list option (`Key:: "value";` lines of `apt-config dump`).
 pub fn apt_config_list(out: &str, key: &str) -> Vec<String> {
     let prefix = format!("{}:: ", key);
     out.lines()
-        .filter_map(|l| l.trim().strip_prefix(&prefix))
+        .filter_map(|l| l.trim().split_at_checked(prefix.len()).filter(|(k, _)| k.eq_ignore_ascii_case(&prefix)).map(|(_, v)| v))
         .map(|v| v.trim().trim_end_matches(';').trim_matches('"').to_string())
         .filter(|v| !v.is_empty())
         .collect()
@@ -230,12 +297,16 @@ pub fn same_flavor(a: &str, b: &str) -> bool {
 }
 
 /// Newest `/boot/vmlinuz-*` of the same flavor as the running kernel: a `-cloud-amd64` kernel installed next to the
-/// running `-amd64` one (or `-aws` next to `-generic`) is another kernel, not an update waiting for a reboot.
+/// running `-amd64` one (or `-aws` next to `-generic`) is another kernel, not an update waiting for a reboot. Where the
+/// running one has an initrd, one without it is not ready to start (`/boot` was full, or its script failed).
 pub fn newest_kernel(names: &[String], running: &str) -> Option<String> {
+    let has_initrd = |k: &str| names.iter().any(|n| n.strip_prefix("initrd.img-") == Some(k));
+    let needs_initrd = has_initrd(running);
     names
         .iter()
         .filter_map(|n| n.strip_prefix("vmlinuz-"))
         .filter(|k| running.is_empty() || same_flavor(k, running))
+        .filter(|k| !needs_initrd || has_initrd(k))
         .max_by(|a, b| version_cmp(a, b))
         .map(String::from)
 }
@@ -263,8 +334,17 @@ pub struct ImpactCtx {
     pub os_version: String,
     /// `/etc/debian_version` (`12.11`); empty when unknown.
     pub point: String,
-    /// `None`: Docker isn't installed, or its daemon can't be asked.
+    /// `debian`, `ubuntu`: their Docker packages behave differently.
+    pub distro: String,
+    /// `None`: the daemon runs, but can't be asked. Only loaded when the upgrade touches Docker.
     pub docker: Option<docker::RestartFacts>,
+    /// docker.service cannot run without containerd: when that restarts, Docker does too.
+    pub docker_requires_containerd: bool,
+    pub needrestart: Needrestart,
+    /// Packages of the upgrade that will ask for a reboot, besides the kernel and the C library.
+    pub reboot_askers: Vec<String>,
+    /// New microcode for the processor would be loaded here: no virtual machine, no container.
+    pub owns_processor: bool,
 }
 
 /// The leading number of a version's upstream part: `5:27.5.1-1~debian.12` → 27, `2.36-9+deb12u15` → 2. `None` when
@@ -298,10 +378,10 @@ pub fn point_release_of(base_files: &str, os_version: &str) -> Option<String> {
 fn third_party(origin: &str) -> Option<String> {
     let first = origin.split(',').next().unwrap_or("").trim();
     let who = first.split(':').next().unwrap_or("").trim();
-    if who.starts_with("Debian") || who.starts_with("Ubuntu") || who.starts_with("Raspbian") || who.starts_with("Raspberry") {
+    if ["Debian", "Ubuntu", "Raspbian", "Raspberry", "Freexian"].iter().any(|d| who.starts_with(d)) {
         return None;
     }
-    Some(if who.is_empty() || who == "." { "an unnamed source".to_string() } else { who.to_string() })
+    Some(if sources::unnamed(who) { "an unnamed source".to_string() } else { who.to_string() })
 }
 
 fn matching<'a>(p: &'a Pending, globs: &[&str]) -> Vec<&'a Upgrade> {
@@ -313,8 +393,6 @@ fn listed(items: &[String], max: usize) -> String {
     if items.len() > shown.len() { format!("{}, … (+{})", shown.join(", "), items.len() - shown.len()) } else { shown.join(", ") }
 }
 
-/// Packages whose upgrade restarts the Docker daemon.
-const DOCKER_ENGINE: &[&str] = &["docker-ce", "docker.io", "moby-engine", "containerd.io", "containerd"];
 const DATABASES: &[&str] =
     &["postgresql-[0-9]*", "mariadb-server*", "mysql-server*", "redis-server", "valkey-server", "mongodb-org-server", "mongod"];
 const WEB_SERVERS: &[&str] =
@@ -374,59 +452,48 @@ pub fn impacts(p: &Pending, ctx: &ImpactCtx) -> Vec<Impact> {
     }
 
     // --- libc: everything links it
-    if !matching(p, &["libc6"]).is_empty() {
+    let libs = updated_libraries(p);
+    let libc = !matching(p, &["libc6"]).is_empty();
+    if libc {
+        let restart = if ctx.needrestart == Needrestart::Restarts {
+            "most services are restarted right after it (see needrestart below), but not systemd, dbus, Docker and your session. \
+             A reboot afterwards makes everything use the fix"
+        } else {
+            "running services keep the old code in memory until they restart. A reboot afterwards is the simple way to make \
+             everything use the fix"
+        };
+        push(Level::Warn, true, format!("libc6, the C library every program uses, is updated: {}", restart));
+    }
+
+    // --- what else only a reboot brings into use
+    if !ctx.reboot_askers.is_empty() {
+        let (are, they, ask) = if ctx.reboot_askers.len() == 1 { ("is", "the package", "asks") } else { ("are", "the packages", "ask") };
         push(
             Level::Warn,
             true,
-            "libc6, the C library every program uses, is updated: running services keep the old code in memory until they \
-             restart. A reboot afterwards is the simple way to make everything use the fix"
-                .to_string(),
+            format!(
+                "{} {} updated: what runs now keeps using the old version, so {} {} for a reboot",
+                listed(&ctx.reboot_askers, 4),
+                are,
+                they,
+                ask
+            ),
+        );
+    }
+    let microcode = matching(p, restarts::MICROCODE);
+    if ctx.owns_processor && !microcode.is_empty() {
+        push(
+            Level::Warn,
+            true,
+            format!(
+                "new microcode for the processor ({}): it is loaded at the next boot, and its fixes are missing until then",
+                listed(&names(&microcode), 2)
+            ),
         );
     }
 
-    // --- Docker: the daemon restarts
-    let engine = matching(p, DOCKER_ENGINE);
-    if !engine.is_empty() {
-        let pkgs = listed(&names(&engine), 4);
-        let (level, text) = match &ctx.docker {
-            Some(d) if d.running == 0 => {
-                (Level::Info, format!("Docker is updated ({}): its daemon restarts; no container is running now", pkgs))
-            }
-            Some(d) if d.live_restore => (
-                Level::Info,
-                format!(
-                    "Docker is updated ({}): its daemon restarts. live-restore is on, so the {} running container(s) keep running \
-                     through a patch update (a new major Docker version still restarts them)",
-                    pkgs, d.running
-                ),
-            ),
-            Some(d) if d.at_risk() == 0 => (
-                Level::Info,
-                format!(
-                    "Docker is updated ({}): its daemon restarts, so the {} running container(s) stop for a moment. All of them \
-                     have a restart policy (always / unless-stopped) and come back by themselves",
-                    pkgs, d.running
-                ),
-            ),
-            Some(d) => (
-                Level::Warn,
-                format!(
-                    "Docker is updated ({}): its daemon restarts, so the {} running container(s) stop. {}. Start them again \
-                     afterwards (docker start <name>), or give them `restart: unless-stopped` first",
-                    pkgs,
-                    d.running,
-                    d.outcome(6)
-                ),
-            ),
-            None => (
-                Level::Warn,
-                format!(
-                    "Docker is updated ({}): its daemon restarts, so running containers stop. Only containers with the restart \
-                     policy always or unless-stopped come back by themselves",
-                    pkgs
-                ),
-            ),
-        };
+    // --- Docker
+    if let Some((level, text)) = restarts::docker_note(p, ctx) {
         push(level, false, text);
     }
 
@@ -472,20 +539,46 @@ pub fn impacts(p: &Pending, ctx: &ImpactCtx) -> Vec<Impact> {
             "OpenSSH server is updated: sshd restarts. Your open session stays connected; new logins use the new version".to_string(),
         );
     }
-    let libs = updated_libraries(p);
     if !libs.is_empty() {
         let tls = if matching(p, TLS_LIBS).is_empty() { "" } else { ", the TLS library among them" };
+        let then = match ctx.needrestart {
+            Needrestart::Off => {
+                ": nothing restarts by itself, so running services keep the old code in memory until they restart. After the \
+                 upgrade sq lists the services that still run it"
+            }
+            Needrestart::Asks | Needrestart::Restarts => "",
+        };
         push(
             Level::Info,
             false,
             format!(
-                "{} updated ({}){}: nothing restarts by itself, so running services keep the old code in memory until they \
-                 restart. After the upgrade sq lists the services that still run it",
+                "{} updated ({}){}{}",
                 if libs.len() == 1 { "a library is".to_string() } else { format!("{} libraries are", libs.len()) },
                 listed(&libs, 4),
-                tls
+                tls,
+                then
             ),
         );
+    }
+    if libc || !libs.is_empty() {
+        match ctx.needrestart {
+            Needrestart::Restarts => push(
+                Level::Info,
+                false,
+                "needrestart restarts the services that use a replaced library when apt has finished, without asking: databases and \
+                 web servers too, but not Docker, dbus or the network. That is its setting here (the default of Ubuntu since \
+                 24.04). To only get a list: $nrconf{restart} = 'l'; in a file in /etc/needrestart/conf.d"
+                    .to_string(),
+            ),
+            Needrestart::Asks => push(
+                Level::Info,
+                false,
+                "needrestart asks at the end which services to restart, so that they use the new libraries: each one you choose is \
+                 away for a moment"
+                    .to_string(),
+            ),
+            Needrestart::Off => {}
+        }
     }
     if !matching(p, &["systemd"]).is_empty() {
         push(Level::Info, false, "systemd is updated: it re-executes itself in place, services keep running".to_string());
@@ -551,17 +644,16 @@ fn upgrade_rows(list: &[&Upgrade], width: usize, limit: usize) -> Vec<String> {
 
 /// The upgrade preview: every package with its version change (security first), then what the upgrade does.
 pub fn render_preview(p: &Pending, ctx: &ImpactCtx, limit: usize) -> Vec<String> {
-    let (security, other) = (p.security(), p.other());
-    let fresh = p.upgrades.iter().filter(|u| u.old.is_empty()).count();
+    let (security, other, fresh) = (p.security(), p.other(), p.fresh());
     let mut lines = vec![format!(
         "{} package(s) to upgrade: {} security · {} other{}",
         color::bold_green(&p.total().to_string()),
         if security.is_empty() { "0".to_string() } else { color::red(&security.len().to_string()) },
         other.len(),
-        if fresh == 0 { String::new() } else { format!(" ({} of them new)", fresh) }
+        if fresh.is_empty() { String::new() } else { format!(" · {} new", fresh.len()) }
     )];
     let width = p.upgrades.iter().map(|u| u.name.chars().count()).max().unwrap_or(0).min(36);
-    for (label, list) in [("security", &security), ("other", &other)] {
+    for (label, list) in [("security", &security), ("other", &other), ("new, for the ones above", &fresh)] {
         if !list.is_empty() {
             lines.push(format!("  {}", if label == "security" { color::red(label) } else { color::gray(label) }));
             lines.extend(upgrade_rows(list, width, limit));
@@ -581,221 +673,11 @@ pub fn render_preview(p: &Pending, ctx: &ImpactCtx, limit: usize) -> Vec<String>
     lines.push(if notes.iter().any(|n| n.reboot) {
         format!("  {} {}", color::gray("after it:"), color::yellow("reboot the server (sudo reboot) to finish"))
     } else if !updated_libraries(p).is_empty() {
-        format!("  {} no reboot is forced; sq tells you which services to restart (or to reboot)", color::gray("after it:"))
+        format!("  {} no reboot is needed for it; sq lists the services that still run old code", color::gray("after it:"))
     } else {
         format!("  {} no reboot needed", color::gray("after it:"))
     });
     lines
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// apt sources & what unattended-upgrades covers
-// ---------------------------------------------------------------------------------------------------------------------
-
-/// One apt source, as `apt-cache policy` lists it.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct AptSource {
-    /// Host name (`deb.debian.org`, `download.docker.com`).
-    pub site: String,
-    /// Release file fields: `o=`, `l=`, `a=`, `n=`.
-    pub origin: String,
-    pub label: String,
-    pub archive: String,
-    pub codename: String,
-}
-
-impl AptSource {
-    /// The distribution's own archive (Debian, Ubuntu and their security / backports archives).
-    pub fn official(&self) -> bool {
-        ["Debian", "Ubuntu", "Raspbian", "Raspberry Pi Foundation"].iter().any(|d| self.origin.starts_with(d))
-    }
-
-    pub fn security(&self) -> bool {
-        [&self.label, &self.archive, &self.codename].iter().any(|f| f.to_ascii_lowercase().contains("security"))
-    }
-
-    pub fn backports(&self) -> bool {
-        [&self.archive, &self.codename].iter().any(|f| f.contains("backports"))
-    }
-
-    /// `Docker (download.docker.com)`.
-    pub fn display(&self) -> String {
-        match (self.origin.is_empty() || self.origin == ".", self.site.is_empty()) {
-            (true, true) => "unnamed source".to_string(),
-            (true, false) => self.site.clone(),
-            (false, true) => self.origin.clone(),
-            (false, false) => format!("{} ({})", self.origin, self.site),
-        }
-    }
-}
-
-/// The sources in `apt-cache policy` output: a `release v=…,o=…,a=…,n=…,l=…` line followed by `origin <host>`.
-pub fn parse_policy_sources(out: &str) -> Vec<AptSource> {
-    let mut list: Vec<AptSource> = Vec::new();
-    let mut current: Option<AptSource> = None;
-    let flush = |src: Option<AptSource>, list: &mut Vec<AptSource>| {
-        if let Some(s) = src
-            && s.archive != "now"
-            && !list.contains(&s)
-        {
-            list.push(s);
-        }
-    };
-    for line in out.lines() {
-        let t = line.trim();
-        if let Some(fields) = t.strip_prefix("release ") {
-            flush(current.take(), &mut list);
-            let mut s = AptSource::default();
-            for kv in fields.split(',') {
-                match kv.split_once('=') {
-                    Some(("o", v)) => s.origin = v.to_string(),
-                    Some(("l", v)) => s.label = v.to_string(),
-                    Some(("a", v)) => s.archive = v.to_string(),
-                    Some(("n", v)) => s.codename = v.to_string(),
-                    _ => {}
-                }
-            }
-            current = Some(s);
-        } else if let Some(site) = t.strip_prefix("origin ")
-            && let Some(s) = current.as_mut()
-        {
-            s.site = site.trim().to_string();
-        }
-    }
-    flush(current, &mut list);
-    list
-}
-
-/// What unattended-upgrades installs from: its `Origins-Pattern` entries, plus `Allowed-Origins` (`origin:archive`
-/// pairs) written as patterns.
-pub fn uu_patterns(apt_config_dump: &str) -> Vec<String> {
-    let mut list = apt_config_list(apt_config_dump, "Unattended-Upgrade::Origins-Pattern");
-    for pair in apt_config_list(apt_config_dump, "Unattended-Upgrade::Allowed-Origins") {
-        if let Some((o, a)) = pair.split_once(':') {
-            list.push(format!("o={},a={}", o, a));
-        }
-    }
-    list
-}
-
-/// One unattended-upgrades pattern (`origin=Debian,codename=${distro_codename},label=Debian-Security`) against a
-/// source: every `key=glob` must match, as in unattended-upgrades' own `match_whitelist_string`.
-pub fn pattern_matches(pattern: &str, src: &AptSource, distro_id: &str, codename: &str) -> bool {
-    let p = pattern.replace("${distro_id}", distro_id).replace("${distro_codename}", codename);
-    let mut any = false;
-    for token in p.split(',') {
-        let Some((k, v)) = token.split_once('=') else {
-            continue;
-        };
-        let field = match k.trim() {
-            "o" | "origin" => &src.origin,
-            "l" | "label" => &src.label,
-            "a" | "archive" | "suite" => &src.archive,
-            "n" | "codename" => &src.codename,
-            "site" => &src.site,
-            "c" | "component" => continue,
-            _ => return false,
-        };
-        if !sys::wildcard_match(v.trim(), field) {
-            return false;
-        }
-        any = true;
-    }
-    any
-}
-
-/// Third-party sources unattended-upgrades does not install from: their packages only move with a manual upgrade.
-pub fn manual_only_sources<'a>(sources: &'a [AptSource], patterns: &[String], os: &sys::OsRelease) -> Vec<&'a AptSource> {
-    let distro_id = rel::distro_id(os);
-    sources
-        .iter()
-        .filter(|s| !s.official())
-        .filter(|s| !patterns.iter().any(|p| pattern_matches(p, s, &distro_id, &os.version_codename)))
-        .collect()
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Services that still run replaced code
-// ---------------------------------------------------------------------------------------------------------------------
-
-/// Prints PID 1's cgroup (`root|…`), then `pid|cgroup|comm` of every process that still maps a program or library
-/// file an update deleted. dpkg replaces a file by unlinking the old one; a running process keeps the old copy
-/// until it restarts.
-const STALE_SCRIPT: &str = r#"echo "root|$(tail -n 1 /proc/1/cgroup 2>/dev/null)"; for d in /proc/[0-9]*; do grep -qE '^[0-9a-f]+-[0-9a-f]+ ..x. .* /(usr/)?(lib|lib64|libexec|bin|sbin)/.* \(deleted\)$' "$d/maps" 2>/dev/null || continue; echo "${d#/proc/}|$(tail -n 1 "$d/cgroup" 2>/dev/null)|$(cat "$d/comm" 2>/dev/null)"; done"#;
-
-/// The system service a cgroup path belongs to: `<prefix>/system.slice/[….slice/]name.service[/…]`. `None` for login
-/// sessions and user services (they end with the session) and for anything inside a container (`….scope`,
-/// `machine.slice`, `kubepods`): its files are not this system's.
-fn service_unit(path: &str, prefix: &str) -> Option<String> {
-    let mut parts = path.strip_prefix(prefix)?.split('/').filter(|c| !c.is_empty());
-    if parts.next()? != "system.slice" {
-        return None;
-    }
-    for part in parts {
-        if let Some(unit) = part.strip_suffix(".service") {
-            return Some(unit.to_string());
-        }
-        if !part.ends_with(".slice") {
-            return None;
-        }
-    }
-    None
-}
-
-/// The system services in `STALE_SCRIPT` output (`412|0::/system.slice/nginx.service|nginx`), by unit name without
-/// `.service`. PID 1 counts as `systemd`. A container's shim is left out: it only restarts with its container.
-pub fn parse_stale(out: &str) -> Vec<String> {
-    let cgroup_path = |line: &str| line.splitn(3, ':').nth(2).unwrap_or("").to_string();
-    // where this system's own cgroup tree starts: empty on a host, the container's cgroup inside a container
-    let prefix = out
-        .lines()
-        .find_map(|l| l.strip_prefix("root|"))
-        .map(|l| {
-            let path = cgroup_path(l);
-            path.strip_suffix("/init.scope").unwrap_or(&path).trim_end_matches('/').to_string()
-        })
-        .unwrap_or_default();
-    let mut list: Vec<String> = Vec::new();
-    for line in out.lines().filter(|l| !l.starts_with("root|")) {
-        let mut f = line.splitn(3, '|');
-        let (Some(pid), Some(cgroup)) = (f.next(), f.next()) else {
-            continue;
-        };
-        let comm = f.next().unwrap_or("");
-        let unit = if pid.trim() == "1" {
-            Some("systemd".to_string())
-        } else if comm.starts_with("containerd-shim") {
-            None
-        } else {
-            service_unit(&cgroup_path(cgroup), &prefix)
-        };
-        if let Some(u) = unit
-            && !list.contains(&u)
-        {
-            list.push(u);
-        }
-    }
-    list.sort();
-    list
-}
-
-/// `None` without root: other users' process maps can't be read.
-pub fn stale_services() -> Option<Vec<String>> {
-    sys::exec_root_noninteractive(&format!("sh -c {}", util::shell_single_quote(STALE_SCRIPT))).map(|o| parse_stale(&o))
-}
-
-/// Restarting these by hand is not a good idea (or not possible): reboot instead.
-fn needs_reboot_to_restart(unit: &str) -> bool {
-    unit == "systemd" || unit == "dbus" || unit.starts_with("systemd-") || unit.starts_with("getty@") || unit == "polkit"
-}
-
-fn stale_finding(stale: &[String]) -> Finding {
-    let msg = format!("{} service(s) still run code an update replaced on disk, without its fix: {}", stale.len(), names_preview(stale));
-    if stale.len() > 4 || stale.iter().any(|u| needs_reboot_to_restart(u)) {
-        sys::warn(msg).with_fix("sudo reboot")
-    } else {
-        sys::warn(msg).with_fix(&format!("sudo systemctl restart {}", stale.join(" ")))
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -809,60 +691,56 @@ pub struct UpdatesState {
     pub point: String,
     pub releases: Vec<rel::Release>,
     pub pending: Pending,
-    /// `apt-mark showhold`.
-    pub held: Vec<String>,
-    /// The updates held packages would get (from a simulation that ignores holds).
-    pub held_updates: Vec<Upgrade>,
+    /// Updates that exist but do not come with `upgrade`.
+    pub withheld: Withheld,
     /// Packages left half-installed or not configured (what `dpkg --audit` reports).
     pub audit: Vec<String>,
-    /// `/var/lib/dpkg/updates` has entries: a dpkg run was cut off.
+    /// `/var/lib/dpkg/updates` has entries: a dpkg run was cut off, or is still running.
     pub dpkg_interrupted: bool,
+    /// Another tool installs or removes packages right now: what looks half-done is simply not done yet.
+    pub holder: Option<Holder>,
+    /// Where apt gets packages from, as it knows from the lists it has.
     pub sources: Vec<AptSource>,
-    /// Days since apt last fetched package lists, as far as the files tell; `None` when it never did.
+    /// What the source files name, downloaded or not.
+    pub targets: Vec<Target>,
+    /// Those of them that were never downloaded.
+    pub missing: Vec<Target>,
+    /// How old the newest package lists are, in days; `None` when there are none.
     pub lists_age_days: Option<i64>,
-    /// Age of the newest list of a security archive.
+    /// The same for the security archive of this release.
     pub security_lists_age_days: Option<i64>,
+    /// The lists are old although apt tried to refresh them in the last days.
+    pub refresh_fails: bool,
+    /// Files only root may read: apt left them out of its answers here, or gave none (its lists).
+    pub unread: Vec<String>,
+    /// Security fixes apt has in its lists but does not offer.
+    pub hidden: Vec<HiddenFix>,
+    /// apt ranks the security archive below the release: (its priority, that of the release).
+    pub ranked_below: Option<(i32, i32)>,
+    /// What changes apt's ranking; only read when it hides something.
+    pub pins: Pins,
+    /// The sources lead to another release than the installed one.
+    pub other: Option<OtherRelease>,
     pub running_kernel: String,
     pub newest_kernel: Option<String>,
     /// Packages listed in /run/reboot-required.pkgs (or `["(unknown)"]` when only the flag file exists).
     pub reboot_required_by: Vec<String>,
     /// Services still running code an update replaced; `None` without root.
-    pub stale: Option<Vec<String>>,
-    pub uu_installed: bool,
-    pub apt_config: BTreeMap<String, String>,
-    /// `apt-config dump` failed: nothing is known about unattended-upgrades.
-    pub apt_config_error: Option<String>,
-    pub uu_patterns: Vec<String>,
-    pub timers_enabled: bool,
-    pub uu_last_run_days: Option<i64>,
-    /// How long unattended-upgrades can have been set up here: tells "enabled today, no run yet" from "never ran".
-    pub uu_setup_age_days: Option<i64>,
-    pub autoremove: Vec<String>,
+    pub stale: Option<restarts::Stale>,
+    /// containerd is one of them, and Docker restarts whenever it does.
+    pub docker_with_containerd: bool,
+    /// What a restart does to the containers; only asked for when something has to restart.
+    pub docker: Option<docker::RestartFacts>,
+    pub auto: Auto,
+    pub unused: Unused,
+    /// apt could not work out what is unused: then `unused` is empty, but that says nothing.
+    pub unused_unknown: bool,
     pub apt_cache: Option<u64>,
     pub dropin: Option<String>,
     pub today: i64,
 }
 
 impl UpdatesState {
-    fn conf(&self, key: &str) -> &str {
-        self.apt_config.get(key).map(String::as_str).unwrap_or("")
-    }
-
-    pub fn uu_enabled(&self) -> bool {
-        // intervals in days (`1`, `7`) or `always`; `0` and unset switch the job off
-        let on = |v: &str| !v.is_empty() && v != "0" && v != "false";
-        self.uu_installed && on(self.conf("APT::Periodic::Update-Package-Lists")) && on(self.conf("APT::Periodic::Unattended-Upgrade"))
-    }
-
-    pub fn auto_reboot(&self) -> bool {
-        apt_bool(self.conf("Unattended-Upgrade::Automatic-Reboot"))
-    }
-
-    pub fn reboot_time(&self) -> String {
-        let t = self.conf("Unattended-Upgrade::Automatic-Reboot-Time");
-        if t.is_empty() { "now".to_string() } else { t.to_string() }
-    }
-
     pub fn reboot_needed(&self) -> bool {
         !self.reboot_required_by.is_empty() || self.kernel_outdated()
     }
@@ -873,106 +751,332 @@ impl UpdatesState {
             .is_some_and(|n| !self.running_kernel.is_empty() && version_cmp(n, &self.running_kernel) == Ordering::Greater)
     }
 
-    /// Kept-back packages that are not simply on hold.
-    fn kept_back(&self) -> Vec<String> {
-        self.pending.kept_back.iter().filter(|k| !self.held.contains(k)).cloned().collect()
+    /// An installation was cut off, and nobody is working on it.
+    pub fn broken(&self) -> bool {
+        self.holder.is_none() && (self.dpkg_interrupted || !self.audit.is_empty())
     }
 
-    pub fn impact_ctx(&self, docker: Option<docker::RestartFacts>) -> ImpactCtx {
-        ImpactCtx { running_kernel: self.running_kernel.clone(), os_version: self.os.version_id.clone(), point: self.point.clone(), docker }
+    fn support(&self) -> Option<rel::Support> {
+        rel::current_support(&self.os, &self.releases, self.today, rel::has_paid_source(&self.sources))
+    }
+
+    fn supported(&self) -> bool {
+        matches!(self.support(), Some(rel::Support::Full(_) | rel::Support::Lts(_) | rel::Support::Paid(_)))
+    }
+
+    /// No source brings this release's security fixes. Not said when apt can't tell its sources.
+    fn lacks_security_source(&self) -> bool {
+        let known = self.sources.iter().any(|s| s.security() && s.of_release(&self.os.version_codename));
+        let named = self.targets.iter().any(|t| self.security_target(t));
+        self.supported() && self.pending.error.is_none() && self.other.is_none() && self.unread.is_empty() && !known && !named
+    }
+
+    /// apt can tell which updates are security fixes: it has a recent list of this release's security archive.
+    fn knows_security(&self) -> bool {
+        let known = self.sources.iter().any(|s| s.security() && s.of_release(&self.os.version_codename));
+        known && self.security_lists_age_days.is_none_or(|d| d <= LISTS_OLD)
+    }
+
+    /// The other way a security fix comes: Ubuntu puts each of them into `noble-updates` as well, without saying that it is
+    /// one. Debian has no such way, there a fix only comes again with a point release.
+    fn second_way(&self) -> Option<&AptSource> {
+        let updates = |s: &&AptSource| s.updates() && s.official() && !s.paid() && s.of_release(&self.os.version_codename);
+        self.sources.iter().find(updates).filter(|_| rel::distro(&self.os) == Some(rel::Distro::Ubuntu))
+    }
+
+    fn security_target(&self, t: &Target) -> bool {
+        sources::security_suite(&t.uri, &t.suite) && self.own_target(t)
+    }
+
+    /// How old the package lists are, and what is in them, can't be told.
+    fn lists_locked(&self) -> bool {
+        self.unread.iter().any(|f| f == LISTS_DIR)
+    }
+
+    fn own_target(&self, t: &Target) -> bool {
+        sources::from_distribution(&t.uri, &t.suite, &self.sources, &self.os)
+    }
+
+    /// Why "nothing is pending" does not mean "up to date" here. Empty: it does.
+    pub fn doubts(&self) -> Vec<String> {
+        let mut out = self.gaps();
+        out.extend(self.withheld.kernel.as_ref().map(|k| k.doubt()));
+        if self.other.is_none() && matches!(self.support(), Some(rel::Support::Ended(_))) {
+            out.push("this release gets no more security updates".to_string());
+        }
+        out
+    }
+
+    /// Updates of this release that can be missing although nothing is pending.
+    pub fn gaps(&self) -> Vec<String> {
+        if let Some(o) = &self.other {
+            return vec![format!("the apt sources name another release ({})", o.codename)];
+        }
+        let mut out = Vec::new();
+        if !self.unread.is_empty() {
+            out.push(format!("only root may read {}", listed(&self.unread, 2)));
+        }
+        match self.lists_age_days {
+            None if self.lists_locked() => {}
+            None => out.push("the package lists were never downloaded".to_string()),
+            Some(days) if days > LISTS_OLD => out.push(format!("the package lists are {} days old", days)),
+            Some(_) if self.security_lists_age_days.is_some_and(|d| d > LISTS_OLD) => {
+                out.push(format!("the list of the security archive is {} days old", self.security_lists_age_days.unwrap_or(0)))
+            }
+            Some(_) => {}
+        }
+        if self.lists_age_days.is_some() {
+            let missing: Vec<String> = self.missing.iter().filter(|t| self.own_target(t)).map(|t| t.suite.clone()).collect();
+            if !missing.is_empty() {
+                out.push(format!("the list of {} was never downloaded", listed(&missing, 3)));
+            }
+        }
+        if self.lacks_security_source() && self.second_way().is_none() {
+            out.push("no security archive is among the apt sources".to_string());
+        }
+        let w = &self.withheld;
+        if !self.hidden.is_empty() {
+            out.push(format!("{} security fix(es) are hidden by apt's priorities", self.hidden.len()));
+        }
+        if !w.unfinished.is_empty() {
+            out.push(format!("{} package(s) are still those of the release before", w.unfinished.len()));
+        } else if !w.kept_fixes.is_empty() {
+            out.push(format!("apt keeps {} security fix(es) back", w.kept_fixes.len()));
+        }
+        if !w.held_fixes().is_empty() {
+            out.push(format!("{} package(s) on hold miss a security fix", w.held_fixes().len()));
+        }
+        out
+    }
+
+    /// The command that makes the sources name the release `to` instead of the one they lead to now.
+    pub fn rename_sources(&self, to: &str) -> Option<String> {
+        let from = &self.other.as_ref()?.codename;
+        sources::rename_command(&self.targets, &self.sources, &self.os, from, to)
+    }
+
+    /// Why unattended-upgrades brings no security fix although it works.
+    fn blocked(&self) -> Option<String> {
+        if let Some(o) = &self.other {
+            return Some(format!("the apt sources name another release ({}), so it finds nothing for this one", o.codename));
+        }
+        if matches!(self.support(), Some(rel::Support::Ended(_))) {
+            return Some("this release gets no more security updates".to_string());
+        }
+        if self.broken() || (self.holder.is_none() && self.pending.error.is_some()) {
+            return Some("apt can't install anything until the problem above is solved".to_string());
+        }
+        if self.lacks_security_source() && !self.second_way().is_some_and(|s| self.auto.installs_from(s, &self.os)) {
+            return Some("no security archive is among the apt sources".to_string());
+        }
+        if !self.hidden.is_empty() || self.ranked_below.is_some() {
+            return Some("apt's priorities hide the security archive from it".to_string());
+        }
+        match self.lists_age_days {
+            None if !self.lists_locked() => return Some("the package lists were never downloaded".to_string()),
+            Some(days) if days > LISTS_OLD => return Some(format!("the package lists are {} days old", days)),
+            _ => {}
+        }
+        if let Some(days) = self.security_lists_age_days.filter(|d| *d > LISTS_OLD) {
+            return Some(format!("the list of the security archive is {} days old", days));
+        }
+        if self.missing.iter().any(|t| self.security_target(t)) {
+            return Some("the security archive was never downloaded".to_string());
+        }
+        (!self.unread.is_empty())
+            .then(|| format!("whether it covers every security archive can't be told: only root may read {}", listed(&self.unread, 2)))
+    }
+
+    /// `noninteractive`: the upgrade runs with `-y`, so nobody answers questions.
+    fn impact_ctx(&self, noninteractive: bool) -> ImpactCtx {
+        let docker = restarts::touches_docker(&self.pending);
+        ImpactCtx {
+            running_kernel: self.running_kernel.clone(),
+            os_version: self.os.version_id.clone(),
+            point: self.point.clone(),
+            distro: self.os.id.clone(),
+            docker: docker.then(docker_facts).flatten(),
+            docker_requires_containerd: docker && restarts::docker_requires_containerd(),
+            needrestart: restarts::load_needrestart(noninteractive),
+            reboot_askers: restarts::reboot_askers(&self.pending),
+            owns_processor: restarts::owns_processor(),
+        }
     }
 }
 
-/// Run an apt simulation. apt reads its lists and sources as the calling user: when that fails for lack of
-/// permission (a root-only file under /etc/apt), it is tried again as root.
-fn simulate(args: &str) -> Pending {
-    let cmd = format!("apt-get -s -o Debug::NoLocking=1 {}", args);
-    let (is_err, out) = util::exec(&format!("{} 2>&1", cmd), false, false);
+/// The files of one kind apt reads: those in the folder by name, then the single file. That is its order for the
+/// configuration, where the last word counts. It skips other endings and odd names (`20auto-upgrades.dpkg-old`,
+/// `99local~`): what they say counts for nothing.
+fn apt_files(etc: &str, (file, dir, endings): AptFiles) -> Vec<String> {
+    let dir = format!("{}/{}", etc, dir);
+    let counts = |n: &String| {
+        !(n.starts_with('.') || n.ends_with('.'))
+            && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':' | '.'))
+            && endings.contains(&n.rsplit_once('.').map_or("", |(_, ending)| ending))
+    };
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(counts).collect())
+        .unwrap_or_default();
+    names.sort();
+    names.iter().map(|n| format!("{}/{}", dir, n)).chain([format!("{}/{}", etc, file)]).collect()
+}
+
+/// The files of apt's configuration the calling user may not read. For apt that is no error: it goes on without them, and
+/// what they say (a source, a pin, a setting) is missing from its answer. `lists`: the folder of the package lists, named
+/// as a whole when one in it can't be read. Then apt gives no answer at all.
+fn root_only_files(etc: &str, lists: &str) -> Vec<String> {
+    let denied = |e: &std::io::Error| e.kind() == std::io::ErrorKind::PermissionDenied;
+    let mut out = Vec::new();
+    for kind in [APT_CONF, APT_SOURCES, APT_PREFERENCES] {
+        let dir = format!("{}/{}", etc, kind.1);
+        if std::fs::read_dir(&dir).is_err_and(|e| denied(&e)) {
+            out.push(dir);
+        }
+        out.extend(apt_files(etc, kind).into_iter().filter(|p| std::fs::File::open(p).is_err_and(|e| denied(&e))));
+    }
+    let locked = match std::fs::read_dir(lists) {
+        Ok(entries) => {
+            let is_list = |p: &std::path::PathBuf| p.to_str().is_some_and(|p| p.ends_with("Release") || p.contains("_Packages"));
+            entries.flatten().map(|e| e.path()).filter(is_list).any(|p| std::fs::File::open(p).is_err_and(|e| denied(&e)))
+        }
+        Err(e) => denied(&e),
+    };
+    if locked {
+        out.push(lists.to_string());
+    }
+    out
+}
+
+/// Ask apt as root, if that needs no password: `(is_err, its answer, or its messages when it fails)`.
+fn apt_as_root(cmd: &str) -> Option<(bool, String)> {
+    let ask = |script: &str| sys::exec_root_noninteractive(script);
+    // `None` is both "it failed" and "root can't be asked": the second question tells
+    ask(cmd).map(|out| (false, out)).or_else(|| ask(&format!("{{ {}; }} 2>&1; true", cmd)).map(|messages| (true, messages)))
+}
+
+/// Ask apt something: `(is_err, its answer, or its messages when it fails)`. The command can be a pipe. apt reads its
+/// files as the calling user; where there is one only root may read, root asks.
+pub fn apt_read(cmd: &str) -> (bool, String) {
+    let user = !sys::is_root();
+    let root_only = user && !root_only_files(APT_DIR, LISTS_DIR).is_empty();
+    if root_only && let Some(answer) = apt_as_root(cmd) {
+        return answer;
+    }
+    // no messages in an answer: they would end up in the middle of one of its lines
+    let (is_err, out) = util::exec(&format!("{{ {}; }} 2>/dev/null", cmd), false, false);
     if !is_err {
-        return parse_simulation(&out);
+        return (false, out);
     }
-    if !sys::is_root()
-        && let Some(out) = sys::exec_root_noninteractive(&cmd)
-    {
-        return parse_simulation(&out);
+    let messages = util::exec(&format!("{{ {}; }} 2>&1", cmd), false, false).1;
+    let denied = user && !root_only && messages.contains("Permission denied");
+    if denied && let Some(answer) = apt_as_root(cmd) {
+        return answer;
     }
-    Pending { error: Some(first_apt_error(&out)), ..parse_simulation(&out) }
+    (true, messages)
 }
 
-pub fn simulate_upgrade() -> Pending {
-    simulate("upgrade --with-new-pkgs")
+/// The same for the answer alone; empty when it fails.
+fn apt_query(cmd: &str) -> String {
+    match apt_read(cmd) {
+        (false, out) => out,
+        (true, _) => String::new(),
+    }
 }
 
-pub fn autoremove_candidates() -> Vec<String> {
-    parse_autoremove(&util::exec("apt-get -s -o Debug::NoLocking=1 autoremove 2>/dev/null", false, false).1)
+/// Run an apt simulation. `Show-Versions` in a server's own configuration would put versions between the names.
+fn simulate(args: &str) -> Pending {
+    let (is_err, out) = apt_read(&format!("apt-get -s -o Debug::NoLocking=1 -o APT::Get::Show-Versions=false {}", args));
+    Pending { error: is_err.then(|| first_apt_error(&out)), ..parse_simulation(&out) }
 }
+
+/// What `upgrade` installs, as apt sees it now.
+const UPGRADE_ARGS: &str = "upgrade --with-new-pkgs";
+
+/// apt would still install exactly what was shown.
+fn same_upgrades(shown: &Pending, now: &Pending) -> bool {
+    let list = |p: &Pending| p.upgrades.iter().map(|u| (u.name.clone(), u.old.clone(), u.new.clone())).collect::<BTreeSet<_>>();
+    now.error.is_none() && list(shown) == list(now)
+}
+
+/// Wait until no other package tool is at work, two minutes at most. `Err`: which one still is.
+pub fn wait_until_free() -> Result<(), String> {
+    lock::wait_until_free().map_err(|h| h.who())
+}
+
+/// The package is on the system, on hold or not.
+fn installed(package: &str) -> bool {
+    let cmd = format!("dpkg-query -W -f='${{db:Status-Abbrev}}' {} 2>/dev/null", util::shell_single_quote(package));
+    util::exec(&cmd, false, false).1.chars().nth(1) == Some('i')
+}
+
+/// Every installed package with the versions apt knows of it. `sed`, not `awk`: a minimal system may not have that.
+const TABLES_CMD: &str = "dpkg-query -W -f='${db:Status-Status} ${binary:Package}\\n' | sed -n 's/^installed //p' | xargs apt-cache policy";
 
 pub fn apt_cache_bytes() -> Option<u64> {
     sys::du_bytes(APT_CACHE_DIR)
 }
 
-/// `(days since the lists were last refreshed, age of the newest security list)`. apt stamps a list file with the
-/// server's modification time, so a list alone only says how old the archive's last change is; the lists directory
-/// and apt's own stamps say when an update last ran.
-fn lists_ages() -> (Option<i64>, Option<i64>) {
+/// The first lines of a file: thousands of checksums follow them in a release file.
+fn head_of(path: &str) -> String {
+    let mut head = Vec::new();
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.take(4_096).read_to_end(&mut head);
+    }
+    String::from_utf8_lossy(&head).to_string()
+}
+
+/// How old the package lists are. The files' own times only tell when something changed on this server's disk, and a
+/// third-party source that still answers is enough for that. For a release that is still maintained the date its
+/// archive wrote into the lists decides: it is renewed every day.
+fn lists_age(fetched: Option<i64>, published: Option<i64>) -> Option<i64> {
+    let fetched = fetched?;
+    Some(match published {
+        Some(days) if days > fetched + 2 => days,
+        Some(days) => fetched.min(days),
+        None => fetched,
+    })
+}
+
+struct Lists {
+    files: Vec<String>,
+    /// Origin, suite, … and publication date of every release file.
+    headers: Vec<(AptSource, Option<i64>)>,
+    /// Days since something was downloaded, by the files' times; `None` without any list.
+    fetched: Option<i64>,
+}
+
+fn load_lists() -> Lists {
     let files: Vec<String> = std::fs::read_dir(LISTS_DIR)
-        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with("Release")).collect())
+        .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect())
         .unwrap_or_default();
-    let age = |name: &String| sys::file_age_days(&format!("{}/{}", LISTS_DIR, name));
-    let newest_release = files.iter().filter_map(age).min();
-    let security = files.iter().filter(|n| n.to_ascii_lowercase().contains("security")).filter_map(age).min();
-    let ran = newest_release.map(|r| {
-        let stamps = UPDATE_STAMPS.iter().filter_map(|s| sys::file_age_days(s));
-        stamps.chain(sys::file_age_days(LISTS_DIR)).fold(r, i64::min)
-    });
-    (ran, security)
+    let releases: Vec<String> = files.iter().filter(|n| n.ends_with("Release")).map(|n| format!("{}/{}", LISTS_DIR, n)).collect();
+    let newest = releases.iter().filter_map(|p| sys::file_age_days(p)).min();
+    Lists {
+        headers: releases.iter().map(|p| sources::parse_list_header(&head_of(p))).collect(),
+        fetched: newest.map(|n| [LISTS_DIR, UPDATE_SUCCESS_STAMP].iter().filter_map(|p| sys::file_age_days(p)).fold(n, i64::min)),
+        files,
+    }
 }
 
 fn reboot_required_by() -> Vec<String> {
     for dir in ["/run", "/var/run"] {
         if Path::new(&format!("{}/reboot-required", dir)).exists() {
-            let pkgs: Vec<String> = std::fs::read_to_string(format!("{}/reboot-required.pkgs", dir))
+            let mut pkgs: Vec<String> = std::fs::read_to_string(format!("{}/reboot-required.pkgs", dir))
                 .map(|c| c.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
                 .unwrap_or_default();
+            pkgs.sort();
+            pkgs.dedup();
             return if pkgs.is_empty() { vec!["(unknown)".to_string()] } else { pkgs };
         }
     }
     Vec::new()
 }
 
-/// What `dpkg --audit` reports, read from `dpkg-query -W -f='${db:Status-Abbrev}|${Package}\n'` (which needs no root):
-/// packages left unpacked, half-installed, half-configured or waiting for triggers, and those that must be
-/// reinstalled. The abbreviation is wanted state, current state, error flag: `ii `, `iU `, `iF `, `iHR`.
-pub fn parse_dpkg_problems(out: &str) -> Vec<String> {
-    let mut list: Vec<String> = Vec::new();
-    for line in out.lines() {
-        let Some((status, name)) = line.split_once('|') else {
-            continue;
-        };
-        let mut chars = status.chars();
-        let (_, current, error) = (chars.next(), chars.next().unwrap_or(' '), chars.next().unwrap_or(' '));
-        if (matches!(current, 'U' | 'H' | 'F' | 'W' | 't') || error == 'R') && !list.iter().any(|n| n == name.trim()) {
-            list.push(name.trim().to_string());
-        }
-    }
-    list
-}
-
-fn dpkg_interrupted() -> bool {
-    std::fs::read_dir("/var/lib/dpkg/updates")
-        .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit())))
-        .unwrap_or(false)
-}
-
-/// `apt-config dump`, as root when the user may not read every file under /etc/apt.
-fn read_apt_config() -> (String, Option<String>) {
-    let (is_err, out) = util::exec("apt-config dump 2>&1", false, false);
-    if !is_err {
-        return (out, None);
-    }
-    match sys::exec_root_noninteractive("apt-config dump") {
-        Some(out) => (out, None),
-        None => (String::new(), Some(first_apt_error(&out))),
+/// `apt-config dump`, and why it is not the whole configuration. `unread`: the files apt had to leave out.
+fn read_apt_config(unread: &[String]) -> (String, Option<String>) {
+    match apt_read("apt-config dump") {
+        (false, out) => (out, unread.iter().find(|f| f.contains("/apt.conf")).map(|f| format!("only root may read {}", f))),
+        (true, out) => (String::new(), Some(first_apt_error(&out))),
     }
 }
 
@@ -980,47 +1084,140 @@ fn lines_of(cmd: &str) -> Vec<String> {
     util::exec(&format!("{} 2>/dev/null", cmd), false, false).1.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
 }
 
+/// The updates packages on hold would get. A hold does not change what apt would choose, so the version tables tell.
+fn held_updates(held: &[String], tables: &[VersionTable], sources: &[AptSource], codename: &str) -> Vec<Upgrade> {
+    tables
+        .iter()
+        .filter(|t| held.contains(&t.name))
+        .filter_map(|t| {
+            let new = t.upgrade()?.version.clone();
+            let security = t.gains_fix(&new, sources, codename);
+            Some(Upgrade { name: t.name.clone(), old: t.installed.clone(), new, security, ..Default::default() })
+        })
+        .collect()
+}
+
 pub fn load_state() -> UpdatesState {
     let os = sys::read_os_release();
+    let codename = os.version_codename.clone();
+    let releases = rel::load_releases(&os);
+    let today = sys::today_days();
     let running = util::exec("uname -r", false, false).1.trim().to_string();
     let boot: Vec<String> =
         std::fs::read_dir("/boot").map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default();
-    let (apt_dump, apt_config_error) = read_apt_config();
-    let held = lines_of("apt-mark showhold");
-    let held_updates = if held.is_empty() {
-        Vec::new()
-    } else {
-        simulate("upgrade --with-new-pkgs --ignore-hold").upgrades.into_iter().filter(|u| held.contains(&u.name)).collect()
-    };
-    let (lists_age_days, security_lists_age_days) = lists_ages();
-    UpdatesState {
+
+    // who is at work first: an installation that ends while sq reads looks finished then, not cut off
+    let at_work = || lock::holder().filter(|h| h.installing);
+    let holder = at_work();
+    let dpkg = "dpkg-query -W -f='${db:Status-Abbrev}|${Package}\\n' 2>/dev/null";
+    let audit = lock::parse_dpkg_problems(&util::exec(dpkg, false, false).1);
+    let dpkg_interrupted = lock::dpkg_interrupted();
+    let holder = holder.or_else(|| if audit.is_empty() && !dpkg_interrupted { None } else { at_work() });
+
+    // where packages come from
+    let policy = apt_query("apt-cache policy");
+    let sources = sources::parse_policy_sources(&policy);
+    let targets = sources::parse_targets(&apt_query(sources::TARGETS_CMD));
+    let tables = sources::parse_version_tables(&apt_query(TABLES_CMD));
+    let lists = load_lists();
+    let base_files = tables.iter().find(|t| t.name == "base-files");
+    let other = sources::other_release(&os, &releases, &sources, &targets, base_files);
+    let mut unread = if sys::is_root() { Vec::new() } else { root_only_files(APT_DIR, LISTS_DIR) };
+    if !unread.is_empty() && sys::root_reads_available() {
+        // root answers for apt then; the age of the lists is still read as the user
+        unread.retain(|f| f == LISTS_DIR);
+    }
+    let (dump, config_error) = read_apt_config(&unread);
+    let auto = auto::load(&dump, config_error);
+    let unused = unused::load();
+    let stale = restarts::load_stale();
+    let containerd = stale.as_ref().is_some_and(|s| s.services.iter().any(|u| u == "containerd"));
+
+    let mut s = UpdatesState {
         point: std::fs::read_to_string("/etc/debian_version").map(|c| c.trim().to_string()).unwrap_or_default(),
-        releases: rel::load_releases(&os),
-        pending: simulate_upgrade(),
-        held,
-        held_updates,
-        audit: parse_dpkg_problems(&util::exec("dpkg-query -W -f='${db:Status-Abbrev}|${Package}\\n' 2>/dev/null", false, false).1),
-        dpkg_interrupted: dpkg_interrupted(),
-        sources: parse_policy_sources(&util::exec("apt-cache policy 2>/dev/null", false, false).1),
-        lists_age_days,
-        security_lists_age_days,
+        audit,
+        dpkg_interrupted,
+        holder,
+        missing: if lists.fetched.is_some() { sources::never_downloaded(&targets, &lists.files) } else { Vec::new() },
         newest_kernel: newest_kernel(&boot, &running),
         running_kernel: running,
         reboot_required_by: reboot_required_by(),
-        stale: stale_services(),
-        uu_installed: sys::pkg_installed("unattended-upgrades"),
-        apt_config: parse_apt_config(&apt_dump),
-        apt_config_error,
-        uu_patterns: uu_patterns(&apt_dump),
-        timers_enabled: TIMERS.iter().all(|t| sys::unit_enabled(t)),
-        uu_last_run_days: UU_STAMPS.iter().filter_map(|p| sys::file_age_days(p)).min(),
-        uu_setup_age_days: UU_SETUP_FILES.iter().filter_map(|p| sys::file_age_days(p)).min(),
-        autoremove: autoremove_candidates(),
+        stale,
+        docker_with_containerd: containerd && restarts::docker_requires_containerd(),
+        unused_unknown: unused.is_err(),
+        unused: unused.unwrap_or_default(),
         apt_cache: apt_cache_bytes(),
         dropin: std::fs::read_to_string(DROPIN_PATH).ok(),
-        today: sys::today_days(),
         os,
+        releases,
+        sources,
+        targets,
+        other,
+        unread,
+        auto,
+        today,
+        ..Default::default()
+    };
+
+    // a release past its end keeps the dates of its last day
+    let maintained = matches!(s.support(), Some(rel::Support::Full(_) | rel::Support::Lts(_)));
+    let (published, security) =
+        if maintained { sources::published_days(&lists.headers, &codename, sys::epoch_now() as i64) } else { (None, None) };
+    s.lists_age_days = lists_age(lists.fetched, published);
+    s.security_lists_age_days = security;
+    s.refresh_fails = s.lists_age_days.is_some_and(|d| d > LISTS_OLD) && sys::file_age_days(UPDATE_STAMP).is_some_and(|d| d <= 2);
+
+    if s.reboot_needed() || s.stale.as_ref().is_some_and(|s| !s.services.is_empty()) {
+        s.docker = docker_facts();
     }
+    let held = lines_of("apt-mark showhold");
+    if s.other.is_some() {
+        // every comparison would be one with the other release
+        s.withheld.held = held;
+        return s;
+    }
+    s.pending = simulate(UPGRADE_ARGS);
+    if s.lists_locked() {
+        s.pending.error.take_if(|e| e.contains("Permission denied"));
+    }
+    mark_security(&mut s.pending.upgrades, &tables, &s.sources, &codename);
+    mark_automatic(&mut s.pending.upgrades, &tables, &s.sources, &s.auto, &s.os);
+    s.hidden = sources::hidden_fixes(&tables, &s.sources, &codename);
+    s.ranked_below = sources::security_ranked_below(&s.sources, &codename);
+    if !s.hidden.is_empty() || s.ranked_below.is_some() {
+        s.pins = sources::load_pins(APT_DIR, &policy, apt_option(&parse_apt_config(&dump), "APT::Default-Release"));
+    }
+    let (kept, phased) = withheld::sort_kept(&s.pending, &held, &tables);
+    let (unfinished, older) = withheld::unfinished(&tables, &s.sources, &s.os);
+    let alone: Vec<String> = kept.iter().filter(|k| !unfinished.contains(k)).cloned().collect();
+    let held_updates = held_updates(&held, &tables, &s.sources, &codename);
+    s.withheld = Withheld {
+        held_with: withheld::load_held_with(&held_updates, &held),
+        held_updates,
+        kept_fixes: withheld::load_kept_fixes(&alone, &held, &tables, &s.sources, &codename),
+        kept_sure: s.knows_security() && withheld::all_official(&kept, &tables, &s.sources),
+        held,
+        kept,
+        phased,
+        unfinished,
+        older,
+        pro: Vec::new(),
+        kernel: if s.auto.container.is_empty() { withheld::load_lone_kernel(&s.running_kernel, &s.os) } else { None },
+        // a list that is missing is named by itself, and then says nothing about its packages
+        sourceless: if s.lists_age_days.is_some() && s.missing.is_empty() && s.unread.is_empty() && s.pending.error.is_none() {
+            withheld::sourceless(&tables, &s.unused)
+        } else {
+            Vec::new()
+        },
+    };
+    s
+}
+
+/// For `show` and `review`: also what Ubuntu Pro would bring, which takes a second to ask.
+fn load_full_state() -> UpdatesState {
+    let mut s = load_state();
+    s.withheld.pro = withheld::load_pro(&s.os);
+    s
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1039,231 +1236,456 @@ fn days_ago(d: i64) -> String {
     }
 }
 
-/// `docker-ce 5:27.5.0 → 5:27.5.1` for the updates held packages miss.
-fn held_changes(list: &[&Upgrade]) -> String {
-    let items: Vec<String> = list.iter().map(|u| format!("{} {} → {}", u.name, u.old, u.new)).collect();
-    listed(&items, 4)
+/// `Debian 13 (trixie)`, `Debian sid`
+fn release_label(os: &sys::OsRelease, version: &str, codename: &str) -> String {
+    let distro = rel::distro(os).map(rel::Distro::name).unwrap_or("release");
+    if version.is_empty() { format!("{} {}", distro, codename) } else { format!("{} {} ({})", distro, version, codename) }
 }
 
-pub fn review(s: &UpdatesState) -> Vec<Finding> {
-    let mut f = Vec::new();
-    let p = &s.pending;
-    let gray = |t: &str| color::gray(t);
+/// The sources lead to another release than the one that runs: `apt-get upgrade` would take what installs without
+/// removing anything and leave the rest behind, and nobody publishes security fixes for that rest.
+pub fn other_release_finding(s: &UpdatesState, o: &OtherRelease) -> Finding {
+    let here = release_label(&s.os, &s.os.version_id, &s.os.version_codename);
+    let there = release_label(&s.os, &o.version, &o.codename);
+    let rename = s.rename_sources(&s.os.version_codename).map(|c| format!("{} && sudo apt-get update", c));
+    let key = "sources-other-release";
+    if !o.newer {
+        let f = sys::fail(key, format!("the apt sources still name {}, but this server runs {}: it gets no updates", there, here));
+        return match rename {
+            Some(cmd) => f.with_fix(&cmd),
+            None => {
+                f.with_details(vec![color::gray(&format!("name {} in the source files, then: sudo apt-get update", s.os.version_codename))])
+            }
+        };
+    }
+    let stay = rename.clone().unwrap_or_else(|| {
+        let now = if o.version.is_empty() { String::new() } else { format!(" (`stable` means {} now)", there) };
+        format!("write {} instead of the suite name in the source files{}, then: sudo apt-get update", s.os.version_codename, now)
+    });
+    let distro = rel::distro(&s.os).map(rel::Distro::name).unwrap_or("");
+    let is_out = s.releases.iter().any(|r| r.codename == o.codename && r.released.is_some_and(|d| d <= s.today));
+    let move_on = if is_out {
+        format!("to move to {} {} on purpose, completely: {}", distro, o.version, FIX_RELEASE)
+    } else if o.codename == "sid" {
+        "Debian sid (unstable) is where new packages arrive first: it is never released, and there is no way back from it".to_string()
+    } else if o.version.is_empty() {
+        format!("{} is not a release that sq knows, so there are no steps for an upgrade to it", there)
+    } else {
+        format!("{} {} is not released yet: there is no upgrade to it", distro, o.version)
+    };
+    let half = color::gray(
+        "an ordinary upgrade would replace a part of the system and leave the rest on the old release without security updates, \
+         often SSH and systemd. sq refuses it; don't run apt upgrade either",
+    );
+    if o.mixed {
+        // its own release is there as well: renaming would only name that twice
+        let message = format!("{} is among the apt sources of this {}, and apt prefers its packages", there, here);
+        let single = format!(
+            "to only take single packages from it (sudo apt install -t {} <package>), the command below gives it a low priority. If \
+             you don't need it, remove its source instead",
+            o.codename
+        );
+        let f = sys::fail(key, message).with_details(vec![half, color::gray(&move_on), color::gray(&single)]);
+        return match sources::pin_down_command(&o.codename) {
+            Some(pin) => f.with_fix(&pin),
+            None => f,
+        };
+    }
+    let f = sys::fail(key, format!("the apt sources name {}, but this server runs {}", there, here)).with_details(vec![
+        half,
+        color::gray(&move_on),
+        color::gray(&format!("to stay on {} {}: {}", distro, s.os.version_id, stay)),
+    ]);
+    // the way back is the only one while the other release is still in development
+    match rename.filter(|_| !is_out) {
+        Some(back) => f.with_fix(&back),
+        None if is_out => f.with_fix(FIX_RELEASE),
+        None => f,
+    }
+}
 
-    // --- the package system itself
+/// Security updates that wait. Red, unless unattended-upgrades is about to install all of them.
+fn security_finding(s: &UpdatesState, list: &[&Upgrade], blocked: Option<&str>) -> Finding {
+    let packages = names(list);
+    let message = format!("{} security update(s) pending: {}", packages.len(), names_preview(&packages));
+    let works = s.auto.judge(&s.sources, &s.os).short().0 && blocked.is_none();
+    let left_out = s.auto.leaves_out(&packages);
+    if works && left_out.is_empty() && !s.auto.saw_lists {
+        return sys::warn("security-updates", format!("{}. unattended-upgrades installs them at its next run", message))
+            .with_fix(FIX_UPGRADE);
+    }
+    let mut details: Vec<String> =
+        left_out.iter().map(|(name, why)| color::gray(&format!("unattended-upgrades does not install {}: {}", name, why))).collect();
+    if works && left_out.is_empty() {
+        details.push(color::gray(
+            "unattended-upgrades has run since they came out and did not install them: its log says why \
+             (/var/log/unattended-upgrades/unattended-upgrades.log)",
+        ));
+    }
+    sys::fail("security-updates", message).with_details(details).with_fix(FIX_UPGRADE)
+}
+
+/// Updates that wait without a security fix among them, as far as anybody says.
+fn other_updates(s: &UpdatesState, blocked: Option<&str>) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let works = s.auto.judge(&s.sources, &s.os).short().0 && blocked.is_none();
+    let other = s.pending.other();
+    // a vendor's repository does not say which update is a security fix, and unattended-upgrades leaves it alone
+    let (vendor, own): (Vec<&Upgrade>, Vec<&Upgrade>) =
+        other.into_iter().partition(|u| third_party(&u.origin).is_some() && !(works && u.auto));
+    if !vendor.is_empty() {
+        let changes: Vec<String> = vendor.iter().map(|u| format!("{} {} → {}", u.name, u.old, u.new)).collect();
+        out.push(
+            sys::warn(
+                "third-party-updates",
+                format!("{} update(s) from third-party sources wait for you: {}", vendor.len(), listed(&changes, 4)),
+            )
+            .with_details(vec![color::gray(
+                "security fixes can be among them: these sources do not mark them, and nothing installs them by itself",
+            )])
+            .with_fix(FIX_UPGRADE),
+        );
+    }
+    if own.is_empty() {
+        return out;
+    }
+    let by_itself = works && own.iter().all(|u| u.auto);
+    let base = own.iter().find(|u| u.name == "base-files");
+    let point = base.and_then(|u| point_release_of(&u.new, &s.os.version_id)).filter(|p| *p != s.point);
+    let who = if by_itself { "unattended-upgrades installs them".to_string() } else { format!("Install them with {}", FIX_UPGRADE) };
+    let list = names_preview(&names(&own));
+    out.push(match point {
+        Some(p) => {
+            let running = if s.point.is_empty() { String::new() } else { format!(" (this server: {})", s.point) };
+            let message = format!(
+                "the point release {} is out{}, with the fixes collected since the last one: {} package(s), {}",
+                p,
+                running,
+                own.len(),
+                list
+            );
+            if by_itself { sys::info(format!("{}. {}", message, who)) } else { sys::warn("point-release", message).with_fix(FIX_UPGRADE) }
+        }
+        None => {
+            let no_fix = if s.knows_security() { ", no security fix" } else { "" };
+            sys::info(format!("{} other update(s) pending{}: {}. {}", own.len(), no_fix, list, who))
+        }
+    });
+    out
+}
+
+/// How far "nothing is pending" can be believed: the lists themselves.
+fn list_findings(s: &UpdatesState) -> Vec<Finding> {
+    let gray = |t: &str| color::gray(t);
+    let mut out = Vec::new();
+    match s.lists_age_days {
+        None if s.lists_locked() => {}
+        // a new server fetches them within a day; an application container gets its updates with a new image
+        None if s.auto.app_container() || s.auto.setup_days.is_some_and(|d| d <= 2) => {
+            out.push(
+                sys::unchecked("the package lists are not downloaded yet: pending updates are unknown").with_fix("sudo apt-get update"),
+            );
+        }
+        None => out
+            .push(sys::warn("lists-missing", "the package lists were never downloaded: pending updates are unknown").with_fix(FIX_UPGRADE)),
+        Some(age) if age > LISTS_OLD => {
+            let mut f = sys::warn("lists-old", format!("the package lists are {} days old: updates published since then are missing", age));
+            if s.refresh_fails {
+                f = f.with_details(vec![gray(
+                    "apt tries to refresh them every day and fails: sudo apt-get update names the source and the reason",
+                )]);
+            }
+            out.push(f.with_fix(FIX_UPGRADE));
+        }
+        // not while the package system is broken or being changed: what is installed now is not final then
+        Some(age) if s.pending.total() == 0 && s.pending.error.is_none() && s.doubts().is_empty() && !s.broken() && s.holder.is_none() => {
+            let w = &s.withheld;
+            let all = [&w.kept, &w.phased, &w.pro].iter().all(|l| l.is_empty())
+                && w.held_updates.is_empty()
+                && w.sourceless.is_empty()
+                && s.missing.is_empty();
+            let except = if all { "" } else { ", except for what is named below" };
+            out.push(sys::ok(format!("all packages up to date{} (package lists from {})", except, days_ago(age))));
+        }
+        Some(_) => {}
+    }
+    out
+}
+
+/// The sources: is the security archive among them, does it answer?
+fn source_findings(s: &UpdatesState) -> Vec<Finding> {
+    let gray = |t: &str| color::gray(t);
+    let mut out = Vec::new();
+    if let Some(site) = archived_security(s) {
+        let f = sys::warn(
+            "security-archive-eol",
+            format!(
+                "{}'s security archive is past its end of life: Debian moved its files to archive.debian.org, and installing a \
+                 security update from {} fails with \"404 Not Found\"",
+                s.os.label(),
+                site
+            ),
+        )
+        .with_details(archive_details(s, &site));
+        out.push(match archive_command(s) {
+            Some(cmd) => f.with_fix(&cmd),
+            None => f,
+        });
+    }
+    if s.lacks_security_source() {
+        let key = "no-security-source";
+        let f = if let Some(updates) = s.second_way() {
+            let installs = s.auto.installs_from(updates, &s.os);
+            let left = if installs { "" } else { ", and unattended-upgrades does not install them from there" };
+            sys::warn(
+                key,
+                format!(
+                    "{}-security is not among the apt sources: its fixes only come with {}, where nothing marks them as security \
+                     fixes{}",
+                    s.os.version_codename,
+                    updates.suite_name(),
+                    left
+                ),
+            )
+        } else {
+            let later = if rel::distro(&s.os) == Some(rel::Distro::Debian) { ", or only months later with a point release" } else { "" };
+            sys::fail(key, format!("no security archive in the apt sources: security updates do not reach this server{}", later))
+        };
+        out.push(f.with_details(vec![gray(&format!(
+            "add this line to a new file /etc/apt/sources.list.d/security.list, then sudo apt-get update: {}",
+            security_source_line(s)
+        ))]));
+    } else if s.lists_age_days.is_some_and(|a| a <= LISTS_OLD)
+        && let Some(age) = s.security_lists_age_days.filter(|a| *a > LISTS_OLD)
+    {
+        out.push(
+            sys::warn(
+                "security-list-old",
+                format!("the list of the security archive is {} days old, although others are fresh: apt does not reach that archive", age),
+            )
+            .with_details(vec![gray("read what it says about the security source")])
+            .with_fix("sudo apt-get update"),
+        );
+    }
+    let mut hosts: Vec<(String, Vec<&Target>)> = Vec::new();
+    for t in &s.missing {
+        let host = sources::host_of(&t.uri);
+        match hosts.iter_mut().find(|(h, _)| *h == host) {
+            Some((_, list)) => list.push(t),
+            None => hosts.push((host, vec![t])),
+        }
+    }
+    for (host, list) in hosts {
+        let mut suites: Vec<String> = list.iter().map(|t| t.suite.clone()).filter(|x| !x.starts_with('.')).collect();
+        suites.dedup();
+        let what = if suites.is_empty() { host.clone() } else { format!("{} from {}", suites.join(", "), host) };
+        let key = format!("source-never-downloaded:{}", host);
+        let message = format!("the package list of {} was never downloaded: apt knows nothing of its packages and updates", what);
+        let f = if s.supported() && list.iter().any(|t| s.security_target(t)) { sys::fail(key, message) } else { sys::warn(key, message) };
+        out.push(
+            f.with_details(vec![gray(&format!(
+                "the command below says why. If you no longer need this source, remove it from {}",
+                list[0].entry
+            ))])
+            .with_fix("sudo apt-get update"),
+        );
+    }
+    out
+}
+
+/// The source line of this release's security archive.
+fn security_source_line(s: &UpdatesState) -> String {
+    if rel::distro(&s.os) == Some(rel::Distro::Ubuntu) {
+        // the mirror in use has it too, and the one for other architectures than amd64 is another one
+        let main = s.sources.iter().find(|x| x.official() && !x.paid() && x.uri.starts_with("http")).map(|x| x.uri.as_str());
+        let uri = main.unwrap_or("http://security.ubuntu.com/ubuntu");
+        return format!("deb {} {}-security main restricted universe multiverse", uri, s.os.version_codename);
+    }
+    format!("deb http://security.debian.org/debian-security {}-security main", s.os.version_codename)
+}
+
+/// What still runs the old code: the kernel, services.
+fn restart_findings(s: &UpdatesState) -> Vec<Finding> {
+    const REBOOT: &str = "sudo reboot";
+    let unfinished = s.broken() || s.holder.is_some();
+    if s.reboot_needed() {
+        let why = if s.kernel_outdated() {
+            format!(": running kernel {}, installed {}", s.running_kernel, s.newest_kernel.clone().unwrap_or_default())
+        } else {
+            format!(" by: {}", names_preview(&s.reboot_required_by))
+        };
+        let mut details: Vec<String> = s.docker.as_ref().and_then(|d| d.after_reboot(4)).map(|t| color::gray(&t)).into_iter().collect();
+        let f = sys::warn("reboot-needed", format!("reboot required{}", why));
+        if unfinished {
+            details.push(color::gray(NOT_NOW));
+            return vec![f.with_details(details)];
+        }
+        return vec![f.with_details(details).with_fix(REBOOT)];
+    }
+    let mut list = match &s.stale {
+        Some(stale) => restarts::stale_findings(stale, s.docker.as_ref(), s.docker_with_containerd),
+        None => vec![sys::unchecked("services that still run replaced code: not checked, it needs root")],
+    };
+    for f in list.iter_mut().filter(|_| unfinished) {
+        if f.fix.take_if(|fix| fix == REBOOT).is_some() {
+            f.details.push(color::gray(NOT_NOW));
+        }
+    }
+    list
+}
+
+/// Why no reboot is offered while an installation is not finished.
+pub const NOT_NOW: &str = "no reboot before the installation is finished: a kernel that is only half there may not start";
+
+/// An installation that did not finish, while nobody is working on it.
+fn broken_findings(s: &UpdatesState) -> Vec<Finding> {
+    let mut f = Vec::new();
+    if s.holder.is_some() {
+        return f;
+    }
     if s.dpkg_interrupted {
         f.push(
-            sys::fail("dpkg was cut off in the middle of an installation: apt refuses to install anything until it is finished")
-                .with_fix("sudo dpkg --configure -a"),
+            sys::fail(
+                "dpkg-interrupted",
+                "dpkg was cut off in the middle of an installation: apt refuses to install anything until it is finished",
+            )
+            .with_fix(FIX_DPKG),
         );
     }
     if !s.audit.is_empty() {
         f.push(
-            sys::fail(format!("{} package(s) are half-installed or not configured: {}", s.audit.len(), names_preview(&s.audit)))
-                .with_fix("sudo dpkg --configure -a"),
+            sys::fail(
+                "half-installed",
+                format!("{} package(s) are half-installed or not configured: {}", s.audit.len(), names_preview(&s.audit)),
+            )
+            .with_fix(FIX_DPKG),
         );
     }
+    f
+}
 
-    // --- held packages that miss security fixes: first, so the fix line unholds before it upgrades
-    let missed: Vec<&Upgrade> = s.held_updates.iter().filter(|u| u.security).collect();
-    if !missed.is_empty() {
-        f.push(
-            sys::warn(format!("{} package(s) on hold miss security updates: {}", missed.len(), held_changes(&missed)))
-                .with_fix(&format!("sudo apt-mark unhold {}", names(&missed).join(" "))),
-        );
-    }
+/// What is missing here because only root may read it.
+fn unread_note(s: &UpdatesState) -> Option<String> {
+    let them = if s.unread.len() == 1 { "it" } else { "them" };
+    (!s.unread.is_empty())
+        .then(|| format!("only root may read {}: the updates or settings in {} are missing here", listed(&s.unread, 3), them))
+}
 
-    // --- pending updates
-    if let Some(e) = &p.error {
-        let mut finding = sys::fail(format!("apt cannot work out the updates: {}", e)).with_details(vec![
-            gray("until this is fixed, nothing is upgraded: not by hand, and not by unattended-upgrades"),
-            gray("see the whole message with: sudo apt-get update && apt-get -s upgrade"),
-        ]);
-        if e.to_ascii_lowercase().contains("unmet dependencies") {
-            finding = finding.with_fix("sudo apt-get -f install");
-        }
-        f.push(finding);
-    } else {
-        let (security, other) = (p.security(), p.other());
-        if !security.is_empty() {
-            f.push(
-                sys::fail(format!("{} security update(s) pending: {}", security.len(), names_preview(&names(&security))))
-                    .with_fix(FIX_UPGRADE),
-            );
-        }
-        if !other.is_empty() {
-            f.push(sys::warn(format!("{} other update(s) pending: {}", other.len(), names_preview(&names(&other)))).with_fix(FIX_UPGRADE));
-        }
-        match s.lists_age_days {
-            None => f.push(sys::warn("package lists were never downloaded: pending updates are unknown").with_fix(FIX_UPGRADE)),
-            Some(age) if age > 7 => {
-                f.push(sys::warn(format!("package lists are {} days old: pending updates may be missing", age)).with_fix(FIX_UPGRADE))
-            }
-            Some(_) if p.total() == 0 && !missed.is_empty() => {
-                f.push(sys::info("no other update is pending: the held packages are what is missing").with_fix(FIX_UPGRADE))
-            }
-            Some(age) if p.total() == 0 => f.push(sys::ok(format!("all packages up to date (package lists from {})", days_ago(age)))),
-            Some(_) => {}
-        }
+/// Updates that stay behind, with the reason.
+fn left_behind(s: &UpdatesState) -> Vec<Finding> {
+    if s.other.is_some() {
+        return Vec::new();
     }
+    let mut out = withheld::findings(&s.withheld, &s.os);
+    out.extend(sources::hidden_findings(&s.hidden, s.ranked_below, &s.pins, &s.os.version_codename));
+    out
+}
 
-    // --- where security updates come from
-    let paid = rel::has_paid_source(&s.sources);
-    let supported = matches!(
-        rel::current_support(&s.os, &s.releases, s.today, paid),
-        Some(rel::Support::Full(_) | rel::Support::Lts(_) | rel::Support::Paid(_))
-    );
-    if let Some(details) = archived_security(s) {
-        f.push(
-            sys::warn(format!(
-                "{}'s security archive is past its end of life: Debian moves its files to archive.debian.org, \
-                 and installing a security update from {} fails with \"404 Not Found\"",
-                s.os.label(),
-                details.0
-            ))
-            .with_details(details.1),
-        );
-    }
-    if supported && !s.sources.is_empty() && !s.sources.iter().any(AptSource::security) {
-        f.push(sys::fail("no security archive in the apt sources: security updates never reach this server").with_details(vec![gray(
-            &format!(
-                "add the {}-security suite to /etc/apt/sources.list (or sources.list.d), then: sudo apt-get update",
-                s.os.version_codename
-            ),
-        )]));
-    } else if supported
-        && s.lists_age_days.is_some_and(|a| a <= 7)
-        && let Some(age) = s.security_lists_age_days
-        && age > 7
-    {
-        f.push(
-            sys::warn(format!(
-                "the security archive's package list is {} days old, although other lists are fresh: apt-get update is not reaching it",
-                age
-            ))
-            .with_details(vec![gray("run: sudo apt-get update — and read what it reports for the security source")]),
-        );
-    }
+pub fn review(s: &UpdatesState) -> Vec<Finding> {
+    let mut f = Vec::new();
+    let blocked = s.blocked();
 
-    // --- packages that don't follow
-    let other_held: Vec<String> = s.held.iter().filter(|h| !missed.iter().any(|m| &m.name == *h)).cloned().collect();
-    if !other_held.is_empty() {
-        let waiting = s.held_updates.iter().filter(|u| !u.security).collect::<Vec<_>>();
-        let extra = if waiting.is_empty() { String::new() } else { format!("; waiting: {}", held_changes(&waiting)) };
-        f.push(sys::info(format!(
-            "{} package(s) on hold, never upgraded until you run apt-mark unhold: {}{}",
-            other_held.len(),
-            names_preview(&other_held),
-            extra
+    // --- the package system itself
+    if let Some(h) = &s.holder {
+        f.push(sys::unchecked(format!(
+            "{} is installing or removing packages right now: look again when it has finished, some of this will have changed",
+            h.who()
         )));
     }
-    let kept = s.kept_back();
-    if !kept.is_empty() {
-        f.push(sys::info(format!("{} package(s) kept back: {}", kept.len(), names_preview(&kept))).with_details(vec![gray(
-            "upgrading them would remove or replace another package, which `upgrade` never does: sudo apt full-upgrade shows it \
-                 and asks (on Ubuntu, a phased update simply arrives later)",
-        )]));
-    }
+    f.extend(broken_findings(s));
+    f.extend(unread_note(s).map(sys::unchecked));
 
-    // --- reboot / restarts
-    if s.kernel_outdated() {
-        f.push(
-            sys::warn(format!(
-                "reboot required: running kernel {}, installed {}",
-                s.running_kernel,
-                s.newest_kernel.clone().unwrap_or_default()
-            ))
-            .with_fix("sudo reboot"),
-        );
-    } else if !s.reboot_required_by.is_empty() {
-        f.push(sys::warn(format!("reboot required by: {}", names_preview(&s.reboot_required_by))).with_fix("sudo reboot"));
-    }
-    if let Some(stale) = &s.stale
-        && !stale.is_empty()
-        && !s.reboot_needed()
-    {
-        f.push(stale_finding(stale));
-    }
-
-    // --- unattended-upgrades
-    if let Some(e) = &s.apt_config_error {
-        f.push(sys::warn(format!("apt's configuration can't be read ({}): the unattended-upgrades state is unknown", e)));
-    } else if !s.uu_installed {
-        f.push(sys::fail("unattended-upgrades is not installed: security updates are not applied automatically").with_fix(FIX_UPDATE));
-    } else if !s.uu_enabled() {
-        f.push(sys::fail("unattended-upgrades is installed but disabled (APT::Periodic::Unattended-Upgrade)").with_fix(FIX_UPDATE));
+    // --- what is there to install
+    if let Some(o) = &s.other {
+        f.push(other_release_finding(s, o));
     } else {
-        match s.uu_last_run_days {
-            Some(d) if d > 7 => f.push(
-                sys::warn(format!("unattended-upgrades is enabled but its last complete run was {}: it should run every day", days_ago(d)))
-                    .with_details(vec![gray(
-                        "see: systemctl status apt-daily-upgrade.service · /var/log/unattended-upgrades/unattended-upgrades.log",
-                    )]),
-            ),
-            Some(d) => f.push(sys::ok(format!("unattended-upgrades enabled, last run {}", days_ago(d)))),
-            None if s.uu_setup_age_days.is_some_and(|a| a <= 2) => {
-                f.push(sys::ok("unattended-upgrades enabled (first run within a day)"));
+        if let Some(e) = &s.pending.error {
+            let mut finding = sys::fail("apt-broken", format!("apt cannot work out the updates: {}", e)).with_details(vec![
+                color::gray("until this is fixed, nothing is upgraded: not by hand, and not by unattended-upgrades"),
+                color::gray("see the whole message with: sudo apt-get update && apt-get -s upgrade"),
+            ]);
+            if e.to_ascii_lowercase().contains("unmet dependencies") {
+                finding = finding.with_fix("sudo apt-get -f install");
             }
-            None => f.push(
-                sys::warn("unattended-upgrades is enabled but has never completed a run")
-                    .with_details(vec![gray("see: systemctl status apt-daily-upgrade.service · run it once: sudo unattended-upgrade -v")]),
-            ),
-        }
-        if !s.timers_enabled {
-            f.push(sys::warn("apt-daily timers are disabled: unattended-upgrades never runs").with_fix(FIX_UPDATE));
-        }
-        if s.auto_reboot() {
-            f.push(sys::info(format!("automatic reboot after updates: on at {}", s.reboot_time())));
+            // in the middle of an installation the dependencies do not add up, and that is normal
+            if s.holder.is_none() {
+                f.push(finding);
+            }
         } else {
-            f.push(sys::info("automatic reboot after updates: off (reboot yourself when required)"));
+            let security = s.pending.security();
+            if !security.is_empty() {
+                f.push(security_finding(s, &security, blocked.as_deref()));
+            }
+            f.extend(other_updates(s, blocked.as_deref()));
         }
-        let manual = manual_only_sources(&s.sources, &s.uu_patterns, &s.os);
-        if !manual.is_empty() {
-            let who: Vec<String> = manual.iter().map(|m| m.display()).collect();
-            f.push(sys::info(format!(
-                "not updated automatically (unattended-upgrades only installs from the distribution's archives): {}. Update them \
-                 with {}",
-                listed(&who, 4),
-                FIX_UPGRADE
-            )));
-        }
+        f.extend(list_findings(s));
+        f.extend(left_behind(s));
+        f.extend(source_findings(s));
     }
 
-    if !s.autoremove.is_empty() {
+    f.extend(restart_findings(s));
+    f.extend(auto::findings(&s.auto, &s.sources, &s.os, blocked.as_deref()));
+
+    if !s.unused.remove.is_empty() {
         f.push(sys::info(format!(
             "{} unused package(s) can be removed (sq linux updates clean): {}",
-            s.autoremove.len(),
-            names_preview(&s.autoremove)
+            s.unused.remove.len(),
+            names_preview(&s.unused.remove)
         )));
+    }
+    for (package, why) in &s.unused.keep {
+        f.push(
+            sys::warn(
+                format!("counts-as-unused:{}", package),
+                format!("{} counts as unused for apt, so any apt autoremove would remove it: {}", package, why),
+            )
+            .with_details(vec![color::gray("it came in with another package that is gone; mark it as wanted")])
+            .with_fix(&format!("sudo {}", s.unused.keep_command())),
+        );
     }
     if let Some(cache) = s.apt_cache
         && cache > 500 * 1024 * 1024
     {
         f.push(sys::info(format!("apt cache uses {} (sq linux updates clean)", sys::format_size(cache))));
     }
-    f.push(rel::release_finding(&s.os, &s.releases, s.today, paid));
+    f.push(rel::release_finding(&s.os, &s.releases, s.today, rel::has_paid_source(&s.sources)));
     f
 }
 
 pub fn render_show(s: &UpdatesState) -> String {
     let mut lines = vec![format!("{} {}", color::bold_green("updates"), color::gray(&s.os.label()))];
     lines.push(sys::row("release", rel::release_row(&s.os, &s.point, &s.releases, s.today, rel::has_paid_source(&s.sources))));
+    if let Some(h) = &s.holder {
+        lines.push(sys::row("package tool", color::yellow(&format!("{} is at work right now", h.who()))));
+    } else if s.broken() {
+        lines.push(sys::row("package system", color::red("an installation was cut off (see: sq linux updates review)")));
+    }
     let p = &s.pending;
-    let (security, other) = (p.security(), p.other());
-    if let Some(e) = &p.error {
+    let (security, other, fresh) = (p.security(), p.other(), p.fresh());
+    if let Some(o) = &s.other {
+        let there = release_label(&s.os, &o.version, &o.codename);
+        lines.push(sys::row("pending", color::red(&format!("not compared: the apt sources name {}", there))));
+    } else if let Some(e) = &p.error {
         let short = e.split_once(". ").map(|(first, _)| first).unwrap_or(e).trim_end_matches('.');
         lines.push(sys::row("pending", color::red(&format!("unknown: apt fails ({})", short))));
     } else {
-        let kept = s.kept_back();
-        lines.push(sys::row(
-            "pending",
-            format!(
-                "{} security · {} other{}",
-                if security.is_empty() { "0".to_string() } else { color::red(&security.len().to_string()) },
-                other.len(),
-                if kept.is_empty() { String::new() } else { format!(" · {} kept back", kept.len()) }
-            ),
-        ));
+        let w = &s.withheld;
+        let mut counts = format!(
+            "{} security · {} other",
+            if security.is_empty() { "0".to_string() } else { color::red(&security.len().to_string()) },
+            other.len()
+        );
+        for (n, what) in [
+            (fresh.len(), "new with them"),
+            (w.kept.len(), "kept back"),
+            (w.phased.len(), "come later (phased)"),
+            (w.pro.len(), "only with Ubuntu Pro"),
+        ] {
+            if n > 0 {
+                counts.push_str(&format!(" · {} {}", n, what));
+            }
+        }
+        lines.push(sys::row("pending", counts));
         for (label, list) in [("security", &security), ("other", &other)] {
             if !list.is_empty() {
                 lines.push(sys::row("", color::gray(&format!("{}: {}", label, names_preview(&names(list))))));
@@ -1272,11 +1694,23 @@ pub fn render_show(s: &UpdatesState) -> String {
         if p.total() > 0 {
             lines.push(sys::row("", color::gray(&format!("versions & what it does: {} --dry-run", FIX_UPGRADE))));
         }
+        for doubt in s.doubts() {
+            lines.push(sys::row("", color::yellow(&format!("but {}", doubt))));
+        }
     }
-    if !s.held.is_empty() {
-        lines.push(sys::row("on hold", format!("{} {}", s.held.len(), color::gray(&format!("({})", names_preview(&s.held))))));
+    let held = &s.withheld.held;
+    if !held.is_empty() {
+        lines.push(sys::row("on hold", format!("{} {}", held.len(), color::gray(&format!("({})", names_preview(held))))));
     }
-    lines.push(sys::row("package lists", s.lists_age_days.map(days_ago).unwrap_or_else(|| color::yellow("never downloaded"))));
+    lines.push(sys::row(
+        "package lists",
+        match s.lists_age_days {
+            None if s.lists_locked() => color::gray("unknown (needs root)"),
+            None => color::yellow("never downloaded"),
+            Some(age) if age > LISTS_OLD => color::yellow(&days_ago(age)),
+            Some(age) => days_ago(age),
+        },
+    ));
     let kernel = match &s.newest_kernel {
         Some(n) if s.kernel_outdated() => format!("{} {}", s.running_kernel, color::yellow(&format!("(installed {}: reboot needed)", n))),
         _ => s.running_kernel.clone(),
@@ -1287,40 +1721,32 @@ pub fn render_show(s: &UpdatesState) -> String {
         "old code running",
         match &s.stale {
             None => color::gray("unknown (needs root)"),
-            Some(stale) if stale.is_empty() => "no".to_string(),
-            Some(stale) => color::yellow(&format!("{} service(s): {}", stale.len(), names_preview(stale))),
+            Some(stale) => stale.short().map_or("no".to_string(), |t| color::yellow(&t)),
         },
     ));
-    let uu = match (s.apt_config_error.is_some(), s.uu_installed, s.uu_enabled()) {
-        (true, ..) => color::yellow("unknown (apt-config failed)"),
-        (_, false, _) => color::yellow("not installed"),
-        (_, true, false) => color::yellow("installed, disabled"),
-        (_, true, true) => color::green("enabled"),
+    let (works, text) = s.auto.judge(&s.sources, &s.os).short();
+    lines.push(sys::row("unattended-upgr.", if works { color::green(&text) } else { color::yellow(&text) }));
+    let reboot = match s.auto.auto_reboot() {
+        _ if s.auto.config_error.is_some() => color::gray("unknown"),
+        true => format!("on at {}", s.auto.reboot_time()),
+        false => "off".to_string(),
     };
-    lines.push(sys::row("unattended-upgr.", uu));
-    lines.push(sys::row("auto reboot", if s.auto_reboot() { format!("on at {}", s.reboot_time()) } else { "off".to_string() }));
+    lines.push(sys::row("auto reboot", reboot));
     lines.push(sys::row(
         "timers",
-        if s.timers_enabled { "apt-daily, apt-daily-upgrade enabled".to_string() } else { color::yellow("disabled") },
+        match s.auto.timers_off() {
+            None => color::gray("no systemd here"),
+            Some(off) if off.is_empty() => "apt-daily, apt-daily-upgrade enabled".to_string(),
+            Some(off) => color::yellow(&off.join(", ")),
+        },
     ));
-    let manual = manual_only_sources(&s.sources, &s.uu_patterns, &s.os);
+    let manual = s.auto.manual_only(&s.sources, &s.os);
     if !manual.is_empty() {
-        let who: Vec<String> = manual.iter().map(|m| m.display()).collect();
-        lines.push(sys::row("manual only", color::gray(&listed(&who, 4))));
+        lines.push(sys::row("manual only", color::gray(&listed(&display_all(manual), 4))));
     }
-    lines.push(sys::row("unused packages", s.autoremove.len().to_string()));
+    lines.push(sys::row("unused packages", if s.unused_unknown { color::gray("unknown") } else { s.unused.remove.len().to_string() }));
     lines.push(sys::row("apt cache", s.apt_cache.map(sys::format_size).unwrap_or_else(|| color::gray("unknown"))));
     lines.join("\n")
-}
-
-pub fn render_dropin(auto_reboot: bool, reboot_time: &str) -> String {
-    let mut out = String::from("// managed by sq: `sq linux updates update` rewrites this file, delete it to revert\n");
-    out.push_str("APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n");
-    out.push_str(&format!("Unattended-Upgrade::Automatic-Reboot \"{}\";\n", auto_reboot));
-    if auto_reboot {
-        out.push_str(&format!("Unattended-Upgrade::Automatic-Reboot-Time \"{}\";\n", reboot_time));
-    }
-    out
 }
 
 /// Review entry used by `sq linux review` (all topics).
@@ -1328,7 +1754,7 @@ pub fn collect_review() -> Vec<Finding> {
     if !sys::command_exists("apt-get") {
         return vec![sys::info("apt-get not found: not a Debian-based host (skipped)")];
     }
-    review(&load_state())
+    review(&load_full_state())
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1351,10 +1777,18 @@ pub fn run(args: &[String]) {
     }
 }
 
+/// Print an error and end with exit code 1.
+fn stop(message: &str, lines: &[String]) -> ! {
+    eprintln!("{} {}", color::bold_red("error:"), message);
+    for l in lines {
+        eprintln!("  {}", l);
+    }
+    std::process::exit(1);
+}
+
 fn require_apt() {
     if !sys::command_exists("apt-get") {
-        eprintln!("{} apt-get not found: this topic needs a Debian-based host", color::bold_red("error:"));
-        std::process::exit(1);
+        stop("apt-get not found: this topic needs a Debian-based host", &[]);
     }
 }
 
@@ -1366,17 +1800,17 @@ fn run_show(args: &[String]) {
     sys::require_linux(false);
     require_apt();
     sys::prepare_root_reads(opts.has("--no-sudo"));
-    util::print(render_show(&load_state()));
+    util::print(render_show(&load_full_state()));
 }
 
 fn run_review(args: &[String]) {
-    let opts = sys::parse_or_exit(CMD, args, &[], &["--no-sudo"]);
+    let opts = sys::parse_or_exit(CMD, args, &[], sys::REVIEW_FLAGS);
     if opts.help {
         return print_help();
     }
     sys::require_linux(false);
     sys::prepare_root_reads(opts.has("--no-sudo"));
-    sys::print_review("updates", &collect_review());
+    sys::finish_topic_review("updates", collect_review(), &opts);
 }
 
 /// `release`: the support status of this release, and a briefing for the upgrade to the next one. Read-only.
@@ -1399,14 +1833,22 @@ fn run_update(args: &[String]) {
         return print_help();
     }
     let real = sys::require_linux(opts.dry_run);
-    let state = if real {
+    let mut state = UpdatesState::default();
+    if real {
         require_apt();
-        load_state()
-    } else {
-        UpdatesState::default()
-    };
-    let status = if state.uu_enabled() { color::green("enabled") } else { color::yellow("not enabled") };
-    println!("{}  unattended-upgrades {}", color::bold_green("updates"), status);
+        state = load_state();
+        // the settings there are now belong into the questions: ask for the password before them
+        if !opts.dry_run && !state.unread.is_empty() {
+            if !sys::sudo_validate() {
+                std::process::exit(1);
+            }
+            state = load_state();
+        }
+    }
+    let auto = &state.auto;
+    let (works, status) = auto.judge(&state.sources, &state.os).short();
+    let status = if works { color::green(&status) } else { color::yellow(&status) };
+    println!("{}  unattended-upgrades: {}", color::bold_green("updates"), status);
     // the reboot time is a follow-up: asked only after a yes
     sys::begin_questions(&opts, &["--auto-reboot"]);
 
@@ -1415,25 +1857,25 @@ fn run_update(args: &[String]) {
         &PromptSpec {
             flag: "--auto-reboot",
             label: "Automatic-Reboot",
-            about: "unattended-upgrades reboots the server by itself when an installed update needs it (a new kernel, libc)",
+            about: auto::reboot_about(&state.os),
             hint: "no, yes",
-            default: if state.auto_reboot() { "yes".into() } else { "no".into() },
+            default: if auto.auto_reboot() { "yes".into() } else { "no".into() },
             kind: ValueKind::Choice(YES_NO),
             optional: false,
-            now: if real { if state.auto_reboot() { "yes" } else { "no" }.into() } else { String::new() },
+            now: if real && auto.config_error.is_none() { if auto.auto_reboot() { "yes" } else { "no" }.into() } else { String::new() },
             why: "a kernel security update only protects after a reboot; without it, the fix waits until someone reboots",
             breaks: "a few minutes of downtime at the reboot time; your containers and services must start again on boot \
                      (restart policies, enabled systemd units)",
             advice: "yes if everything comes back by itself after a reboot; no if someone must watch it \
-                     (then check sq linux updates review for \"reboot needed\")",
-            ask: "reboot automatically when an update needs it?",
+                     (then check sq linux updates review for \"reboot required\")",
+            ask: "reboot automatically when an update asks for it?",
         },
     ) else {
         return sys::cancelled();
     };
     let auto_reboot = auto_reboot == "yes";
     let reboot_time = if auto_reboot {
-        let current = state.reboot_time();
+        let current = auto.reboot_time();
         let Some(t) = sys::resolve_value(
             &opts,
             &PromptSpec {
@@ -1445,7 +1887,7 @@ fn run_update(args: &[String]) {
                 default: sys::normalize_clock(&current).unwrap_or_else(|_| "04:00".into()),
                 kind: ValueKind::Clock,
                 optional: false,
-                now: if real && state.auto_reboot() { current } else { String::new() },
+                now: if real && auto.auto_reboot() { current } else { String::new() },
                 why: "the reboot waits for this time, so it doesn't happen in the middle of the day",
                 advice: "the hour with the least traffic, e.g. 04:00",
                 ask: "reboot at what time?",
@@ -1460,19 +1902,15 @@ fn run_update(args: &[String]) {
     };
 
     sys::print_answers();
-    let content = render_dropin(auto_reboot, &reboot_time);
-    let mut cmds: Vec<String> = Vec::new();
-    if !state.uu_installed {
-        cmds.push(sys::apt_install_cmd(&["unattended-upgrades"]));
-    }
-    if !state.timers_enabled {
-        cmds.push(sys::sudo(&format!("systemctl enable --now {}", TIMERS.join(" "))));
-    }
+    // before the package is there, its patterns are not either: nothing can be missing from them
+    let patterns =
+        if auto.installed { auto::needed_patterns(auto, state.dropin.as_deref(), &state.sources, &state.os) } else { Vec::new() };
+    let content = auto::render_dropin(auto_reboot, &reboot_time, &patterns);
+    let cmds = auto::timer_commands(auto.timers.as_deref());
     if real
         && cmds.is_empty()
-        && state.dropin.as_deref() == Some(content.as_str())
-        && state.uu_enabled()
-        && state.auto_reboot() == auto_reboot
+        && auto::same_dropin(state.dropin.as_deref(), &content)
+        && still_wrong(&state, auto_reboot, &auto::overridden_in).is_none()
     {
         println!();
         println!("{} already up to date ({})", color::green("✓"), DROPIN_PATH);
@@ -1480,12 +1918,18 @@ fn run_update(args: &[String]) {
     }
 
     println!();
-    for c in cmds.iter().filter(|c| c.contains("apt-get install")) {
-        println!("will run: {}", color::yellow(c));
+    if !auto.installed {
+        println!("will run: {}", color::yellow(&sys::apt_install_cmd(&["unattended-upgrades"])));
     }
     println!("will write {}:", color::cyan(DROPIN_PATH));
     println!("{}", color::gray(&sys::indent(content.trim_end())));
-    for c in cmds.iter().filter(|c| !c.contains("apt-get install")) {
+    if !patterns.is_empty() {
+        println!(
+            "{}",
+            color::gray("  the Origins-Pattern line adds the security archive of this release, which the other files leave out")
+        );
+    }
+    for c in &cmds {
         println!("then: {}", color::yellow(c));
     }
     if !sys::confirm_apply(&opts, "write this file and apply it now?") {
@@ -1494,123 +1938,243 @@ fn run_update(args: &[String]) {
     if !sys::sudo_validate() {
         std::process::exit(1);
     }
-    if !state.uu_installed && !sys::apt_install(&["unattended-upgrades"]) {
-        eprintln!("{} failed to install unattended-upgrades", color::bold_red("error:"));
-        std::process::exit(1);
+    if !auto.installed {
+        if let Err(h) = lock::wait_until_free() {
+            stop(&format!("{} is still working on the packages: nothing was changed. Run this again later", h.who()), &[]);
+        }
+        if !sys::apt_install(&["unattended-upgrades"]) {
+            stop("failed to install unattended-upgrades", &[]);
+        }
     }
     if let Err(e) = sys::write_root_file(DROPIN_PATH, &content) {
-        eprintln!("{} {}", color::bold_red("error:"), e);
-        std::process::exit(1);
+        stop(&e, &[]);
     }
     println!("{} wrote {}", color::green("✓"), DROPIN_PATH);
-    for c in cmds.iter().filter(|c| !c.contains("apt-get install")) {
+    for c in &cmds {
         if !sys::run_shown(c) {
-            eprintln!("{} command failed: {}", color::bold_red("error:"), c);
-            std::process::exit(1);
+            stop(&format!("command failed: {}", c), &[]);
         }
     }
 
     let after = load_state();
-    if after.apt_config_error.is_some() {
-        println!("{} apt-config dump failed: could not check that the setting is active", color::yellow("⚠"));
-    } else if !after.uu_enabled() {
-        println!(
-            "{} unattended-upgrades is still disabled: a later file in /etc/apt/apt.conf.d overrides {}",
-            color::yellow("⚠"),
-            DROPIN_PATH
-        );
-    } else if after.auto_reboot() != auto_reboot {
-        println!("{} Automatic-Reboot is overridden by a later file in /etc/apt/apt.conf.d", color::yellow("⚠"));
+    let problem = still_wrong(&after, auto_reboot, &auto::overridden_in);
+    if let Some(p) = &problem {
+        println!("{} {}", color::yellow("⚠"), p);
     }
     println!();
     util::print(render_show(&after));
+    if problem.is_some() {
+        std::process::exit(1);
+    }
+}
+
+/// What `update` could not put right: something else overrides or stops it. `later`: the file that has the last word
+/// about a setting, when it is read after sq's.
+fn still_wrong(s: &UpdatesState, auto_reboot: bool, later: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    const REBOOT: &str = "Unattended-Upgrade::Automatic-Reboot";
+    let overridden = |key: &str, what: String| match later(key) {
+        Some(file) => format!("{}: {} sets it too, and is read after {}. Take it out there, then run this again", what, file, DROPIN_PATH),
+        None => format!("{}: a file in /etc/apt/apt.conf.d that is read later overrides {}", what, DROPIN_PATH),
+    };
+    match s.auto.judge(&s.sources, &s.os) {
+        Verdict::Unknown(e) => Some(format!("could not check that the setting is active: {}", e)),
+        Verdict::Off(setting) => Some(overridden(setting, format!("{} still switches it off", setting))),
+        Verdict::Seldom(days) => {
+            let setting = s.auto.slowed_by().map(|(k, _)| k).unwrap_or_default();
+            Some(overridden(setting, format!("{} still lets it run only every {} days", setting, days)))
+        }
+        Verdict::Missing => Some("unattended-upgrades is still not installed".to_string()),
+        Verdict::NoSecurity(suites) => Some(format!("it still leaves out {}: run {} once more to add it", suites.join(", "), FIX_UPDATE)),
+        Verdict::TimersOff(off) => Some(format!("still not started: {}", off.join(", "))),
+        _ if s.auto.auto_reboot() != auto_reboot => Some(overridden(REBOOT, format!("{} has another value", REBOOT))),
+        _ => None,
+    }
 }
 
 /// A Debian release past its end of life whose apt sources still use the regular security archive: Debian moves the
 /// files of such a release to archive.debian.org, while the package list there still names them, so downloading one
-/// fails with "404 Not Found". Returns the site in use and what to do.
-fn archived_security(s: &UpdatesState) -> Option<(String, Vec<String>)> {
-    let paid = rel::has_paid_source(&s.sources);
-    if rel::distro(&s.os) != Some(rel::Distro::Debian)
-        || !matches!(rel::current_support(&s.os, &s.releases, s.today, paid), Some(rel::Support::Ended(_)))
-    {
+/// fails with "404 Not Found". Returns the site in use.
+fn archived_security(s: &UpdatesState) -> Option<String> {
+    if rel::distro(&s.os) != Some(rel::Distro::Debian) || !matches!(s.support(), Some(rel::Support::Ended(_))) {
         return None;
     }
     let src = s
         .sources
         .iter()
         .find(|x| x.security() && x.origin.starts_with("Debian") && ["security.debian.org", "deb.debian.org"].contains(&x.site.as_str()))?;
-    let site = format!("{}/debian-security", src.site);
-    Some((
-        site.clone(),
-        vec![
-            color::gray(&format!(
-                "to install its last fixes, change http://{} to http://archive.debian.org/debian-security in /etc/apt/sources.list \
-                 (or the file in sources.list.d that has it), then: sudo apt-get update",
-                site
-            )),
-            color::gray(&format!("the archive gets no new fixes: the lasting fix is the upgrade to the next release ({})", FIX_RELEASE)),
-        ],
+    Some(format!("{}/debian-security", src.site))
+}
+
+/// The command that points the source files to the archive's copy. `None`: nothing to change, or sq does not know the
+/// file, or the address in it is written another way.
+pub fn archive_command(s: &UpdatesState) -> Option<String> {
+    archived_security(s)?;
+    let hosts = ["security.debian.org", "deb.debian.org"];
+    let named: Vec<&Target> = s
+        .targets
+        .iter()
+        .filter(|t| sources::security_suite(&t.uri, &t.suite) && hosts.contains(&sources::host_of(&t.uri).as_str()))
+        .collect();
+    if named.is_empty() || named.iter().any(|t| !t.uri.ends_with(".debian.org/debian-security")) {
+        return None;
+    }
+    let mut files: Vec<&str> = named.iter().map(|t| t.entry.as_str()).collect();
+    files.sort();
+    files.dedup();
+    Some(format!(
+        "sudo sed -i -E 's#//(security|deb)\\.debian\\.org/debian-security#//archive.debian.org/debian-security#' {} && sudo apt-get update",
+        files.join(" ")
     ))
 }
 
-/// What to say when `apt-get upgrade` failed. Its most common cause is a package file the server no longer has
-/// ("Failed to fetch … 404 Not Found"): apt downloads every package before it installs one, so that changed nothing.
-fn upgrade_failure_hints(s: &UpdatesState) -> Vec<String> {
-    let mut lines = vec![color::gray(
-        "if apt stopped at \"Failed to fetch … 404 Not Found\": nothing was installed, apt downloads every package first",
-    )];
-    match archived_security(s) {
-        Some((site, details)) => {
-            lines.push(color::gray(&format!(
-                "{} is past its end of life: Debian moved its security updates from {} to archive.debian.org",
-                s.os.label(),
-                site
-            )));
-            lines.extend(details);
-        }
-        None => lines.push(color::gray("a mirror can be in the middle of an update: run it again later")),
-    }
-    lines
-}
-
-fn upgrade_cmd(yes: bool) -> String {
-    if yes {
-        sys::sudo(
-            "env DEBIAN_FRONTEND=noninteractive apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade --with-new-pkgs -y",
-        )
-    } else {
-        sys::sudo("apt-get upgrade --with-new-pkgs -y")
-    }
-}
-
-/// Lines about what `upgrade` leaves alone: held and kept-back packages.
-fn left_alone(s: &UpdatesState) -> Vec<String> {
+fn archive_details(s: &UpdatesState, site: &str) -> Vec<String> {
     let mut lines = Vec::new();
-    if !s.held.is_empty() {
-        let waiting: Vec<&Upgrade> = s.held_updates.iter().collect();
-        let detail = if waiting.is_empty() { names_preview(&s.held) } else { held_changes(&waiting) };
-        lines.push(format!("{} on hold, not upgraded: {} {}", color::gray("·"), detail, color::gray("(sudo apt-mark unhold <package>)")));
+    if archive_command(s).is_none() {
+        lines.push(color::gray(&format!(
+            "to install its last fixes, change http://{} to http://archive.debian.org/debian-security in /etc/apt/sources.list (or the \
+             file in sources.list.d that has it), then: sudo apt-get update",
+            site
+        )));
     }
-    let kept = s.kept_back();
-    if !kept.is_empty() {
-        lines.push(format!(
-            "{} kept back: {} {}",
-            color::gray("·"),
-            kept.join(" "),
-            color::gray("(needs another package removed or replaced: sudo apt full-upgrade shows it and asks)")
-        ));
-    }
+    lines
+        .push(color::gray(&format!("the archive gets no new fixes: the lasting fix is the upgrade to the next release ({})", FIX_RELEASE)));
     lines
 }
 
-fn print_preview(state: &UpdatesState, all: bool) {
-    let ctx = state.impact_ctx(docker::load_restart_facts());
-    for line in render_preview(&state.pending, &ctx, if all { usize::MAX } else { PREVIEW_LIMIT }) {
+/// What to say when apt could not download a package ("Failed to fetch … 404 Not Found").
+fn missing_files(s: &UpdatesState) -> Vec<String> {
+    let gray = |t: &str| color::gray(t);
+    let Some(site) = archived_security(s) else {
+        return vec![gray(
+            "if it says \"Failed to fetch … 404 Not Found\", the mirror is in the middle of an update or the lists are old: run it \
+             again later",
+        )];
+    };
+    let mut lines = vec![gray(&format!(
+        "\"404 Not Found\" is expected here: {} is past its end of life, and Debian moved its security updates from {} to \
+         archive.debian.org",
+        s.os.label(),
+        site
+    ))];
+    lines.extend(archive_details(s, &site));
+    lines.extend(archive_command(s).map(|c| format!("{} {}", color::gray("fix:"), color::yellow(&c))));
+    lines
+}
+
+/// The lock option makes apt wait for another package tool instead of failing at once. `--fix-missing`: apt installs
+/// nothing at all when one package can't be downloaded, and a vendor's server that is down must not hold back the updates
+/// of the distribution.
+fn upgrade_cmd(p: &Pending, yes: bool) -> String {
+    let mut options = format!("-o DPkg::Lock::Timeout={}", lock::PATIENCE.as_secs());
+    if p.upgrades.iter().any(|u| third_party(&u.origin).is_some()) {
+        options.push_str(" --fix-missing");
+    }
+    if yes {
+        sys::sudo(&format!(
+            "env DEBIAN_FRONTEND=noninteractive apt-get {} -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade --with-new-pkgs -y",
+            options
+        ))
+    } else {
+        sys::sudo(&format!("apt-get {} upgrade --with-new-pkgs -y", options))
+    }
+}
+
+/// apt refuses to work while dpkg's journal has entries; it is no error while somebody else is installing.
+fn refuse_interrupted(interrupted: bool) {
+    if interrupted {
+        let fix = format!("{} {}", color::gray("fix:"), color::yellow(FIX_DPKG));
+        stop("an earlier installation was cut off, and apt installs nothing until it is finished. Do that, then run this again", &[fix]);
+    }
+}
+
+/// The preview, and what stays behind (without the commands for it: they come at the end).
+fn print_preview(state: &UpdatesState, all: bool, noninteractive: bool) {
+    for f in broken_findings(state) {
+        println!("{} {}. apt tries to finish that first", f.level.mark(), f.message);
+    }
+    for line in render_preview(&state.pending, &state.impact_ctx(noninteractive), if all { usize::MAX } else { PREVIEW_LIMIT }) {
         println!("{}", line);
     }
-    for line in left_alone(state) {
-        println!("{}", line);
+    for f in left_behind(state) {
+        println!("{} {}", f.level.mark(), f.message);
+    }
+    if let Some(note) = unread_note(state) {
+        println!("{} {}", color::yellow("⚠"), note);
+    }
+}
+
+/// `⚠ trixie-security from deb.debian.org was not refreshed: it cannot be reached`
+fn print_refresh_problems(refresh: &sources::Refresh, own: &[&FailedSource], third: &[&FailedSource]) {
+    if let Some(script) = &refresh.script {
+        eprintln!("{} a script that apt runs with every refresh ended with an error: {}", color::yellow("⚠"), script);
+    }
+    for f in own {
+        eprintln!("{} {} was not refreshed: {}. Its newer updates are missing here", color::yellow("⚠"), f.display(), f.why);
+    }
+    for f in third {
+        eprintln!("{} {} was not refreshed: {}. The updates of the other sources are not affected", color::yellow("⚠"), f.display(), f.why);
+    }
+}
+
+/// Stop when the sources lead to another release: half a release upgrade is worse than none.
+fn refuse_other_release(state: &UpdatesState) {
+    if let Some(o) = &state.other {
+        let f = other_release_finding(state, o);
+        let mut lines = f.details.clone();
+        // the details name both ways out, unless there is only one
+        if (!o.newer || o.mixed)
+            && let Some(fix) = &f.fix
+        {
+            lines.push(format!("{} {}", color::gray("fix:"), color::yellow(fix)));
+        }
+        stop(&format!("nothing was upgraded: {}", f.message), &lines);
+    }
+}
+
+/// `upgrade --dry-run`: the preview from the lists that are here, without asking for root.
+fn preview_upgrade(opts: &sys::ActionArgs) {
+    let state = load_state();
+    let age = state.lists_age_days.map(|d| format!(" ({})", days_ago(d))).unwrap_or_default();
+    println!("{}  {}", color::bold_green("updates"), color::gray(&format!("preview from the package lists already downloaded{}", age)));
+    if let Some(h) = &state.holder {
+        println!("{} {} is working on the packages right now: this can change", color::yellow("⚠"), h.who());
+    }
+    refuse_interrupted(state.dpkg_interrupted && state.holder.is_none());
+    refuse_other_release(&state);
+    if let Some(e) = &state.pending.error {
+        println!("{} apt cannot work out the upgrade: {}", color::bold_red("✗"), e);
+    } else if state.pending.total() == 0 {
+        print_nothing_pending(&state, true);
+    } else {
+        print_preview(&state, opts.has("--all"), opts.yes);
+    }
+    println!();
+    println!(
+        "would run: {} then {}",
+        color::yellow(&sys::sudo(sources::REFRESH_CMD)),
+        color::yellow(&upgrade_cmd(&state.pending, opts.yes))
+    );
+    println!("{}", color::gray("dry run: nothing changed"));
+    if state.pending.error.is_some() || (state.pending.total() == 0 && state.broken()) {
+        std::process::exit(1);
+    }
+}
+
+/// No update to install. Green only when that means that the server is up to date.
+fn print_nothing_pending(state: &UpdatesState, refreshed: bool) {
+    let doubts = state.doubts();
+    if doubts.is_empty() && refreshed {
+        println!("{} nothing to upgrade", if state.broken() { color::gray("·") } else { color::green("✓") });
+    } else {
+        let from = if refreshed { "the package lists that are here" } else { "the sources that answered" };
+        println!("{} nothing to upgrade from {}", color::yellow("⚠"), from);
+        for d in &doubts {
+            println!("  {} {}", color::yellow("but"), d);
+        }
+    }
+    let rest: Vec<Finding> = broken_findings(state).into_iter().chain(left_behind(state)).collect();
+    if !rest.is_empty() {
+        println!("{}", sys::render_findings(&rest).join("\n"));
     }
 }
 
@@ -1621,101 +2185,163 @@ fn run_upgrade(args: &[String]) {
     }
     let real = sys::require_linux(opts.dry_run);
     if !real {
-        println!("will run: {}", color::yellow(&sys::sudo("apt-get update")));
+        println!("will run: {}", color::yellow(&sys::sudo(sources::REFRESH_CMD)));
         println!("then:     list every package with its version change and what the upgrade does, and ask");
-        println!("then:     {}", color::yellow(&upgrade_cmd(false)));
+        println!("then:     {}", color::yellow(&upgrade_cmd(&Pending::default(), false)));
         println!("{}", color::gray("dry run: nothing changed"));
         return;
     }
     require_apt();
     if opts.dry_run {
-        let state = load_state();
-        println!("{}  {}", color::bold_green("updates"), color::gray("preview from the package lists already downloaded"));
-        if let Some(e) = &state.pending.error {
-            println!("{} apt cannot work out the upgrade: {}", color::bold_red("✗"), e);
-        } else if state.pending.total() == 0 {
-            println!("{} nothing to upgrade", color::green("✓"));
-            for line in left_alone(&state) {
-                println!("{}", line);
-            }
-        } else {
-            print_preview(&state, opts.has("--all"));
-        }
-        println!();
-        println!("would run: {} then {}", color::yellow(&sys::sudo("apt-get update")), color::yellow(&upgrade_cmd(opts.yes)));
-        println!("{}", color::gray("dry run: nothing changed"));
-        return;
+        return preview_upgrade(&opts);
     }
     if !sys::sudo_validate() {
         std::process::exit(1);
     }
-    if !sys::run_shown(&sys::sudo("apt-get update")) {
-        // one dead source (an expired key, a repository that is gone) fails the whole update; the lists of the other
-        // sources were still refreshed
-        eprintln!("{} apt-get update reported an error (above): some package lists may be old", color::yellow("⚠"));
-        if opts.yes {
-            eprintln!("  fix the source it names and run again (nothing was upgraded)");
-            std::process::exit(1);
-        }
-        if !sys::confirm("continue with the lists that did download?") {
-            return sys::cancelled();
-        }
-    }
 
-    let state = load_state();
-    println!();
-    if let Some(e) = &state.pending.error {
-        eprintln!("{} apt cannot work out the upgrade: {}", color::bold_red("error:"), e);
-        std::process::exit(1);
+    // --- nobody else at work, and nothing left half done
+    if let Err(h) = lock::wait_until_free() {
+        stop(&format!("{} is still working on the packages: nothing was upgraded. Run this again later", h.who()), &[]);
     }
-    if state.pending.total() == 0 {
-        println!("{} nothing to upgrade", color::green("✓"));
-    } else {
-        print_preview(&state, opts.has("--all"));
+    refuse_interrupted(lock::dpkg_interrupted() && lock::holder().is_none());
+
+    // --- the lists: one source that is down must not hold back the updates of the others
+    let refresh = sources::refresh();
+    println!();
+    if let Some(e) = &refresh.blocked {
+        let what = if refresh.any_ok { "apt-get update ended with an error" } else { "the package lists were not refreshed" };
+        stop(&format!("{}, and nothing was upgraded: {}", what, e), &[]);
+    }
+    if !refresh.failed.is_empty() && !refresh.any_ok {
+        let why: Vec<String> = refresh.failed.iter().map(|f| format!("{}: {}", f.display(), f.why)).collect();
+        stop("no package source could be refreshed: nothing was upgraded", &why);
+    }
+    let mut state = load_state();
+    let (own, third): (Vec<&FailedSource>, Vec<&FailedSource>) =
+        refresh.failed.iter().partition(|f| sources::from_distribution(&f.uri, &f.suite, &state.sources, &state.os));
+    print_refresh_problems(&refresh, &own, &third);
+
+    // --- what there is to install
+    loop {
+        refuse_other_release(&state);
+        if let Some(e) = &state.pending.error {
+            let hint = color::gray("see the whole message with: apt-get -s upgrade");
+            stop(&format!("apt cannot work out the upgrade: {}", e), &[hint]);
+        }
+        if state.pending.total() == 0 {
+            print_nothing_pending(&state, refresh.complete());
+            print_open(restart_findings(&state));
+            print_unused(&state);
+            break;
+        }
+        print_preview(&state, opts.has("--all"), opts.yes);
         println!();
         if !opts.yes && !sys::confirm("upgrade now?") {
             return sys::cancelled();
         }
-        if !sys::run_shown(&upgrade_cmd(opts.yes)) {
-            eprintln!("{} apt-get upgrade failed", color::bold_red("error:"));
-            for line in upgrade_failure_hints(&state) {
-                eprintln!("  {}", line);
-            }
+        // the question can stay open for hours: sudo forgets the password, and apt's daily job refreshes the lists. apt
+        // installs what it offers now, so that has to be what was shown
+        if !sys::sudo_validate() {
             std::process::exit(1);
         }
+        if let Err(who) = wait_until_free() {
+            stop(&format!("{} is still working on the packages: nothing was upgraded. Run this again later", who), &[]);
+        }
+        if !same_upgrades(&state.pending, &simulate(UPGRADE_ARGS)) {
+            println!();
+            println!("{} apt offers something else by now than in the list above. This is the new one:", color::yellow("⚠"));
+            state = load_state();
+            continue;
+        }
+        install(&state, opts.yes, &refresh.failed);
+        // apt's output has scrolled the first warning away
+        print_refresh_problems(&refresh, &own, &third);
+        break;
     }
+    // a script has to be able to tell: the server may miss a security fix that is out, or a package is not finished
+    if !own.is_empty() || (state.pending.total() == 0 && state.broken()) {
+        std::process::exit(1);
+    }
+}
 
-    let after = load_state();
+/// The findings that need somebody, with their commands, and what could not be checked.
+fn print_open(mut findings: Vec<Finding>) {
+    findings.retain(|f| f.is_open() || f.unchecked);
+    for line in sys::render_findings(&findings) {
+        println!("{}", line);
+    }
+}
+
+fn print_unused(s: &UpdatesState) {
+    if !s.unused.remove.is_empty() {
+        println!("{} {} unused package(s): {}", color::gray("·"), s.unused.remove.len(), color::yellow("sq linux updates clean"));
+    }
+}
+
+/// Install what the preview listed, and look at the server before and after. `failed`: the sources that did not answer
+/// right before.
+fn install(state: &UpdatesState, noninteractive: bool, failed: &[FailedSource]) {
+    let before = health::snapshot();
+    let compare = || {
+        let (worse, now) = health::check(&before);
+        health::render(&before, &now, &worse)
+    };
+    history::stays("the packages keep their new versions (the old ones are named in /var/log/apt/history.log)");
+    let complete = sys::run_shown(&upgrade_cmd(&state.pending, noninteractive));
+    if before.sees_something() && !sys::root_reads_available() {
+        println!();
+        println!("{}", color::gray("sudo has forgotten the password meanwhile, and asks once more: to compare the server with before"));
+        sys::sudo_validate();
+    }
+    if !complete {
+        let failure = lock::after_failure(&state.pending.upgrades);
+        // a vendor that does not deliver is named below, the rest is installed
+        if !failure.only_vendors_left() {
+            let mut hints: Vec<String> =
+                failed.iter().map(|f| color::gray(&format!("{} failed before the upgrade too: {}", f.display(), f.why))).collect();
+            hints.extend(missing_files(state));
+            let mut lines = failure.explain(hints);
+            if !failure.untouched() {
+                lines.extend(compare());
+            }
+            println!();
+            stop(failure.headline(), &lines);
+        }
+    }
     println!();
-    if state.pending.total() > 0 && after.pending.total() == 0 {
+    if before.sees_something() {
+        println!("{}", color::gray("looking at services, containers and ports again …"));
+    }
+    let health = compare();
+    let after = load_state();
+    // apt can end without an error and leave some behind (a phased update, a source that changed in between)
+    let waits = |u: &&Upgrade| after.pending.upgrades.iter().any(|a| a.name == u.name && a.new == u.new);
+    let left: Vec<&Upgrade> = state.pending.upgrades.iter().filter(waits).collect();
+    if left.is_empty() {
         println!("{} upgraded {} package(s)", color::green("✓"), state.pending.total());
-    } else if state.pending.total() > 0 {
-        // apt ended without an error but left some behind (a phased update, a source that changed in between)
+    } else if !complete {
+        println!("{} upgraded {} package(s)", color::green("✓"), state.pending.total() - left.len());
         println!(
-            "{} {} package(s) are still pending after the upgrade: {} {}",
+            "{} {} package(s) from third-party sources were left out, apt says why above: {}",
             color::yellow("⚠"),
-            after.pending.total(),
-            names_preview(&names(&after.pending.upgrades.iter().collect::<Vec<_>>())),
+            left.len(),
+            names_preview(&names(&left))
+        );
+    } else {
+        println!(
+            "{} {} of {} package(s) are still pending after the upgrade: {} {}",
+            color::yellow("⚠"),
+            left.len(),
+            state.pending.total(),
+            names_preview(&names(&left)),
             color::gray("(run it again, or see: apt-get -s upgrade)")
         );
     }
-    if after.reboot_needed() {
-        println!("{} reboot required to finish: {}", color::yellow("⚠"), color::yellow("sudo reboot"));
-    } else if let Some(stale) = &after.stale
-        && !stale.is_empty()
-    {
-        let finding = stale_finding(stale);
-        println!("{} {}", color::yellow("⚠"), finding.message);
-        println!("  {} {}", color::gray("fix:"), color::yellow(finding.fix.as_deref().unwrap_or("sudo reboot")));
+    for line in health {
+        println!("{}", line);
     }
-    if state.pending.total() == 0 {
-        for line in left_alone(&after) {
-            println!("{}", line);
-        }
-    }
-    if !after.autoremove.is_empty() {
-        println!("{} {} unused package(s): {}", color::gray("·"), after.autoremove.len(), color::yellow("sq linux updates clean"));
-    }
+    print_open(restart_findings(&after).into_iter().chain(left_behind(&after)).collect());
+    print_unused(&after);
 }
 
 fn run_clean(args: &[String]) {
@@ -1724,30 +2350,42 @@ fn run_clean(args: &[String]) {
         return print_help();
     }
     let real = sys::require_linux(opts.dry_run);
-    let (unused, cache) = if real {
+    let (mut unused, mut cache) = (Unused { remove: vec!["(preview)".to_string()], ..Default::default() }, 1);
+    let mut unknown = false;
+    if real {
         require_apt();
-        (autoremove_candidates(), apt_cache_bytes().unwrap_or(0))
-    } else {
-        (vec!["(preview)".to_string()], 1)
-    };
-    println!("{}  {} unused package(s) · apt cache {}", color::bold_green("updates"), unused.len(), color::cyan(&sys::format_size(cache)));
-    if unused.is_empty() && cache < 1024 * 1024 {
-        println!("{} nothing to clean", color::green("✓"));
+        // what other accounts run, and so must stay, only root can see
+        sys::prepare_root_reads(false);
+        cache = apt_cache_bytes().unwrap_or(0);
+        unused = unused::load().unwrap_or_else(|e| {
+            println!("{} which packages are unused can't be told, so none is removed: {}", color::yellow("⚠"), e);
+            unknown = true;
+            Unused::default()
+        });
+    }
+    let count = unused.remove.len();
+    let counted = if unknown { "unused packages unknown".to_string() } else { format!("{} unused package(s)", count) };
+    println!("{}  {} · apt cache {}", color::bold_green("updates"), counted, color::cyan(&sys::format_size(cache)));
+    if !unused.lines().is_empty() {
+        util::print(unused.lines().join("\n"));
+    }
+    if unused.commands().is_empty() && cache < 1024 * 1024 {
+        println!("{} nothing to clean", if unknown { color::gray("·") } else { color::green("✓") });
         return;
     }
 
-    let mut cmds = Vec::new();
-    let keys: Vec<&str> = [(!unused.is_empty(), "--autoremove"), (cache >= 1024 * 1024, "--cache")]
+    let (mut cmds, mut removes) = (Vec::new(), false);
+    let keys: Vec<&str> = [(!unused.commands().is_empty(), "--autoremove"), (cache >= 1024 * 1024, "--cache")]
         .into_iter()
         .filter_map(|(ask, k)| ask.then_some(k))
         .collect();
     sys::begin_questions(&opts, &keys);
-    if !unused.is_empty() {
-        let about = format!(
-            "remove {} package(s) installed as dependencies of something since removed, old kernels included: {}",
-            unused.len(),
-            names_preview(&unused)
-        );
+    if !unused.commands().is_empty() {
+        let about = if count == 0 {
+            "mark the package(s) listed above as wanted; there is nothing to remove".to_string()
+        } else {
+            format!("remove the {} package(s) listed above: they came in for something that is gone, old kernels included", count)
+        };
         let Some(v) = sys::resolve_value(
             &opts,
             &PromptSpec {
@@ -1759,16 +2397,18 @@ fn run_clean(args: &[String]) {
                 kind: ValueKind::Choice(YES_NO),
                 optional: false,
                 why: "nothing installed needs them; old kernels alone can take hundreds of MB in /boot and /lib/modules",
-                breaks: "nothing that's still installed; the running kernel is kept",
-                advice: "yes",
-                ask: "remove them (apt-get autoremove --purge)?",
+                breaks: "a program you started to use by hand although it only came in with another one; its settings and \
+                         data stay (nothing is purged), and the running kernel is kept",
+                advice: "yes, after a look at the list; for one you want to keep: sudo apt-mark manual <package>",
+                ask: "remove them (apt-get autoremove)?",
                 ..Default::default()
             },
         ) else {
             return sys::cancelled();
         };
-        if v == "yes" {
-            cmds.push(sys::sudo(AUTOREMOVE_CMD));
+        removes = v == "yes";
+        if removes {
+            cmds.extend(unused.commands());
         }
     }
     if cache >= 1024 * 1024 {
@@ -1798,7 +2438,7 @@ fn run_clean(args: &[String]) {
     }
     sys::print_answers();
     if cmds.is_empty() {
-        return sys::cancelled();
+        return sys::nothing_chosen();
     }
     println!();
     println!("will run:");
@@ -1811,19 +2451,23 @@ fn run_clean(args: &[String]) {
     if !sys::sudo_validate() {
         std::process::exit(1);
     }
+    if let Err(who) = wait_until_free() {
+        stop(&format!("{} is still working on the packages: nothing was removed. Run this again later", who), &[]);
+    }
+    if removes && let Err(why) = unused.check_again() {
+        stop(&format!("{}: nothing was removed. Run this again to see the new list", why), &[]);
+    }
+    if removes {
+        history::stays("removed packages stay removed (their names: /var/log/apt/history.log)");
+    }
     for c in &cmds {
         if !sys::run_shown(c) {
-            eprintln!("{} command failed: {}", color::bold_red("error:"), c);
-            std::process::exit(1);
+            stop(&format!("command failed: {}", c), &[]);
         }
     }
     println!();
-    println!(
-        "{} {} unused package(s) left · apt cache {}",
-        color::green("✓"),
-        autoremove_candidates().len(),
-        sys::format_size(apt_cache_bytes().unwrap_or(0))
-    );
+    let left = unused::load().map(|u| format!("{} unused package(s) left · ", u.remove.len())).unwrap_or_default();
+    println!("{} {}apt cache {}", color::green("✓"), left, sys::format_size(apt_cache_bytes().unwrap_or(0)));
 }
 
 pub fn print_help() {
@@ -1840,28 +2484,40 @@ info : pending & security updates, reboot needed, unattended-upgrades, release s
 usage: sq linux updates [show|review|release|update|upgrade|clean] [options]
 
 {actions}
-  show      (default) release & support, pending updates (security / other), package list age, kernel &
-            reboot status, unattended-upgrades, unused packages, apt cache size
-  review    flag pending security updates, apt problems, stale lists, needed reboots, services still running
-            replaced code, disabled unattended-upgrades, and the release's support status
+  show      (default) release & support, pending updates (security / other) and why that may not be all,
+            package list age, kernel & reboot status, unattended-upgrades, unused packages, apt cache size
+  review    is this server getting its security updates? Flags pending ones and those that never come
+            (hidden by a pin, on hold, kept back), sources that fail or name another release, old lists,
+            unattended-upgrades that runs without installing them, needed reboots, services still running
+            replaced code, and the release's support status
   release   this release's support dates, and a briefing for the upgrade to the next release: what changes
             on this server, what to know first, whether the server is ready, the steps (read-only)
-  update    enable unattended-upgrades (installs it if missing) via {DROPIN_PATH}
+  update    let security updates install themselves: enables unattended-upgrades (installs it if missing) and
+            its timers, and adds the security archive if its patterns miss it, via {DROPIN_PATH}
   upgrade   sudo apt-get update, show every package with its version change and what the upgrade does
-            (restarts, reboot, new major versions), ask, then apt-get upgrade --with-new-pkgs
-  clean     sudo apt-get autoremove --purge (old kernels too) and apt-get clean; prompts for each
+            (restarts, reboot, new major versions), ask, then apt-get upgrade --with-new-pkgs. Afterwards it
+            compares services, containers and open ports with before and names what is worse
+  clean     remove the packages apt no longer needs (old kernels too) and apt-get clean; prompts for each.
+            Every name is shown, settings and data stay, and container engines, databases, and programs and
+            libraries in use right now are never removed
 
 {words}
   upgrade   installs the fixes of the release you already run: the same software versions, patched
   release   explains the move to the next release (Debian 12 → 13), where every package gets a new
-            version. sq never runs a release upgrade: it tells you what happens, you decide and run it
+            version. sq never runs a release upgrade: it tells you what happens, you decide and run it.
+            When the apt sources already name another release, `upgrade` refuses: it would do half of one
 
 {update_opts}
-  --auto-reboot <yes|no>   reboot automatically when an update needs it   (default: current or no)
+  --auto-reboot <yes|no>   reboot automatically when an update asks for it (default: current or no)
   --reboot-time <HH:MM>    when to reboot, server local time               (default: current or 04:00)
+  When a file that apt reads later still wins, sq names it and ends with exit code 1.
 
 {upgrade_opts}
   --all                    list every package (default: the first {PREVIEW_LIMIT} of each group)
+  A source that cannot be refreshed is named, and the updates of the others are installed. The exit code is 1
+  when a source of the distribution failed, when nothing could be refreshed, when apt failed, or when an
+  earlier installation is not finished. While another package tool is at work (unattended-upgrades), it waits
+  up to 2 minutes.
 
 {clean_opts}
   --autoremove <yes|no>    remove unused packages                          (default: yes)
@@ -1887,29 +2543,14 @@ usage: sq linux updates [show|review|release|update|upgrade|clean] [options]
 
 #[cfg(test)]
 mod tests {
+    use super::auto::tests::{DEBIAN_DUMP, healthy as healthy_auto};
+    use super::sources::{parse_policy_sources, parse_targets, parse_version_tables};
+    use super::withheld::KeptFix;
     use super::*;
 
     /// The most likely flavor (first reading).
     fn kernel_flavor(release: &str) -> String {
         kernel_flavors(release).into_iter().next().unwrap_or_default()
-    }
-
-    /// Text without ANSI colors.
-    fn plain(t: &str) -> String {
-        let mut out = String::new();
-        let mut chars = t.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\x1b' && chars.peek() == Some(&'[') {
-                for s in chars.by_ref() {
-                    if ('@'..='~').contains(&s) && s != '[' {
-                        break;
-                    }
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        out
     }
 
     const SIM: &str = "NOTE: This is only a simulation!
@@ -1940,7 +2581,24 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
             new: new.into(),
             security: origin.to_lowercase().contains("security"),
             origin: origin.into(),
+            auto: false,
         }
+    }
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn find<'a>(f: &'a [Finding], key: &str) -> &'a Finding {
+        f.iter().find(|x| x.key == key).unwrap_or_else(|| panic!("no {} in {:?}", key, f))
+    }
+
+    fn has(f: &[Finding], key: &str) -> bool {
+        f.iter().any(|x| x.key == key)
+    }
+
+    fn says_up_to_date(f: &[Finding]) -> bool {
+        f.iter().any(|x| x.message.starts_with("all packages up to date"))
     }
 
     #[test]
@@ -1954,6 +2612,14 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
         assert_eq!((ssl.old.as_str(), ssl.new.as_str()), ("3.0.11-1~deb12u1", "3.0.13-1~deb12u2"));
         assert_eq!(ssl.origin, "Debian-Security:12/stable-security");
         assert!(p.error.is_none());
+        // Ubuntu's phased updates have a header of their own, and apt 3 words it differently
+        for header in ["The following upgrades have been deferred due to phasing:", "Not upgrading yet due to phasing:"] {
+            let p = parse_simulation(&format!(
+                "{}\n  snapd ubuntu-drivers-common\nThe following packages have been kept back:\n  libfoo\n",
+                header
+            ));
+            assert_eq!((p.phased, p.kept_back), (strings(&["snapd", "ubuntu-drivers-common"]), strings(&["libfoo"])));
+        }
     }
 
     #[test]
@@ -1974,6 +2640,49 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
         assert!(p.upgrades[3].security, "any security origin counts");
     }
 
+    const NOBLE: &str = " 500 http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages
+     release v=24.04,o=Ubuntu,a=noble-security,n=noble,l=Ubuntu,c=main,b=amd64
+     origin security.ubuntu.com
+ 500 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages
+     release v=24.04,o=Ubuntu,a=noble-updates,n=noble,l=Ubuntu,c=main,b=amd64
+     origin archive.ubuntu.com
+";
+
+    /// The fix of noble-security, and a later regular update: apt names only the second one.
+    fn masked(name: &str, installed: &str, fixed: &str, later: &str) -> String {
+        format!(
+            "{}:\n  Installed: {}\n  Candidate: {}\n  Version table:\n     {} 500\n        500 http://archive.ubuntu.com/ubuntu noble-updates/main amd64 Packages\n     {} 500\n        500 http://security.ubuntu.com/ubuntu noble-security/main amd64 Packages\n *** {} 100\n        100 /var/lib/dpkg/status\n",
+            name, installed, later, later, fixed, installed
+        )
+    }
+
+    #[test]
+    fn test_security_fix_behind_a_regular_update_counts() {
+        // F12: 9 of 20 security updates of a fresh Ubuntu 24.04 were shown as "other"
+        let sources = parse_policy_sources(NOBLE);
+        let tables = parse_version_tables(
+            &[
+                masked("libsystemd0", "255.4-1ubuntu8", "255.4-1ubuntu8.8", "255.4-1ubuntu8.12"),
+                masked("linux-image-virtual", "6.8.0-50.51", "6.8.0-60.63", "6.8.0-90.91"),
+            ]
+            .concat(),
+        );
+        let mut p = parse_simulation(
+            "Inst libsystemd0 [255.4-1ubuntu8] (255.4-1ubuntu8.12 Ubuntu:24.04/noble-updates [amd64])\n\
+             Inst linux-image-virtual [6.8.0-50.51] (6.8.0-90.91 Ubuntu:24.04/noble-updates [amd64])\n\
+             Inst linux-image-6.8.0-90-generic (6.8.0-90.91 Ubuntu:24.04/noble-updates [amd64])\n\
+             Inst tzdata [2025a] (2025b Ubuntu:24.04/noble-updates [all])\n",
+        );
+        assert!(p.security().is_empty(), "what apt says");
+        mark_security(&mut p.upgrades, &tables, &sources, "noble");
+        assert_eq!(names(&p.security()), ["libsystemd0", "linux-image-virtual"]);
+        assert_eq!((names(&p.other()), names(&p.fresh())), (strings(&["tzdata"]), strings(&["linux-image-6.8.0-90-generic"])));
+        // a package on hold: apt says nothing about its update, the version table does
+        let held = held_updates(&strings(&["libsystemd0", "gone"]), &tables, &sources, "noble");
+        assert_eq!(held.len(), 1);
+        assert!(held[0].security && held[0].new == "255.4-1ubuntu8.12", "{:?}", held);
+    }
+
     #[test]
     fn test_first_apt_error() {
         let out = "Reading package lists...\nW: something minor\nE: Unmet dependencies. Try 'apt --fix-broken install' with no packages (or specify a solution).\nE: second\n";
@@ -1983,35 +2692,24 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
     }
 
     #[test]
-    fn test_parse_autoremove_and_apt_config() {
-        assert_eq!(
-            parse_autoremove("Remv linux-image-6.1.0-9-amd64 [6.1.27-1]\nRemv libfoo1 [1.0]\n"),
-            vec!["linux-image-6.1.0-9-amd64", "libfoo1"]
-        );
+    fn test_parse_apt_config() {
         let dump = "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"0\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n\
                     Unattended-Upgrade::Origins-Pattern \"\";\n\
                     Unattended-Upgrade::Origins-Pattern:: \"origin=Debian,codename=${distro_codename},label=Debian\";\n\
-                    Unattended-Upgrade::Origins-Pattern:: \"origin=Debian,codename=${distro_codename}-security,label=Debian-Security\";\n\
-                    Unattended-Upgrade::Allowed-Origins:: \"${distro_id}:${distro_codename}-security\";\n";
+                    Unattended-Upgrade::Origins-Pattern:: \"origin=Debian,codename=${distro_codename}-security,label=Debian-Security\";\n";
         let c = parse_apt_config(dump);
-        assert_eq!(c.get("APT::Periodic::Unattended-Upgrade").map(String::as_str), Some("1"), "last assignment wins");
+        assert_eq!(apt_option(&c, "APT::Periodic::Unattended-Upgrade"), "1", "last assignment wins");
         assert_eq!(apt_config_list(dump, "Unattended-Upgrade::Origins-Pattern").len(), 2);
-        let patterns = uu_patterns(dump);
-        assert_eq!(patterns.len(), 3);
-        assert_eq!(patterns[2], "o=${distro_id},a=${distro_codename}-security");
-    }
-
-    #[test]
-    fn test_apt_bool() {
+        // a file that writes `apt::periodic::enable` counts all the same, and apt prints it like that
+        let low = "APT::periodic \"\";\nAPT::periodic::enable \"0\";\nunattended-upgrade::origins-pattern:: \"origin=X\";\n";
+        assert_eq!((apt_option(&parse_apt_config(low), "APT::Periodic::Enable"), apt_option(&c, "APT::Periodic::Enable")), ("0", ""));
+        assert_eq!(apt_config_list(low, "Unattended-Upgrade::Origins-Pattern"), ["origin=X"]);
         for v in ["true", "True", "1", "yes", "on", "enable", "with", "7"] {
             assert!(apt_bool(v), "{}", v);
         }
         for v in ["", "false", "0", "no", "off", "disable", "maybe"] {
             assert!(!apt_bool(v), "{}", v);
         }
-        // Automatic-Reboot "1" is on for unattended-upgrades, so it is on for sq
-        let s = UpdatesState { apt_config: parse_apt_config("Unattended-Upgrade::Automatic-Reboot \"1\";\n"), ..Default::default() };
-        assert!(s.auto_reboot());
     }
 
     #[test]
@@ -2019,12 +2717,14 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
         assert_eq!(version_cmp("6.1.0-28-amd64", "6.1.0-9-amd64"), Ordering::Greater);
         assert_eq!(version_cmp("6.12.1", "6.2.10"), Ordering::Greater);
         assert_eq!(version_cmp("6.1.0", "6.1.0"), Ordering::Equal);
-        let boot: Vec<String> = ["config-6.1.0-9-amd64", "vmlinuz-6.1.0-9-amd64", "vmlinuz-6.1.0-28-amd64", "initrd.img-6.1.0-28-amd64"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let boot = strings(&["config-6.1.0-9-amd64", "vmlinuz-6.1.0-9-amd64", "vmlinuz-6.1.0-28-amd64", "initrd.img-6.1.0-28-amd64"]);
         assert_eq!(newest_kernel(&boot, "6.1.0-9-amd64").as_deref(), Some("6.1.0-28-amd64"));
         assert_eq!(newest_kernel(&[], "6.1.0-9-amd64"), None);
+        // /boot was full: the kernel is there, its initrd is not. A reboot could end there
+        let boot =
+            strings(&["vmlinuz-6.1.0-9-amd64", "initrd.img-6.1.0-9-amd64", "vmlinuz-6.1.0-28-amd64", "initrd.img-6.1.0-28-amd64.new"]);
+        assert_eq!(newest_kernel(&boot, "6.1.0-9-amd64").as_deref(), Some("6.1.0-9-amd64"));
+        assert_eq!(newest_kernel(&boot[..3], "6.1.0-28-amd64").as_deref(), Some("6.1.0-28-amd64"), "this one runs without an initrd");
 
         assert_eq!(kernel_flavor("6.1.0-28-amd64"), "amd64");
         assert_eq!(kernel_flavor("6.1.0-28-cloud-amd64"), "cloud-amd64");
@@ -2037,7 +2737,7 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
         assert_eq!(kernel_flavor("6.8.0-1012-aws"), "aws");
         assert_eq!(kernel_flavor("6.12.12+bpo-686-pae"), "686-pae", "no ABI after a + version");
         assert_eq!(kernel_flavor("6.12.38+deb13-686"), "686");
-        let boot: Vec<String> = ["vmlinuz-6.1.0-28-686-pae", "vmlinuz-6.12.12+bpo-686-pae"].iter().map(|s| s.to_string()).collect();
+        let boot = strings(&["vmlinuz-6.1.0-28-686-pae", "vmlinuz-6.12.12+bpo-686-pae"]);
         assert_eq!(newest_kernel(&boot, "6.1.0-28-686-pae").as_deref(), Some("6.12.12+bpo-686-pae"));
         // ambiguous testing/sid names (no ABI, no +) still match their flavor
         assert!(same_flavor("6.12.22-686-pae", "6.12.38+deb13-686-pae"));
@@ -2045,14 +2745,15 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
         assert!(!same_flavor("6.12.12-arm64-16k", "6.12.38+deb13-arm64"));
         assert!(!same_flavor("6.1.0-28-amd64", "6.1.0-28-cloud-amd64"));
         // a Raspberry Pi kernel update (new ABI, and the later naming change) is the same flavor
-        let boot: Vec<String> =
-            ["vmlinuz-6.1.0-rpi7-rpi-v8", "vmlinuz-6.1.0-rpi8-rpi-v8", "vmlinuz-6.6.20+rpt-rpi-v8", "vmlinuz-6.6.20+rpt-rpi-2712"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
+        let boot = strings(&[
+            "vmlinuz-6.1.0-rpi7-rpi-v8",
+            "vmlinuz-6.1.0-rpi8-rpi-v8",
+            "vmlinuz-6.6.20+rpt-rpi-v8",
+            "vmlinuz-6.6.20+rpt-rpi-2712",
+        ]);
         assert_eq!(newest_kernel(&boot, "6.1.0-rpi7-rpi-v8").as_deref(), Some("6.6.20+rpt-rpi-v8"));
         // another flavor installed next to the running one is not "a newer kernel waiting for a reboot"
-        let boot: Vec<String> = ["vmlinuz-6.1.0-28-amd64", "vmlinuz-6.1.0-28-cloud-amd64"].iter().map(|s| s.to_string()).collect();
+        let boot = strings(&["vmlinuz-6.1.0-28-amd64", "vmlinuz-6.1.0-28-cloud-amd64"]);
         assert_eq!(newest_kernel(&boot, "6.1.0-28-amd64").as_deref(), Some("6.1.0-28-amd64"));
         let s = UpdatesState {
             running_kernel: "6.1.0-28-amd64".into(),
@@ -2091,7 +2792,17 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
     }
 
     fn ctx() -> ImpactCtx {
-        ImpactCtx { running_kernel: "6.1.0-28-amd64".into(), os_version: "12".into(), point: "12.10".into(), docker: None }
+        ImpactCtx {
+            running_kernel: "6.1.0-28-amd64".into(),
+            os_version: "12".into(),
+            point: "12.10".into(),
+            distro: "debian".into(),
+            ..Default::default()
+        }
+    }
+
+    fn text_of(notes: &[Impact]) -> String {
+        notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n")
     }
 
     #[test]
@@ -2109,7 +2820,7 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
             ..Default::default()
         };
         let notes = impacts(&p, &ctx());
-        let text = notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n");
+        let text = text_of(&notes);
         assert!(notes[0].text.starts_with("new kernel 6.1.0-37-amd64 (running now: 6.1.0-28-amd64)"), "{}", notes[0].text);
         assert!(!notes[0].text.contains("cloud"), "another flavor is not this server's next kernel");
         assert!(notes[0].reboot && notes[0].level == Level::Warn);
@@ -2120,10 +2831,34 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
         assert!(!text.contains("new major version"), "{}", text);
         assert!(!text.contains("come in new"), "kernels are not counted as new dependencies: {}", text);
         let out = plain(&render_preview(&p, &ctx(), 40).join("\n"));
-        assert!(out.contains("7 package(s) to upgrade: 3 security · 4 other (2 of them new)"), "{}", out);
+        assert!(out.contains("7 package(s) to upgrade: 1 security · 4 other · 2 new"), "{}", out);
         assert!(out.contains("libc6") && out.contains("2.36-9+deb12u10 → 2.36-9+deb12u11"), "{}", out);
         assert!(out.contains("linux-image-6.1.0-37-amd64") && out.contains("new 6.1.140-1"), "{}", out);
         assert!(out.contains("after it: reboot the server (sudo reboot) to finish"), "{}", out);
+    }
+
+    #[test]
+    fn test_needrestart_is_announced() {
+        // 3.5: Ubuntu 24.04 restarts every service that uses a replaced library, and sq said "nothing restarts by itself"
+        let libs = Pending {
+            upgrades: vec![up("libssl3t64", "3.0.13-0ubuntu3", "3.0.13-0ubuntu3.6", "Ubuntu:24.04/noble-security")],
+            ..Default::default()
+        };
+        let with = |mode: Needrestart| text_of(&impacts(&libs, &ImpactCtx { needrestart: mode, ..ctx() }));
+        let by_itself = with(Needrestart::Restarts);
+        assert!(by_itself.contains("needrestart restarts the services that use a replaced library"), "{}", by_itself);
+        assert!(by_itself.contains("$nrconf{restart} = 'l'") && !by_itself.contains("nothing restarts by itself"), "{}", by_itself);
+        let asks = with(Needrestart::Asks);
+        assert!(asks.contains("needrestart asks at the end which services to restart") && !asks.contains("nothing restarts"), "{}", asks);
+        assert!(with(Needrestart::Off).contains("nothing restarts by itself"));
+        // the C library: the same, and what no restart covers
+        let libc = Pending { upgrades: vec![up("libc6", "2.39-0ubuntu8.5", "2.39-0ubuntu8.6", "")], ..Default::default() };
+        let text = text_of(&impacts(&libc, &ImpactCtx { needrestart: Needrestart::Restarts, ..ctx() }));
+        assert!(text.contains("but not systemd, dbus, Docker and your session"), "{}", text);
+        // a program without a library: needrestart has nothing to do
+        let tool = Pending { upgrades: vec![up("tzdata", "2025a", "2025b", "")], ..Default::default() };
+        let text = text_of(&impacts(&tool, &ImpactCtx { needrestart: Needrestart::Restarts, ..ctx() }));
+        assert!(!text.contains("needrestart"), "{}", text);
     }
 
     #[test]
@@ -2136,6 +2871,30 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
         assert_eq!(notes.len(), 1, "{:?}", notes);
         assert!(notes[0].text.contains("the running kernel (6.1.0-28-amd64) is replaced in place (6.1.119-1 → 6.1.119-2)"));
         assert!(notes[0].reboot);
+    }
+
+    #[test]
+    fn test_what_only_a_reboot_brings_into_use() {
+        // the preview said "no reboot is needed for it", and after the upgrade the review said "reboot required by: dbus"
+        let p = Pending {
+            upgrades: vec![
+                up("dbus", "1.16.2-2", "1.16.6-0+deb13u1", "Debian-Security:13/stable-security"),
+                up("libdbus-1-3", "1.16.2-2", "1.16.6-0+deb13u1", "Debian-Security:13/stable-security"),
+                up("intel-microcode", "3.20250512.1", "3.20251111.1", "Debian:13.8/stable"),
+            ],
+            ..Default::default()
+        };
+        let quiet = plain(&render_preview(&p, &ctx(), 40).join("\n"));
+        assert!(quiet.contains("after it: no reboot is needed for it") && !quiet.contains("microcode for the processor"), "{}", quiet);
+        let asks = ImpactCtx { reboot_askers: vec!["dbus".into()], ..ctx() };
+        let out = plain(&render_preview(&p, &asks, 40).join("\n"));
+        assert!(out.contains("⚠ dbus is updated: what runs now keeps using the old version, so the package asks for a reboot"), "{}", out);
+        assert!(out.contains("after it: reboot the server (sudo reboot) to finish"), "{}", out);
+        let two = ImpactCtx { reboot_askers: vec!["dbus".into(), "libssl3".into()], ..ctx() };
+        assert!(text_of(&impacts(&p, &two)).contains("dbus, libssl3 are updated"), "{:?}", impacts(&p, &two));
+        // a virtual machine's processor gets its microcode from the host
+        let notes = impacts(&p, &ImpactCtx { owns_processor: true, ..ctx() });
+        assert!(notes[0].reboot && notes[0].text.starts_with("new microcode for the processor (intel-microcode)"), "{:?}", notes);
     }
 
     #[test]
@@ -2155,7 +2914,7 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
         let docker_note = notes.iter().find(|n| n.text.starts_with("Docker is updated")).unwrap();
         assert_eq!(docker_note.level, Level::Warn);
         assert!(docker_note.text.contains("docker-ce") && !docker_note.text.contains("docker-ce-cli"), "the cli restarts nothing");
-        let text = notes.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n");
+        let text = text_of(&notes);
         assert!(text.contains("new major version: docker-ce 27 → 28, docker-ce-cli 27 → 28"), "{}", text);
         assert!(text.contains("sudo apt-mark hold <package>"), "{}", text);
         assert!(text.contains("database server is updated (postgresql-15)"), "{}", text);
@@ -2174,31 +2933,12 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
         };
         let out = plain(&render_preview(&libs, &ctx(), 40).join("\n"));
         assert!(out.contains("2 libraries are updated (zlib1g, libpam0g): nothing restarts by itself"), "{}", out);
-        assert!(out.contains("after it: no reboot is forced; sq tells you which services to restart (or to reboot)"), "{}", out);
-
-        // containers without a restart policy stay down
-        let facts = docker::RestartFacts { running: 3, stay_stopped: vec!["web2".into()], ..Default::default() };
-        let notes = impacts(&p, &ImpactCtx { docker: Some(facts.clone()), ..ctx() });
-        let n = notes.iter().find(|n| n.text.starts_with("Docker is updated")).unwrap();
-        assert!(
-            n.text.contains("3 running container(s) stop. 1 of them will STAY stopped, for lack of a restart policy: web2"),
-            "{}",
-            n.text
-        );
-        assert_eq!(n.level, Level::Warn);
-        // all have a policy, or live-restore: a note, not a warning
-        let notes = impacts(&p, &ImpactCtx { docker: Some(docker::RestartFacts { stay_stopped: vec![], ..facts.clone() }), ..ctx() });
-        let n = notes.iter().find(|n| n.text.starts_with("Docker is updated")).unwrap();
-        assert!(n.level == Level::Info && n.text.contains("come back by themselves"), "{}", n.text);
-        let notes = impacts(&p, &ImpactCtx { docker: Some(docker::RestartFacts { live_restore: true, ..facts }), ..ctx() });
-        let n = notes.iter().find(|n| n.text.starts_with("Docker is updated")).unwrap();
-        assert!(n.level == Level::Info && n.text.contains("live-restore is on"), "{}", n.text);
-        // on-failure: Docker starts it again only after an error exit, so it is not sure to come back
-        let unsure = docker::RestartFacts { running: 2, on_failure: vec!["job".into()], ..Default::default() };
-        let notes = impacts(&p, &ImpactCtx { docker: Some(unsure), ..ctx() });
-        let n = notes.iter().find(|n| n.text.starts_with("Docker is updated")).unwrap();
-        assert_eq!(n.level, Level::Warn);
-        assert!(n.text.contains("job (restart policy on-failure) only comes back if it stopped with an error"), "{}", n.text);
+        assert!(out.contains("after it: no reboot is needed for it; sq lists the services that still run old code"), "{}", out);
+        // Freexian is a paid part of Debian, not an unknown vendor
+        assert_eq!(third_party("Freexian-Extended-LTS:11/bullseye-lts"), None);
+        assert_eq!(third_party("Docker:bookworm").as_deref(), Some("Docker"));
+        assert_eq!(third_party("").as_deref(), Some("an unnamed source"));
+        assert_eq!(third_party(". nodistro:nodistro").as_deref(), Some("an unnamed source"));
     }
 
     #[test]
@@ -2216,101 +2956,22 @@ Conf libssl3 (3.0.13-1~deb12u2 Debian-Security:12/stable-security [amd64])
     const POLICY: &str = "Package files:
  100 /var/lib/dpkg/status
      release a=now
- 500 https://download.docker.com/linux/debian bookworm/stable amd64 Packages
-     release o=Docker,a=bookworm,l=Docker CE,c=stable,b=amd64
+ 500 https://download.docker.com/linux/debian trixie/stable amd64 Packages
+     release o=Docker,a=trixie,l=Docker CE,c=stable,b=amd64
      origin download.docker.com
- 500 http://deb.debian.org/debian-security bookworm-security/main arm64 Packages
-     release v=12,o=Debian,a=oldstable-security,n=bookworm-security,l=Debian-Security,c=main,b=arm64
+ 500 http://deb.debian.org/debian-security trixie-security/main amd64 Packages
+     release v=13,o=Debian,a=stable-security,n=trixie-security,l=Debian-Security,c=main,b=amd64
      origin deb.debian.org
- 500 http://deb.debian.org/debian bookworm-updates/main arm64 Packages
-     release v=12-updates,o=Debian,a=oldstable-updates,n=bookworm-updates,l=Debian,c=main,b=arm64
+ 500 http://deb.debian.org/debian trixie-updates/main amd64 Packages
+     release v=13-updates,o=Debian,a=stable-updates,n=trixie-updates,l=Debian,c=main,b=amd64
      origin deb.debian.org
- 500 http://deb.debian.org/debian bookworm/contrib arm64 Packages
-     release v=12.15,o=Debian,a=oldstable,n=bookworm,l=Debian,c=contrib,b=arm64
-     origin deb.debian.org
- 500 http://deb.debian.org/debian bookworm/main arm64 Packages
-     release v=12.15,o=Debian,a=oldstable,n=bookworm,l=Debian,c=main,b=arm64
+ 500 http://deb.debian.org/debian trixie/main amd64 Packages
+     release v=13.8,o=Debian,a=stable,n=trixie,l=Debian,c=main,b=amd64
      origin deb.debian.org
 Pinned packages:
 ";
 
-    #[test]
-    fn test_policy_sources_and_uu_coverage() {
-        let sources = parse_policy_sources(POLICY);
-        assert_eq!(sources.len(), 4, "status is skipped, components of one suite count once: {:?}", sources);
-        assert_eq!(sources[0].display(), "Docker (download.docker.com)");
-        assert!(!sources[0].official() && sources[1].official());
-        assert!(sources[1].security() && !sources[2].security());
-        assert_eq!(sources[3].codename, "bookworm");
-
-        // Debian's default patterns: the release and its security archive, nothing else
-        let patterns: Vec<String> = [
-            "origin=Debian,codename=${distro_codename},label=Debian",
-            "origin=Debian,codename=${distro_codename},label=Debian-Security",
-            "origin=Debian,codename=${distro_codename}-security,label=Debian-Security",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let covered = |s: &AptSource| patterns.iter().any(|p| pattern_matches(p, s, "Debian", "bookworm"));
-        assert!(!covered(&sources[0]), "Docker's repository is not covered");
-        assert!(covered(&sources[1]), "security");
-        assert!(!covered(&sources[2]), "bookworm-updates is not in Debian's default patterns");
-        assert!(covered(&sources[3]));
-        let os = debian("12");
-        let manual = manual_only_sources(&sources, &patterns, &os);
-        assert_eq!(manual.len(), 1);
-        assert_eq!(manual[0].origin, "Docker");
-        // an admin who added Docker to the patterns
-        let mut with_docker = patterns.clone();
-        with_docker.push("origin=Docker".to_string());
-        assert!(manual_only_sources(&sources, &with_docker, &os).is_empty());
-        with_docker.pop();
-        with_docker.push("site=download.docker.*".to_string());
-        assert!(manual_only_sources(&sources, &with_docker, &os).is_empty());
-        // Ubuntu's Allowed-Origins form
-        let ubuntu = AptSource { origin: "Ubuntu".into(), archive: "noble-security".into(), ..Default::default() };
-        assert!(pattern_matches("o=${distro_id},a=${distro_codename}-security", &ubuntu, "Ubuntu", "noble"));
-        assert!(!pattern_matches("o=${distro_id},a=${distro_codename}-updates", &ubuntu, "Ubuntu", "noble"));
-        assert!(!pattern_matches("", &ubuntu, "Ubuntu", "noble"));
-        assert!(!pattern_matches("bogus=1", &ubuntu, "Ubuntu", "noble"));
-    }
-
-    #[test]
-    fn test_parse_stale_and_audit() {
-        let out = "root|0::/init.scope\n\
-                   1|0::/init.scope|systemd\n\
-                   412|0::/system.slice/nginx.service|nginx\n\
-                   413|0::/system.slice/nginx.service|nginx\n\
-                   700|0::/user.slice/user-1000.slice/session-3.scope|sshd\n\
-                   701|0::/user.slice/user-1000.slice/user@1000.service/app.slice/dbus.service|dbus-daemon\n\
-                   802|1:name=systemd:/system.slice/system-postgresql.slice/postgresql@15-main.service|postgres\n\
-                   900|0::/system.slice/redis-server.service|we|ird:name\n\
-                   950|0::/system.slice/docker-abc.scope|nginx\n\
-                   951|0::/system.slice/docker-abc.scope/system.slice/ssh.service|sshd\n\
-                   952|0::/machine.slice/systemd-nspawn@x.service/payload/system.slice/cron.service|cron\n\
-                   953|0::/kubepods/burstable/pod1/abc|app\n\
-                   960|0::/system.slice/containerd.service|containerd-shim\n\
-                   961|0::/system.slice/docker.service/extra|dockerd\n";
-        assert_eq!(parse_stale(out), vec!["docker", "nginx", "postgresql@15-main", "redis-server", "systemd"]);
-        // inside a container that runs systemd, its own services sit under the container's cgroup
-        let inside = "root|1:name=systemd:/docker/abc/init.scope\n\
-                      30|1:name=systemd:/docker/abc/system.slice/cron.service|cron\n\
-                      31|1:name=systemd:/docker/abcdef/system.slice/ssh.service|sshd\n\
-                      32|1:name=systemd:/system.slice/nginx.service|nginx\n";
-        assert_eq!(parse_stale(inside), vec!["cron"]);
-        assert!(parse_stale("").is_empty());
-        let few = stale_finding(&["nginx".to_string(), "cron".to_string()]);
-        assert_eq!(few.fix.as_deref(), Some("sudo systemctl restart nginx cron"));
-        assert_eq!(stale_finding(&["nginx".to_string(), "systemd".to_string()]).fix.as_deref(), Some("sudo reboot"));
-        assert_eq!(stale_finding(&["a".into(), "b".into(), "c".into(), "d".into(), "e".into()]).fix.as_deref(), Some("sudo reboot"));
-
-        let status =
-            "ii |adduser\nrc |oldconfig\nun |never\nhi |held-and-fine\niU |hello\niF |nginx-common\niHR|broken\nit |man-db\npi |to-purge\n";
-        assert_eq!(parse_dpkg_problems(status), vec!["hello", "nginx-common", "broken", "man-db"]);
-        assert!(parse_dpkg_problems("").is_empty());
-    }
-
+    /// A Debian 13 as it should be: up to date, and unattended-upgrades does its job.
     fn healthy() -> UpdatesState {
         UpdatesState {
             os: debian("13"),
@@ -2321,23 +2982,96 @@ Pinned packages:
             sources: parse_policy_sources(POLICY).into_iter().filter(AptSource::official).collect(),
             running_kernel: "6.12.38+deb13-amd64".into(),
             newest_kernel: Some("6.12.38+deb13-amd64".into()),
-            stale: Some(Vec::new()),
-            uu_installed: true,
-            apt_config: parse_apt_config("APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n"),
-            timers_enabled: true,
-            uu_last_run_days: Some(0),
+            stale: Some(Default::default()),
+            auto: healthy_auto(DEBIAN_DUMP),
             today: sys::parse_date_days("2026-12-12").unwrap(),
             ..Default::default()
         }
     }
 
+    /// A Debian 12 with the same sources, a release behind.
+    fn bookworm() -> UpdatesState {
+        UpdatesState {
+            os: debian("12"),
+            point: "12.15".into(),
+            sources: parse_policy_sources(&POLICY.replace("trixie", "bookworm")).into_iter().filter(AptSource::official).collect(),
+            ..healthy()
+        }
+    }
+
     #[test]
     fn test_review_healthy_host() {
-        let f = review(&healthy());
-        assert!(sys::worst_level(&f) <= sys::Level::Info, "{:?}", f);
-        assert!(f.iter().any(|x| x.message.starts_with("all packages up to date")));
-        assert!(f.iter().any(|x| x.message == "unattended-upgrades enabled, last run today"));
+        let s = healthy();
+        assert!(s.doubts().is_empty() && s.blocked().is_none(), "{:?} {:?}", s.doubts(), s.blocked());
+        let f = review(&s);
+        assert!(sys::worst_level(&f) <= Level::Info, "{:?}", f);
+        assert!(f.iter().any(|x| x.message == "all packages up to date (package lists from today)"));
+        assert!(f.iter().any(|x| x.message == "security updates install themselves: unattended-upgrades is on, last run today"));
         assert!(f.iter().any(|x| x.message.contains("automatic reboot after updates: off")));
+        assert!(!f.iter().any(|x| x.unchecked), "{:?}", f);
+    }
+
+    #[test]
+    fn test_files_only_root_may_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let etc = std::env::temp_dir().join(format!("sq-apt-files-{}", std::process::id()));
+        for dir in ["sources.list.d", "apt.conf.d", "lists", "lists/partial", "locked"] {
+            std::fs::create_dir_all(etc.join(dir)).unwrap();
+        }
+        for (name, mode) in [
+            ("sources.list", 0o644),
+            ("sources.list.d/private.list", 0o000),
+            ("sources.list.d/private.list.save", 0o000), // apt does not read these three
+            ("sources.list.d/.private.list", 0o000),
+            ("apt.conf.d/20auto.dpkg-old", 0o000),
+            ("apt.conf.d/99local~", 0o000),
+            ("apt.conf.d/20auto-upgrades", 0o644),
+            ("apt.conf.d/99proxy", 0o000),
+            ("lists/deb.debian.org_debian_dists_trixie_InRelease", 0o644),
+            ("lists/lock", 0o000), // as it always is
+            ("locked/deb.debian.org_debian_dists_trixie_InRelease", 0o000),
+        ] {
+            std::fs::write(etc.join(name), "").unwrap();
+            std::fs::set_permissions(etc.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let at = etc.display().to_string();
+        let found = root_only_files(&at, &format!("{}/lists", at));
+        let locked = root_only_files("/nonexistent", &format!("{}/locked", at));
+        let conf = apt_files(&at, APT_CONF);
+        std::fs::remove_dir_all(&etc).unwrap();
+        let names: Vec<&str> = conf.iter().map(|p| &p[at.len() + 1..]).collect();
+        assert_eq!(names, ["apt.conf.d/20auto-upgrades", "apt.conf.d/99proxy", "apt.conf"], "apt.conf has the last word");
+        // root reads everything
+        if !sys::is_root() {
+            assert_eq!(found, [format!("{}/apt.conf.d/99proxy", at), format!("{}/sources.list.d/private.list", at)]);
+            assert_eq!(locked, [format!("{}/locked", at)]);
+        }
+        assert!(root_only_files("/nonexistent", "/nonexistent/lists").is_empty());
+
+        // apt answered without a source: nothing is pending, and that says nothing
+        let s = UpdatesState { unread: strings(&["/etc/apt/sources.list.d/private.list"]), ..healthy() };
+        let f = review(&s);
+        assert!(!says_up_to_date(&f) && f.iter().any(|x| x.unchecked && x.message.contains("private.list")), "{:?}", f);
+        assert!(sys::worst_level(&f) <= Level::Info, "not known is no problem yet: {:?}", f);
+        let show = plain(&render_show(&s));
+        assert!(show.contains("but only root may read /etc/apt/sources.list.d/private.list"), "{}", show);
+        assert!(!f.iter().any(|x| x.message.starts_with("security updates install themselves")), "an archive can be in it: {:?}", f);
+        // … also when it is the one with the security archive
+        let s = UpdatesState { sources: Vec::new(), ..s };
+        assert!(!s.lacks_security_source() && UpdatesState { unread: Vec::new(), ..s }.lacks_security_source());
+
+        // a setting that switches unattended-upgrades off can be in there
+        let hidden = Auto { config_error: Some("only root may read /etc/apt/apt.conf.d/99proxy".into()), ..healthy_auto(DEBIAN_DUMP) };
+        let s = UpdatesState { unread: strings(&["/etc/apt/apt.conf.d/99proxy"]), auto: hidden, ..healthy() };
+        assert!(!review(&s).iter().any(|x| x.message.starts_with("security updates install themselves")));
+        assert!(plain(&render_show(&s)).contains("auto reboot       unknown"), "{}", plain(&render_show(&s)));
+
+        // the package lists themselves: apt says nothing at all, and "never downloaded" would be wrong
+        let s = UpdatesState { unread: strings(&[LISTS_DIR]), lists_age_days: None, sources: Vec::new(), ..healthy() };
+        let f = review(&s);
+        assert!(!says_up_to_date(&f) && !has(&f, "lists-missing") && sys::worst_level(&f) <= Level::Info, "{:?}", f);
+        assert_eq!(s.gaps(), ["only root may read /var/lib/apt/lists"]);
+        assert!(plain(&render_show(&s)).contains("package lists     unknown (needs root)"));
     }
 
     #[test]
@@ -2345,15 +3079,87 @@ Pinned packages:
         let mut s = healthy();
         s.pending = parse_simulation(SIM);
         s.newest_kernel = Some("6.12.41+deb13-amd64".into());
-        s.uu_installed = false;
+        s.auto.installed = false;
         s.lists_age_days = Some(30);
         let f = review(&s);
-        assert!(f.iter().any(|x| x.level == sys::Level::Fail && x.message.starts_with("2 security update(s) pending: libssl3, openssl")));
-        assert!(f.iter().any(|x| x.level == sys::Level::Warn && x.message.contains("reboot required: running kernel 6.12.38")));
-        assert!(f.iter().any(|x| x.level == sys::Level::Fail && x.message.contains("not installed")));
-        assert!(f.iter().any(|x| x.message.contains("30 days old")));
+        let pending = find(&f, "security-updates");
+        assert!(pending.level == Level::Fail && pending.message.starts_with("2 security update(s) pending: libssl3, openssl"));
+        assert!(find(&f, "reboot-needed").message.contains("reboot required: running kernel 6.12.38"));
+        assert_eq!(find(&f, "no-unattended-upgrades").level, Level::Warn);
+        assert!(find(&f, "lists-old").message.contains("30 days old"));
         let fixes = sys::render_findings(&f).join("\n");
         assert!(fixes.contains("sq linux updates upgrade") && fixes.contains("sudo reboot") && fixes.contains("sq linux updates update"));
+        // every key once: `sq linux accept` has to mean one thing
+        let mut keys: Vec<&str> = f.iter().filter(|x| x.is_open()).map(|x| x.key.as_str()).collect();
+        let all = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), all, "{:?}", keys);
+    }
+
+    #[test]
+    fn test_pending_security_updates_that_install_themselves() {
+        let level = |s: &UpdatesState| find(&review(s), "security-updates").clone();
+        let mut s = healthy();
+        s.pending = parse_simulation(SIM);
+        // they came out since the last run: a warning that goes away by itself
+        let f = level(&s);
+        assert!(f.level == Level::Warn && f.message.ends_with("unattended-upgrades installs them at its next run"), "{}", f.message);
+        // it has seen them and left them: something is in the way
+        s.auto.saw_lists = true;
+        let f = level(&s);
+        assert!(f.level == Level::Fail && f.details[0].contains("did not install them: its log says why"), "{:?}", f);
+        s.auto.saw_lists = false;
+        // one of them is on the blacklist
+        s.auto.blacklist = strings(&["openssl"]);
+        let f = level(&s);
+        assert!(f.level == Level::Fail && f.details[0].contains("does not install openssl: on its blacklist"), "{:?}", f);
+        s.auto.blacklist.clear();
+        // it works, but apt does not
+        s.audit = strings(&["nginx-common"]);
+        assert_eq!(level(&s).level, Level::Fail);
+        s.audit.clear();
+        s.auto.installed = false;
+        assert_eq!(level(&s).level, Level::Fail);
+    }
+
+    #[test]
+    fn test_other_updates() {
+        // regular updates are no security problem, and Debian brings them with the next point release
+        let mut s = healthy();
+        s.pending.upgrades = vec![up("tzdata", "2025a", "2025b", "Debian:13-updates/stable-updates")];
+        let f = review(&s);
+        assert!(!f.iter().any(Finding::is_open) && !says_up_to_date(&f), "{:?}", f);
+        let note = f.iter().find(|x| x.message.starts_with("1 other update(s) pending, no security fix: tzdata")).unwrap();
+        assert!(note.message.ends_with("Install them with sq linux updates upgrade"), "{}", note.message);
+        s.pending.upgrades[0].auto = true;
+        assert!(review(&s).iter().any(|x| x.message.ends_with("tzdata. unattended-upgrades installs them")));
+
+        // a regular update brings packages in that the security archive has as well: they fix nothing here
+        let (fresh, regular) = ("Ubuntu:26.04/resolute-updates, Ubuntu:26.04/resolute-security", "Ubuntu:26.04/resolute-updates");
+        s.pending.upgrades = vec![
+            up("binutils", "", "2.46-3ubuntu2.2", fresh),
+            up("linux-image-7.0.0-56-generic", "", "7.0.0-56.56", regular),
+            up("linux-image-virtual", "7.0.0-48.48", "7.0.0-56.56", regular),
+        ];
+        let f = review(&s);
+        assert!(!has(&f, "security-updates") && !f.iter().any(Finding::is_open), "{:?}", f);
+        assert!(f.iter().any(|x| x.message.starts_with("1 other update(s) pending, no security fix: linux-image-virtual.")), "{:?}", f);
+        assert!(plain(&render_show(&s)).contains("0 security · 1 other · 2 new with them"), "{}", plain(&render_show(&s)));
+
+        // a vendor's update can be a security fix, nobody says so, and nothing installs it
+        s.pending.upgrades = vec![up("docker-ce", "5:28.0.0-1", "5:28.0.4-1", "Docker:trixie")];
+        let f = review(&s);
+        let vendor = find(&f, "third-party-updates");
+        assert!(vendor.level == Level::Warn && vendor.message.contains("docker-ce 5:28.0.0-1 → 5:28.0.4-1"), "{:?}", vendor);
+        assert_eq!(vendor.fix.as_deref(), Some(FIX_UPGRADE));
+
+        // a point release carries the fixes that never went through the security archive
+        s.pending.upgrades = vec![up("base-files", "13.8+deb13u8", "13.8+deb13u9", "Debian:13.9/stable")];
+        let point = find(&review(&s), "point-release").clone();
+        assert!(point.message.starts_with("the point release 13.9 is out (this server: 13.8)"), "{}", point.message);
+        s.pending.upgrades[0].auto = true;
+        assert!(!has(&review(&s), "point-release"), "it installs itself");
     }
 
     #[test]
@@ -2362,56 +3168,287 @@ Pinned packages:
         s.pending.error = Some("Unmet dependencies. Try 'apt --fix-broken install' with no packages (or specify a solution).".into());
         s.dpkg_interrupted = true;
         s.audit = vec!["nginx-common".into()];
-        s.apt_config_error =
-            Some("Opening configuration file /etc/apt/apt.conf.d/99proxy - ifstream::ifstream (13: Permission denied)".into());
+        s.auto = Auto {
+            config_error: Some(
+                "Opening configuration file /etc/apt/apt.conf.d/99proxy - ifstream::ifstream (13: Permission denied)".into(),
+            ),
+            ..Default::default()
+        };
         let f = review(&s);
-        assert!(!f.iter().any(|x| x.message.starts_with("all packages up to date")), "{:?}", f);
-        let apt = f.iter().find(|x| x.message.starts_with("apt cannot work out the updates: Unmet dependencies")).unwrap();
-        assert_eq!((apt.level, apt.fix.as_deref()), (sys::Level::Fail, Some("sudo apt-get -f install")));
-        assert!(f.iter().any(|x| x.level == sys::Level::Fail && x.message.starts_with("dpkg was cut off")));
-        assert!(f.iter().any(|x| x.level == sys::Level::Fail && x.message.contains("half-installed or not configured: nginx-common")));
-        // unattended-upgrades is not called disabled when apt-config itself failed
-        assert!(f.iter().any(|x| x.level == sys::Level::Warn && x.message.contains("the unattended-upgrades state is unknown")));
-        assert!(!f.iter().any(|x| x.message.contains("installed but disabled")));
-        assert!(plain(&render_show(&s)).contains("unknown: apt fails (Unmet dependencies"));
+        assert!(!says_up_to_date(&f), "{:?}", f);
+        let apt = find(&f, "apt-broken");
+        assert_eq!((apt.level, apt.fix.as_deref()), (Level::Fail, Some("sudo apt-get -f install")));
+        assert!(apt.message.starts_with("apt cannot work out the updates: Unmet dependencies"));
+        assert!(find(&f, "dpkg-interrupted").message.starts_with("dpkg was cut off"));
+        assert!(find(&f, "half-installed").message.contains("half-installed or not configured: nginx-common"));
+        // unattended-upgrades is not called off when apt-config itself failed
+        assert!(f.iter().any(|x| x.unchecked && x.message.contains("the unattended-upgrades state is unknown")));
+        assert!(!has(&f, "unattended-upgrades-off") && !has(&f, "no-unattended-upgrades"));
+        s.unused_unknown = true;
+        let show = plain(&render_show(&s));
+        assert!(show.contains("unknown: apt fails (Unmet dependencies") && show.contains("unused packages   unknown"), "{}", show);
     }
 
     #[test]
-    fn test_review_holds_kept_back_and_security_source() {
+    fn test_an_upgrade_in_progress_is_not_a_broken_system() {
+        // A10: unattended-upgrades was installing, and sq said "dpkg was cut off", fix: dpkg --configure -a
         let mut s = healthy();
-        s.pending.kept_back = vec!["docker-ce".into(), "libfoo".into()];
-        s.held = vec!["docker-ce".into(), "mariadb-server".into()];
-        s.held_updates = vec![
-            up("docker-ce", "5:27.5.0-1", "5:27.5.1-1", "Docker:trixie"),
-            up("mariadb-server", "1:11.8.2-1", "1:11.8.3-0+deb13u1", "Debian-Security:13/stable-security"),
-        ];
+        s.dpkg_interrupted = true;
+        s.audit = strings(&["libc6", "libc-bin"]);
+        s.pending.error = Some("Unmet dependencies.".into());
+        assert!(s.broken());
+        s.holder = Some(Holder { pid: 812, name: "unattended-upgr".into(), installing: true });
+        assert!(!s.broken());
         let f = review(&s);
-        let missed = f.iter().find(|x| x.message.starts_with("1 package(s) on hold miss security updates")).unwrap();
-        assert!(missed.level == sys::Level::Warn && missed.message.contains("mariadb-server 1:11.8.2-1 → 1:11.8.3-0+deb13u1"));
-        assert_eq!(missed.fix.as_deref(), Some("sudo apt-mark unhold mariadb-server"));
-        assert!(f.iter().any(|x| x.message.starts_with("1 package(s) on hold, never upgraded")
-            && x.message.contains("waiting: docker-ce 5:27.5.0-1 → 5:27.5.1-1")));
-        // the fix line unholds first, then upgrades (nothing else is pending here)
-        let fixes = sys::render_findings(&f).join("\n");
-        assert!(plain(&fixes).contains("fix: sudo apt-mark unhold mariadb-server && sq linux updates upgrade"), "{}", fixes);
-        assert!(!f.iter().any(|x| x.message.starts_with("all packages up to date")), "not while a held package misses a fix");
-        let kept = f.iter().find(|x| x.message.starts_with("1 package(s) kept back: libfoo")).unwrap();
-        assert!(kept.details[0].contains("sudo apt full-upgrade"), "a held package is not listed as kept back");
+        assert!(!f.iter().any(Finding::is_open), "{:?}", f);
+        assert!(
+            f[0].unchecked && f[0].message.starts_with("unattended-upgrades (process 812) is installing or removing packages right now")
+        );
+        assert!(!says_up_to_date(&f));
+        assert!(plain(&render_show(&s)).contains("unattended-upgrades (process 812) is at work right now"));
+    }
 
+    #[test]
+    fn test_nothing_pending_is_not_always_up_to_date() {
+        // F9, F10, F12: every reason keeps the green line away, and `upgrade` names it
+        let check = |change: &dyn Fn(&mut UpdatesState), says: &str| {
+            let mut s = healthy();
+            change(&mut s);
+            assert!(!says_up_to_date(&review(&s)), "{}", says);
+            assert!(s.doubts().iter().any(|d| d.contains(says)), "{:?} without {:?}", s.doubts(), says);
+        };
+        check(&|s| s.lists_age_days = None, "never downloaded");
+        check(&|s| s.lists_age_days = Some(20), "the package lists are 20 days old");
+        check(&|s| s.security_lists_age_days = Some(20), "the list of the security archive is 20 days old");
+        check(&|s| s.sources.retain(|x| !x.security()), "no security archive is among the apt sources");
+        check(&|s| s.hidden = vec![HiddenFix { name: "sudo".into(), ..Default::default() }], "1 security fix(es) are hidden");
+        check(
+            &|s| s.withheld.kept_fixes = vec![KeptFix { name: "sudo".into(), ..Default::default() }],
+            "apt keeps 1 security fix(es) back",
+        );
+        check(&|s| s.withheld.unfinished = strings(&["openssh-server"]), "still those of the release before");
+        check(
+            &|s| s.withheld.held_updates = vec![up("mariadb-server", "1", "2", "Debian-Security:13/stable-security")],
+            "1 package(s) on hold miss a security fix",
+        );
+        check(&|s| s.os = debian("11"), "this release gets no more security updates");
+        check(&|s| s.other = Some(other("14", "forky", true)), "the apt sources name another release (forky)");
+        // the same doubts stand below the numbers of `show`
+        let mut s = healthy();
+        s.lists_age_days = Some(20);
+        assert!(plain(&render_show(&s)).contains("but the package lists are 20 days old"));
+
+        // the versions are the newest, but one of them does not run
+        let mut s = healthy();
+        s.audit = strings(&["nginx-common"]);
+        assert!(!says_up_to_date(&review(&s)));
+        // what is left behind without a security fix does not keep the green line away, but it is no "all"
+        let line = |change: &dyn Fn(&mut UpdatesState)| {
+            let mut s = healthy();
+            change(&mut s);
+            review(&s).into_iter().find(|x| x.level == Level::Ok).unwrap().message
+        };
+        let except = "all packages up to date, except for what is named below (package lists from today)";
+        assert_eq!(line(&|s| s.withheld.kept = strings(&["libfoo"])), except);
+        assert_eq!(line(&|s| s.withheld.pro = strings(&["7zip"])), except);
+        assert_eq!(line(&|s| s.withheld.held = strings(&["nginx"])), "all packages up to date (package lists from today)");
+    }
+
+    #[test]
+    fn test_age_of_the_lists() {
+        assert_eq!(lists_age(None, Some(3)), None, "no lists at all");
+        assert_eq!(lists_age(Some(0), None), Some(0));
+        // F9: a third-party source answered today, Debian's own servers have not for 20 days
+        assert_eq!(lists_age(Some(0), Some(20)), Some(20));
+        assert_eq!(lists_age(Some(0), Some(1)), Some(0));
+        assert_eq!(lists_age(Some(40), Some(0)), Some(0), "files keep the date of the server they came from");
+    }
+
+    #[test]
+    fn test_missing_and_old_lists() {
+        let mut s = healthy();
+        s.lists_age_days = None;
+        s.security_lists_age_days = None;
+        assert_eq!(find(&review(&s), "lists-missing").level, Level::Warn);
+        // a server installed today, or a container image: not known, and no alarm
+        s.auto.setup_days = Some(0);
+        let f = review(&s);
+        assert!(!has(&f, "lists-missing") && !says_up_to_date(&f));
+        assert!(f.iter().any(|x| x.unchecked && x.message.contains("not downloaded yet")), "{:?}", f);
+
+        let mut s = healthy();
+        s.lists_age_days = Some(9);
+        s.refresh_fails = true;
+        let old = find(&review(&s), "lists-old").clone();
+        assert!(old.details[0].contains("apt tries to refresh them every day and fails"), "{:?}", old);
+        assert_eq!(s.blocked().as_deref(), Some("the package lists are 9 days old"));
+    }
+
+    #[test]
+    fn test_sources_that_do_not_answer() {
         // no security archive at all
         let mut s = healthy();
         s.sources.retain(|x| !x.security());
         let f = review(&s);
-        assert!(
-            f.iter().any(|x| x.level == sys::Level::Fail && x.message.starts_with("no security archive in the apt sources")),
-            "{:?}",
-            f
-        );
+        let none = find(&f, "no-security-source");
+        assert_eq!(none.level, Level::Fail);
+        let line = "deb http://security.debian.org/debian-security trixie-security main";
+        assert!(plain(&none.details[0]).ends_with(line), "{:?}", none);
+        assert!(f.iter().any(|x| x.message.contains("but no security archive is among the apt sources")), "no green unattended-upgrades");
+        s.pending.upgrades = vec![up("tzdata", "2025a", "2025b", "Debian:13-updates/stable-updates")];
+        assert!(review(&s).iter().any(|x| x.message.starts_with("1 other update(s) pending: tzdata")), "nobody can say what it fixes");
+        s.pending = Pending::default();
+
+        // Ubuntu has every security fix in noble-updates as well: they do come, but unattended-upgrades leaves them there
+        let ubuntu = |dump: &str| UpdatesState {
+            os: sys::parse_os_release("ID=ubuntu\nVERSION_ID=\"24.04\"\nVERSION_CODENAME=noble\n"),
+            releases: rel::builtin_releases("ubuntu"),
+            sources: parse_policy_sources(NOBLE).into_iter().filter(|x| !x.security()).collect(),
+            security_lists_age_days: None,
+            auto: healthy_auto(dump),
+            ..healthy()
+        };
+        let mut u = ubuntu(DEBIAN_DUMP);
+        let f = review(&u);
+        let way = find(&f, "no-security-source");
+        assert!(way.level == Level::Warn && way.message.contains("its fixes only come with noble-updates"), "{:?}", way);
+        assert!(way.message.ends_with("unattended-upgrades does not install them from there"), "{:?}", way);
+        assert!(says_up_to_date(&f) && !f.iter().any(|x| x.message.starts_with("security updates install themselves")), "{:?}", f);
+        let line = "deb http://archive.ubuntu.com/ubuntu noble-security main restricted universe multiverse";
+        assert!(plain(&way.details[0]).ends_with(line), "{:?}", way);
+        // the archive of Ubuntu Pro has no such suite
+        let esm = "https://esm.ubuntu.com/apps/ubuntu";
+        u.sources
+            .insert(0, AptSource { origin: "UbuntuESMApps".into(), uri: esm.into(), site: "esm.ubuntu.com".into(), ..Default::default() });
+        assert_eq!(security_source_line(&u), line);
+        let from_updates = "Unattended-Upgrade::Allowed-Origins:: \"${distro_id}:${distro_codename}-updates\";\n";
+        let f = review(&ubuntu(&format!("{}{}", DEBIAN_DUMP, from_updates)));
+        assert!(find(&f, "no-security-source").message.ends_with("marks them as security fixes"), "{:?}", f);
+        assert!(f.iter().any(|x| x.message.starts_with("security updates install themselves")), "{:?}", f);
+        let mut none = ubuntu(DEBIAN_DUMP);
+        none.sources.clear();
+        assert_eq!(find(&review(&none), "no-security-source").level, Level::Fail);
+
+        // the source is configured, but its list never came
+        let line = |uri: &str, suite: &str| format!("{}|{}|/var/lib/apt/lists/x_Packages|/etc/apt/sources.list.d/x.list:1\n", uri, suite);
+        s.targets = parse_targets(&line("http://deb.debian.org/debian-security", "trixie-security"));
+        s.missing = s.targets.clone();
+        let f = review(&s);
+        assert!(!has(&f, "no-security-source"));
+        let never = find(&f, "source-never-downloaded:deb.debian.org");
+        assert_eq!((never.level, never.fix.as_deref()), (Level::Fail, Some("sudo apt-get update")));
+        assert!(never.message.starts_with("the package list of trixie-security from deb.debian.org was never downloaded"), "{:?}", never);
+        assert!(s.doubts().contains(&"the list of trixie-security was never downloaded".to_string()), "{:?}", s.doubts());
+        // a vendor's: said, but the server is up to date as far as Debian goes
+        let mut s = healthy();
+        s.missing = parse_targets(&line("https://repo.example.com/apt", "stable"));
+        let f = review(&s);
+        assert_eq!(find(&f, "source-never-downloaded:repo.example.com").level, Level::Warn);
+        assert!(says_up_to_date(&f), "{:?}", f);
+
         // the security list alone is stale
         let mut s = healthy();
         s.security_lists_age_days = Some(21);
+        let old = find(&review(&s), "security-list-old").clone();
+        assert!(
+            old.level == Level::Warn && old.message.contains("security archive is 21 days old, although others are fresh"),
+            "{:?}",
+            old
+        );
+    }
+
+    #[test]
+    fn test_sources_that_name_another_release() {
+        // A4: `upgrade` replaced 129 packages of a Debian 12 with those of 13 and left 39 behind, openssh-server among them
+        let line = |suite: &str| format!("http://deb.debian.org/debian|{}|/var/lib/apt/lists/x_Packages|/etc/apt/sources.list:1\n", suite);
+        let mut s = bookworm();
+        s.targets = parse_targets(&line("trixie"));
+        s.other = Some(other("13", "trixie", true));
         let f = review(&s);
-        assert!(f.iter().any(|x| x.level == sys::Level::Warn && x.message.contains("security archive's package list is 21 days old")));
+        let o = find(&f, "sources-other-release");
+        assert_eq!((o.level, o.fix.as_deref()), (Level::Fail, Some(FIX_RELEASE)));
+        assert_eq!(o.message, "the apt sources name Debian 13 (trixie), but this server runs Debian 12 (bookworm)");
+        let details = plain(&o.details.join("\n"));
+        assert!(details.contains("sq refuses it; don't run apt upgrade either"), "{}", details);
+        assert!(
+            details.contains("to stay on Debian 12: sudo sed -i 's/\\btrixie\\b/bookworm/g' /etc/apt/sources.list && sudo apt-get update")
+        );
+        assert!(!says_up_to_date(&f) && !f.iter().any(|x| x.fix.as_deref() == Some(FIX_UPGRADE)), "no upgrade is offered: {:?}", f);
+        assert!(plain(&render_show(&s)).contains("not compared: the apt sources name Debian 13 (trixie)"));
+        // `stable` moved on by itself: there is no name to replace
+        s.targets = parse_targets(&line("stable"));
+        let details = plain(&other_release_finding(&s, &s.other.clone().unwrap()).details.join("\n"));
+        assert!(details.contains("write bookworm instead of the suite name in the source files"), "{}", details);
+        // testing on a stable server: there is no upgrade to a release that is not out, only the way back
+        let mut s = healthy();
+        s.targets = parse_targets(&line("forky"));
+        s.other = Some(other("14", "forky", true));
+        let o = find(&review(&s), "sources-other-release").clone();
+        assert_eq!(o.fix.as_deref(), Some("sudo sed -i 's/\\bforky\\b/trixie/g' /etc/apt/sources.list && sudo apt-get update"));
+        assert!(o.details[1].contains("Debian 14 is not released yet"), "{:?}", o.details);
+
+        // the other way round: upgraded, and the sources were forgotten
+        let mut s = healthy();
+        s.targets = parse_targets(&line("bookworm"));
+        s.other = Some(other("12", "bookworm", false));
+        let o = find(&review(&s), "sources-other-release").clone();
+        assert!(o.message.contains("still name Debian 12 (bookworm), but this server runs Debian 13 (trixie): it gets no updates"));
+        assert_eq!(o.fix.as_deref(), Some("sudo sed -i 's/\\bbookworm\\b/trixie/g' /etc/apt/sources.list && sudo apt-get update"));
+
+        // testing added to stable for one package, without a pin: apt would take everything from it
+        let mut s = healthy();
+        s.targets = parse_targets(&line("testing"));
+        s.other = Some(OtherRelease { mixed: true, ..other("14", "forky", true) });
+        let o = find(&review(&s), "sources-other-release").clone();
+        assert_eq!(o.message, "Debian 14 (forky) is among the apt sources of this Debian 13 (trixie), and apt prefers its packages");
+        assert_eq!(
+            o.fix.as_deref(),
+            Some("printf 'Package: *\\nPin: release n=forky*\\nPin-Priority: 100\\n' | sudo tee /etc/apt/preferences.d/sq-forky")
+        );
+        assert!(plain(&o.details.join("\n")).contains("sudo apt install -t forky <package>"), "{:?}", o.details);
+        // the same with unstable, which has no version and is never released
+        s.other = Some(OtherRelease { mixed: true, ..other("", "sid", true) });
+        let f = review(&s);
+        let o = find(&f, "sources-other-release").clone();
+        assert_eq!(o.message, "Debian sid is among the apt sources of this Debian 13 (trixie), and apt prefers its packages");
+        assert!(o.details[1].contains("it is never released, and there is no way back from it"), "{:?}", o.details);
+        assert!(o.fix.unwrap().contains("Pin: release n=sid*"));
+        assert!(!says_up_to_date(&f) && !f.iter().any(|x| x.fix.as_deref() == Some(FIX_UPGRADE)));
+    }
+
+    fn other(version: &str, codename: &str, newer: bool) -> OtherRelease {
+        OtherRelease { version: version.into(), codename: codename.into(), newer, mixed: false }
+    }
+
+    #[test]
+    fn test_what_stays_behind() {
+        let mut s = healthy();
+        s.withheld = Withheld {
+            held: strings(&["docker-ce", "mariadb-server"]),
+            held_updates: vec![
+                up("docker-ce", "5:27.5.0-1", "5:27.5.1-1", "Docker:trixie"),
+                up("mariadb-server", "1:11.8.2-1", "1:11.8.3-0+deb13u1", "Debian-Security:13/stable-security"),
+            ],
+            kept: strings(&["libfoo"]),
+            kept_sure: true,
+            ..Default::default()
+        };
+        let f = review(&s);
+        assert_eq!(find(&f, "held-security-fix:mariadb-server").level, Level::Warn);
+        assert!(f.iter().any(|x| x.message.starts_with("1 package(s) on hold, never upgraded")
+            && x.message.contains("waiting: docker-ce 5:27.5.0-1 → 5:27.5.1-1")));
+        assert!(!says_up_to_date(&f), "not while a held package misses a fix");
+        assert!(f.iter().any(|x| x.message.starts_with("1 package(s) kept back, no security fix among them: libfoo")));
+        let show = plain(&render_show(&s));
+        assert!(show.contains("on hold           2 (docker-ce, mariadb-server)") && show.contains("1 kept back"), "{}", show);
+
+        // F10: the fix is in the lists, below an older version
+        let mut s = healthy();
+        s.hidden = vec![HiddenFix { name: "sudo".into(), installed: "1.9.16p2-3".into(), fixed: "1.9.16p2-3+deb13u1".into() }];
+        s.ranked_below = Some((500, 990));
+        let f = review(&s);
+        assert_eq!(find(&f, "security-fix-hidden").level, Level::Fail);
+        assert!(f.iter().any(|x| x.message.contains("but apt's priorities hide the security archive from it")), "{:?}", f);
     }
 
     #[test]
@@ -2428,16 +3465,31 @@ Pinned packages:
         s.os = debian("11");
         s.sources = vec![src("security.debian.org")];
         let f = review(&s);
-        let w = f.iter().find(|x| x.message.contains("security archive is past its end of life")).unwrap();
-        assert_eq!(w.level, sys::Level::Warn);
+        let w = find(&f, "security-archive-eol");
+        assert_eq!(w.level, Level::Warn);
         assert!(w.message.contains("from security.debian.org/debian-security fails with \"404 Not Found\""), "{}", w.message);
         assert!(w.details[0].contains("http://archive.debian.org/debian-security") && w.details[1].contains(FIX_RELEASE));
-        let hints = plain(&upgrade_failure_hints(&s).join("\n"));
+        assert!(w.fix.is_none(), "sq does not know the file");
         assert!(
-            hints.contains("nothing was installed") && hints.contains("moved its security updates from security.debian.org"),
-            "{}",
-            hints
+            f.iter().any(|x| x.level == Level::Info && x.message.contains("but this release gets no more security updates")),
+            "{:?}",
+            f
         );
+        let hints = plain(&missing_files(&s).join("\n"));
+        assert!(hints.contains("is expected here") && hints.contains("moved its security updates from security.debian.org"), "{}", hints);
+        // the source files are known: one command
+        let line = |uri: &str| parse_targets(&format!("{}|bullseye-security|/var/lib/apt/lists/x_Packages|/etc/apt/sources.list:3\n", uri));
+        s.targets = line("http://security.debian.org/debian-security");
+        let w = find(&review(&s), "security-archive-eol").clone();
+        assert_eq!(
+            w.fix.as_deref(),
+            Some(
+                "sudo sed -i -E 's#//(security|deb)\\.debian\\.org/debian-security#//archive.debian.org/debian-security#' /etc/apt/sources.list && sudo apt-get update"
+            )
+        );
+        assert!(w.details.len() == 1 && plain(&missing_files(&s).join("\n")).contains("fix: sudo sed -i -E"), "{:?}", w);
+        s.targets = line("http://security.debian.org");
+        assert!(archive_command(&s).is_none(), "an address without the path: the command would miss it");
         // already on the archive, a paid source, or a supported release: nothing to say
         s.sources = vec![src("archive.debian.org")];
         assert!(archived_security(&s).is_none());
@@ -2445,61 +3497,141 @@ Pinned packages:
         assert!(archived_security(&s).is_none(), "ELTS keeps it supported");
         let s = healthy();
         assert!(archived_security(&s).is_none());
-        assert!(plain(&upgrade_failure_hints(&s).join("\n")).contains("run it again later"));
+        assert!(plain(&missing_files(&s).join("\n")).contains("run it again later"));
+    }
+
+    fn old_code(services: &[&str]) -> Option<restarts::Stale> {
+        Some(restarts::Stale { services: strings(services), ..Default::default() })
     }
 
     #[test]
-    fn test_review_unattended_upgrades_health_and_manual_sources() {
+    fn test_restarts_after_an_update() {
         let mut s = healthy();
-        s.uu_last_run_days = Some(41);
-        let f = review(&s);
-        assert!(f.iter().any(|x| x.level == sys::Level::Warn && x.message.contains("last complete run was 41 days ago")), "{:?}", f);
-        s.uu_last_run_days = None;
-        assert!(review(&s).iter().any(|x| x.level == sys::Level::Warn && x.message.contains("has never completed a run")));
-        s.uu_setup_age_days = Some(0);
-        assert!(review(&s).iter().any(|x| x.level == sys::Level::Ok && x.message.contains("first run within a day")));
-
-        // Docker's repository is not in the patterns: said once, as a note
-        let mut s = healthy();
-        s.sources = parse_policy_sources(POLICY);
-        s.uu_patterns = vec!["origin=Debian,codename=${distro_codename},label=Debian".into()];
-        let f = review(&s);
-        let note = f.iter().find(|x| x.message.starts_with("not updated automatically")).unwrap();
-        assert!(note.level == sys::Level::Info && note.message.contains("Docker (download.docker.com)"), "{}", note.message);
-        assert!(plain(&render_show(&s)).contains("manual only       Docker (download.docker.com)"));
-
-        // services still running replaced code
-        let mut s = healthy();
-        s.stale = Some(vec!["nginx".into()]);
-        let f = review(&s);
-        let stale = f.iter().find(|x| x.message.contains("still run code an update replaced")).unwrap();
-        assert_eq!(stale.fix.as_deref(), Some("sudo systemctl restart nginx"));
-        // a pending reboot already covers it
+        s.stale = old_code(&["nginx"]);
+        assert_eq!(find(&review(&s), "old-code-running").fix.as_deref(), Some("sudo systemctl restart nginx"));
+        // a needed reboot already covers it, and it stops the containers too
         s.reboot_required_by = vec!["libc6".into()];
-        assert!(!review(&s).iter().any(|x| x.message.contains("still run code")));
+        s.docker = Some(docker::RestartFacts { running: 3, stay_stopped: vec!["web2".into()], ..Default::default() });
+        let f = review(&s);
+        assert!(!has(&f, "old-code-running"));
+        let reboot = find(&f, "reboot-needed");
+        assert!(reboot.message == "reboot required by: libc6" && reboot.details[0].contains("web2"), "{:?}", reboot);
+        // without root nobody knows
+        let mut s = healthy();
+        s.stale = None;
+        assert!(review(&s).iter().any(|x| x.unchecked && x.message.contains("it needs root")));
+        assert!(plain(&render_show(&s)).contains("unknown (needs root)"));
     }
 
     #[test]
-    fn test_render_dropin() {
-        let on = render_dropin(true, "04:00");
-        assert!(on.contains("APT::Periodic::Unattended-Upgrade \"1\";"));
-        assert!(on.contains("Unattended-Upgrade::Automatic-Reboot \"true\";\nUnattended-Upgrade::Automatic-Reboot-Time \"04:00\";"));
-        let off = render_dropin(false, "");
-        assert!(off.contains("Automatic-Reboot \"false\";") && !off.contains("Reboot-Time"));
-        let s = UpdatesState { apt_config: parse_apt_config(&off.replace("//", "#")), ..healthy() };
-        assert!(!s.auto_reboot());
+    fn test_no_reboot_while_an_installation_is_not_finished() {
+        let old = UpdatesState { stale: old_code(&["systemd", "nginx"]), ..healthy() };
+        let new_kernel = UpdatesState { newest_kernel: Some("6.12.41+deb13-amd64".into()), ..healthy() };
+        for (s, key) in [(old, "old-code-running"), (new_kernel, "reboot-needed")] {
+            assert_eq!(find(&review(&s), key).fix.as_deref(), Some("sudo reboot"));
+            let half = UpdatesState { audit: strings(&["linux-image-6.12.41+deb13-amd64"]), ..s.clone() };
+            let busy = UpdatesState { holder: Some(Holder { pid: 7, installing: true, ..Default::default() }), ..s };
+            for s in [half, busy] {
+                let f = review(&s);
+                let f = find(&f, key);
+                assert!(f.fix.is_none() && f.details.iter().any(|d| d.contains("may not start")), "{:?}", f);
+            }
+        }
+        // restarting one service is fine
+        let s = UpdatesState { stale: old_code(&["nginx"]), dpkg_interrupted: true, ..healthy() };
+        assert_eq!(find(&review(&s), "old-code-running").fix.as_deref(), Some("sudo systemctl restart nginx"));
     }
 
     #[test]
-    fn test_render_show_release_row() {
+    fn test_what_was_agreed_to_is_what_is_installed() {
+        let up = |name: &str, new: &str| Upgrade { name: name.into(), old: "1".into(), new: new.into(), ..Default::default() };
+        let shown = Pending { upgrades: vec![up("openssl", "2"), Upgrade { security: true, ..up("curl", "3") }], ..Default::default() };
+        // the order, and what only the preview adds, mean nothing
+        assert!(same_upgrades(&shown, &Pending { upgrades: vec![up("curl", "3"), up("openssl", "2")], ..Default::default() }));
+        let with_docker = Pending { upgrades: [shown.upgrades.clone(), vec![up("docker-ce", "9")]].concat(), ..Default::default() };
+        assert!(!same_upgrades(&shown, &with_docker), "the lists were refreshed while the question was open");
+        assert!(!same_upgrades(&shown, &Pending { upgrades: vec![up("curl", "4"), up("openssl", "2")], ..Default::default() }));
+        assert!(!same_upgrades(&shown, &Pending::default()), "unattended-upgrades was faster");
+        assert!(!same_upgrades(&shown, &Pending { error: Some("Unmet dependencies.".into()), ..shown.clone() }));
+    }
+
+    #[test]
+    fn test_nothing_pending_is_not_up_to_date() {
+        // the metapackage went along with a purged kernel: apt has nothing to offer, for ever
+        let mut s = healthy();
+        s.withheld.kernel =
+            Some(withheld::LoneKernel { package: "linux-image-6.12.38+deb13-amd64".into(), follower: Some("linux-image-amd64".into()) });
+        let f = review(&s);
+        assert_eq!(find(&f, "kernel-without-updates").fix.as_deref(), Some("sudo apt install linux-image-amd64"));
+        assert!(!f.iter().any(|x| x.message.starts_with("all packages up to date")), "{:?}", f);
+        assert_eq!(s.doubts(), ["the kernel gets no updates (linux-image-amd64 is not installed)"]);
+        // a release upgrade switched Docker's source off
+        let mut s = healthy();
+        s.withheld.sourceless = vec![("docker-ce".into(), "5:27.5.1-1".into()), ("vendor-agent".into(), "2.0".into())];
+        let f = review(&s);
+        assert!(find(&f, "no-source:docker-ce").details[0].contains("Enabled: no"), "{:?}", f);
+        assert!(
+            f.iter().any(|x| x.message == "all packages up to date, except for what is named below (package lists from today)"),
+            "{:?}",
+            f
+        );
+    }
+
+    #[test]
+    fn test_what_update_could_not_repair() {
+        let nowhere = |_: &str| None;
+        let there = |key: &str| key.ends_with("::Automatic-Reboot").then(|| "/etc/apt/apt.conf.d/99local".to_string());
+        assert_eq!(still_wrong(&healthy(), false, &nowhere), None);
+        let text = still_wrong(&healthy(), true, &nowhere).unwrap();
+        assert!(text.contains("a file in /etc/apt/apt.conf.d that is read later overrides"), "{}", text);
+        let text = still_wrong(&healthy(), true, &there).unwrap();
+        assert!(
+            text.contains("another value: /etc/apt/apt.conf.d/99local sets it too, and is read after /etc/apt/apt.conf.d/52sq"),
+            "{}",
+            text
+        );
+        let mut s = healthy();
+        s.auto = healthy_auto(&DEBIAN_DUMP.replace("Unattended-Upgrade \"1\"", "Unattended-Upgrade \"0\""));
+        assert!(still_wrong(&s, false, &nowhere).unwrap().contains("APT::Periodic::Unattended-Upgrade still switches it off"));
+        s.auto = healthy_auto(&DEBIAN_DUMP.replace("Unattended-Upgrade \"1\"", "Unattended-Upgrade \"30\""));
+        let text = still_wrong(&s, false, &nowhere).unwrap();
+        assert!(text.starts_with("APT::Periodic::Unattended-Upgrade still lets it run only every 30 days: a file in"), "{}", text);
+        s.auto.installed = false;
+        assert!(still_wrong(&s, false, &nowhere).unwrap().contains("still not installed"));
+    }
+
+    #[test]
+    fn test_upgrade_command_waits_for_the_lock() {
+        // plain `sudo apt-get upgrade` fails at once while unattended-upgrades is at work
+        let mut p = Pending::default();
+        p.upgrades.push(up("libc6", "2.41-12", "2.41-12+deb13u1", "Debian-Security:13/stable-security"));
+        let cmd = upgrade_cmd(&p, false);
+        assert!(cmd.ends_with("apt-get -o DPkg::Lock::Timeout=120 upgrade --with-new-pkgs -y"), "{}", cmd);
+        let yes = upgrade_cmd(&p, true);
+        assert!(yes.contains("env DEBIAN_FRONTEND=noninteractive") && yes.contains("--force-confold") && yes.contains("Lock::Timeout=120"));
+        assert!(!cmd.contains("--fix-missing") && !yes.contains("--fix-missing"), "a mirror in the middle of an update: all or nothing");
+        // F9: a vendor that does not deliver its package stopped the security fix of libc6 as well
+        p.upgrades.push(up("docker-ce", "5:28.0.0-1", "5:28.0.4-1", "Docker:trixie"));
+        assert!(
+            upgrade_cmd(&p, false).ends_with(" --fix-missing upgrade --with-new-pkgs -y")
+                && upgrade_cmd(&p, true).contains("--fix-missing")
+        );
+    }
+
+    #[test]
+    fn test_render_show() {
         let out = plain(&render_show(&healthy()));
         assert!(out.contains("release           Debian 13.8 (trixie) · security updates until 2028-08-09"), "{}", out);
-        let mut s = healthy();
-        s.os = debian("12");
-        s.point = "12.15".into();
+        assert!(out.contains("unattended-upgr.  on, last run today") && out.contains("apt-daily, apt-daily-upgrade enabled"), "{}", out);
+        let mut s = bookworm();
         s.pending = parse_simulation(SIM);
         let out = plain(&render_show(&s));
         assert!(out.contains("release           Debian 12.15 (bookworm) · LTS until 2028-06-30 · Debian 13 is out"), "{}", out);
         assert!(out.contains("versions & what it does: sq linux updates upgrade --dry-run"), "{}", out);
+        // Docker's repository is not in unattended-upgrades' patterns
+        let mut s = healthy();
+        s.sources = parse_policy_sources(POLICY);
+        assert!(plain(&render_show(&s)).contains("manual only       Docker (download.docker.com)"));
+        assert!(review(&s).iter().any(|x| x.level == Level::Info && x.message.starts_with("not updated automatically")));
     }
 }

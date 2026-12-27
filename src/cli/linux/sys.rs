@@ -8,18 +8,25 @@
  */
 
 //! Shared host helpers for `sq linux` topics: OS detection, binary lookup (incl. sbin), sudo execution,
-//! read-only root access for show/review, root-owned file writes & backups, the lockout-safe auto-revert
-//! timer, interactive prompts with hints, action flag parsing, value validation, and review findings.
+//! read-only root access for show/review, root-owned file writes, interactive prompts with hints, action flag
+//! parsing, and value validation. Findings live in `finding.rs`, the auto-revert in `revert.rs`, the root shell in
+//! `root_shell.rs`; what topics need of them is re-exported here, so a topic needs one import.
 
+#[cfg(test)]
+pub use super::finding::worst_level;
+pub use super::finding::{Finding, Level, REVIEW_FLAGS, fail, finish_topic_review, info, ok, render_findings, unchecked, warn};
+pub use super::revert::{FileBackup, Guard, REVERT_SECS, Undo, begin_guarded_update, listening_check, require_revert_tools};
+pub use super::root_shell::stop as stop_root_shell;
+
+use super::history;
+use super::root_shell::{self, Answer, Reading};
 use crate::{color, util};
 use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------------------------------------------------
 // OS detection
@@ -265,11 +272,6 @@ pub fn unit_enabled(unit: &str) -> bool {
     !util::exec(&format!("systemctl is-enabled --quiet {} 2>/dev/null", util::shell_single_quote(unit)), false, false).0
 }
 
-pub fn pkg_installed(pkg: &str) -> bool {
-    let (is_err, out) = util::exec(&format!("dpkg-query -W -f='${{Status}}' {} 2>/dev/null", util::shell_single_quote(pkg)), false, false);
-    !is_err && out.contains("install ok installed")
-}
-
 pub fn apt_install_cmd(pkgs: &[&str]) -> String {
     sudo(&format!("env DEBIAN_FRONTEND=noninteractive apt-get install -y {}", pkgs.join(" ")))
 }
@@ -277,6 +279,8 @@ pub fn apt_install_cmd(pkgs: &[&str]) -> String {
 /// Install packages (showing apt's output); refreshes the package lists once if the first attempt fails.
 pub fn apt_install(pkgs: &[&str]) -> bool {
     let cmd = apt_install_cmd(pkgs);
+    let names: Vec<&str> = pkgs.iter().copied().filter(|p| !p.starts_with('-')).collect();
+    history::stays(format!("installed packages stay ({})", names.join(", ")));
     if run_shown(&cmd) {
         return true;
     }
@@ -325,7 +329,7 @@ pub fn parse_passwd(content: &str) -> Vec<PasswdEntry> {
 }
 
 pub fn read_passwd() -> Vec<PasswdEntry> {
-    std::fs::read_to_string("/etc/passwd").map(|c| parse_passwd(&c)).unwrap_or_default()
+    read_text("/etc/passwd").map(|c| parse_passwd(&c)).unwrap_or_default()
 }
 
 /// `extra` accounts added to `local` when their name isn't there yet (the local file wins).
@@ -351,7 +355,7 @@ pub fn read_all_passwd() -> Vec<PasswdEntry> {
 /// One account by name: the local file first, then every other source (`getent passwd <name>`).
 pub fn passwd_entry(name: &str) -> Option<PasswdEntry> {
     read_passwd().into_iter().find(|p| p.name == name).or_else(|| {
-        let out = util::exec(&format!("getent passwd {} 2>/dev/null", util::shell_single_quote(name)), false, false).1;
+        let out = util::exec(&format!("timeout 5 getent passwd {} 2>/dev/null", util::shell_single_quote(name)), false, false).1;
         parse_passwd(&out).into_iter().find(|p| p.name == name)
     })
 }
@@ -392,7 +396,16 @@ pub fn parse_group(content: &str) -> Vec<GroupEntry> {
 }
 
 pub fn read_group() -> Vec<GroupEntry> {
-    std::fs::read_to_string("/etc/group").map(|c| parse_group(&c)).unwrap_or_default()
+    read_text("/etc/group").map(|c| parse_group(&c)).unwrap_or_default()
+}
+
+/// Groups that `/etc/group` does not have but another source does: a directory's.
+pub fn groups_of_other_sources(names: &[&str]) -> Vec<GroupEntry> {
+    if names.is_empty() || !command_exists("getent") {
+        return Vec::new();
+    }
+    let names: Vec<String> = names.iter().map(|n| util::shell_single_quote(n)).collect();
+    parse_group(&util::exec(&format!("timeout 5 getent group -- {} 2>/dev/null", names.join(" ")), false, false).1)
 }
 
 /// Every member of the named group (supplementary + primary); empty when the group doesn't exist.
@@ -410,10 +423,20 @@ pub fn loginuid_user(raw: &str, passwd: &[PasswdEntry]) -> Option<String> {
     passwd.iter().find(|p| p.uid == uid).map(|p| p.name.clone())
 }
 
+static LOGIN_USER: OnceLock<String> = OnceLock::new();
+
+/// Say whose account the checks are about, where nobody is logged in (`sq linux watch run`, started by a timer).
+pub fn set_login_user(name: &str) {
+    let _ = LOGIN_USER.set(name.to_string());
+}
+
 /// The account this session logged in as. The kernel's login uid is set once at login (pam_loginuid) and survives
 /// `su` and `sudo`: after `su -` or `sudo su -` it still names the account SSH logs in as, while `SUDO_USER` is gone
 /// and `USER` says root. Without it: `SUDO_USER` when run via sudo, otherwise the current user.
 pub fn login_user() -> String {
+    if let Some(user) = LOGIN_USER.get() {
+        return user.clone();
+    }
     if let Some(u) = loginuid_user(&std::fs::read_to_string("/proc/self/loginuid").unwrap_or_default(), &read_passwd()) {
         return u;
     }
@@ -440,15 +463,17 @@ pub fn ssh_session_endpoint() -> Option<(String, u16)> {
     Some((parts[2].to_string(), parts[3].parse().ok()?))
 }
 
-/// The `ssh` command to test a fresh login with, e.g. `ssh -p 2222 andy@203.0.113.10`. An IPv6 address goes in as it
-/// is: ssh reads `user@[2001:db8::1]` as a host name with brackets and fails to resolve it.
+/// The `ssh` command to test a fresh login with, e.g. `ssh -S none -p 2222 andy@203.0.113.10`. `-S none` switches
+/// connection sharing off: with `ControlMaster auto` in the user's ssh config, a plain `ssh` reuses the session that is
+/// already open and "works" while nobody can log in anymore. An IPv6 address goes in as it is: ssh reads
+/// `user@[2001:db8::1]` as a host name with brackets and fails to resolve it.
 pub fn ssh_test_command(port: u16) -> String {
     ssh_test_command_for(port, &login_user(), ssh_session_endpoint().map(|(ip, _)| ip).as_deref())
 }
 
 pub fn ssh_test_command_for(port: u16, user: &str, server_ip: Option<&str>) -> String {
     let port_arg = if port == 22 { String::new() } else { format!("-p {} ", port) };
-    format!("ssh {}{}@{}", port_arg, user, server_ip.unwrap_or("<server>"))
+    format!("ssh -S none {}{}@{}", port_arg, user, server_ip.unwrap_or("<server>"))
 }
 
 /// An address only reachable inside the server's own network: RFC 1918, carrier NAT (100.64/10), link-local, IPv6
@@ -490,12 +515,32 @@ pub fn is_root() -> bool {
     }
 }
 
-/// Prefix `cmd` with `sudo ` unless already running as root.
-pub fn sudo(cmd: &str) -> String {
-    if is_root() { cmd.to_string() } else { format!("sudo {}", cmd) }
+/// Whoever types the commands sq shows is root. `sq linux watch` runs as root itself, but the commands in its messages
+/// are for the account it was set up for.
+pub fn typed_by_root() -> bool {
+    is_root() && LOGIN_USER.get().is_none_or(|u| u == "root")
 }
 
-/// Ask for the sudo password once up front (`sudo -v`) so later commands run without prompting mid-output.
+/// Prefix `cmd` with `sudo ` unless root types it.
+pub fn sudo(cmd: &str) -> String {
+    if typed_by_root() { cmd.to_string() } else { format!("sudo {}", cmd) }
+}
+
+/// The command that runs `script` as root from here.
+fn root_script_cmd(script: &str) -> String {
+    let cmd = format!("sh -c {}", util::shell_single_quote(script));
+    if is_root() { cmd } else { format!("sudo {}", cmd) }
+}
+
+/// `sudo sq linux ssh update --port 2222`: this very command, as root.
+fn this_as_root(args: &[String]) -> String {
+    let words: Vec<String> = ["sudo", "sq"].iter().map(|w| w.to_string()).chain(args.iter().map(|a| util::shell_word(a))).collect();
+    words.join(" ")
+}
+
+/// Make sure later `sudo` commands run without a password prompt in the middle of the output. Tried without a password
+/// first: the default user of a cloud image has no password at all, only a NOPASSWD rule, and `sudo -v` asks for one
+/// that does not exist.
 pub fn sudo_validate() -> bool {
     if is_root() {
         return true;
@@ -504,11 +549,28 @@ pub fn sudo_validate() -> bool {
         eprintln!("{} sudo is not installed; run this command as root.", color::bold_red("error:"));
         return false;
     }
+    if sudo_ready() {
+        return true;
+    }
     let (is_err, _) = util::exec("sudo -v", false, true);
     if is_err {
         eprintln!("{} sudo authentication failed.", color::bold_red("error:"));
+        return false;
     }
-    !is_err
+    // (an account that may run some commands only is refused by sudo itself)
+    if !sudo_ready() && util::exec("sudo -n -v 2>/dev/null", false, false).0 {
+        // half of a change, or one whose result can't be checked, would be worse than none
+        eprintln!(
+            "{} sudo asks for the password again for every single command here (timestamp_timeout=0 in its settings?), and this takes many. \
+             Nothing was changed. Run it as root:\n  {}",
+            color::bold_red("error:"),
+            color::cyan(&this_as_root(&std::env::args().skip(1).collect::<Vec<_>>()))
+        );
+        return false;
+    }
+    // whoever pressed Ctrl-C at the first question for the password has given it now: from here on root reads
+    NO_SUDO.store(false, Ordering::Relaxed);
+    true
 }
 
 static NO_SUDO: AtomicBool = AtomicBool::new(false);
@@ -532,34 +594,84 @@ pub fn prepare_root_reads(no_sudo: bool) {
         NO_SUDO.store(true, Ordering::Relaxed);
         return;
     }
-    if sudo_ready() || !stdin_is_terminal() {
+    if root_shell::start() {
+        return;
+    }
+    if !stdin_is_terminal() {
+        // nobody to ask: without this, every later read would try sudo again and leave a refusal in the log
+        NO_SUDO.store(!sudo_ready(), Ordering::Relaxed);
         return;
     }
     eprintln!("{}", color::gray("some checks need root: sudo asks for your password once (skip them with --no-sudo)"));
-    let (is_err, _) = util::exec("sudo -v", false, true);
-    if is_err {
+    if !root_shell::start_asking() {
         eprintln!("{}", color::yellow("⚠ sudo failed: root-only checks are skipped"));
         NO_SUDO.store(true, Ordering::Relaxed);
     }
 }
 
 pub fn root_reads_available() -> bool {
-    is_root() || (!NO_SUDO.load(Ordering::Relaxed) && sudo_ready())
+    is_root() || (!NO_SUDO.load(Ordering::Relaxed) && (root_shell::available() || sudo_ready()))
 }
 
-/// Run a read-only command with root privileges only if that needs no password (`sudo -n`); `None` otherwise.
-pub fn exec_root_noninteractive(cmd: &str) -> Option<String> {
-    if !is_root() && NO_SUDO.load(Ordering::Relaxed) {
+/// Run a read-only command as root when that needs no password; `None` without sudo. For whoever has to know why there is
+/// no output: `Answer::GaveUp` is also what a command gives that ended its own `timeout` (exit code 124).
+pub fn read_as_root(cmd: &str) -> Option<Answer> {
+    reading_as_root(Reading::new(cmd))
+}
+
+fn reading_as_root(reading: Reading) -> Option<Answer> {
+    if is_root() {
+        return Some(root_shell::run_directly("", reading).0);
+    }
+    if NO_SUDO.load(Ordering::Relaxed) {
         return None;
     }
-    let full = if is_root() { cmd.to_string() } else { format!("sudo -n {} {}", SUDO_READ_TAG, cmd) };
-    let (is_err, out) = util::exec(&format!("{} 2>/dev/null", full), false, false);
-    if is_err { None } else { Some(out) }
+    root_shell::run(reading).or_else(|| Some(root_shell::run_directly(&format!("sudo -n {} ", SUDO_READ_TAG), reading).0))
+}
+
+/// Run a read-only command with root privileges only if that needs no password; `None` when it can't or the command
+/// fails.
+pub fn exec_root_noninteractive(cmd: &str) -> Option<String> {
+    match read_as_root(cmd)? {
+        Answer::Done(out) => Some(out),
+        Answer::Failed | Answer::GaveUp => None,
+    }
+}
+
+/// Run a read-only command as root when that needs no password and works, else as this user: the output, and whether it
+/// is root's.
+fn read_as_anyone(reading: Reading) -> (String, bool) {
+    if !is_root() {
+        match reading_as_root(reading) {
+            Some(Answer::Done(out)) => return (out, true),
+            Some(Answer::GaveUp) => return (String::new(), true),
+            Some(Answer::Failed) | None => {}
+        }
+    }
+    (root_shell::run_directly("", reading).1, is_root())
+}
+
+/// The same when it doesn't matter who read it.
+pub fn exec_root_or_user(cmd: &str) -> String {
+    read_as_anyone(Reading::new(cmd)).0
+}
+
+/// Run a read-only script as root when that needs no password, else as this user: `(output, it ran as root)`. What it
+/// read before the time limit or an unreadable file still counts. Neither the script nor its arguments are on a command
+/// line, where every account could read them.
+pub fn read_script(script: &str, args: &[String], seconds: u32) -> (String, bool) {
+    let args: Vec<String> = args.iter().map(|a| util::shell_single_quote(a)).collect();
+    read_as_anyone(Reading { cmd: &format!("set -- {}\n{}", args.join(" "), script), seconds, partly: true })
+}
+
+/// Read a text file. Bytes that are no UTF-8 (an old comment in Latin-1) don't make the rest unreadable.
+pub fn read_text(path: impl AsRef<Path>) -> io::Result<String> {
+    std::fs::read(path).map(util::text)
 }
 
 /// Read a file directly, or via `sudo -n cat` when it is root-only (e.g. 0600 / 0640 config files).
 pub fn read_file_maybe_root(path: &str) -> Option<String> {
-    match std::fs::read_to_string(path) {
+    match read_text(path) {
         Ok(c) => Some(c),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             exec_root_noninteractive(&format!("cat {}", util::shell_single_quote(path)))
@@ -570,23 +682,32 @@ pub fn read_file_maybe_root(path: &str) -> Option<String> {
 
 /// Read the journal: `journalctl -q --no-pager <args>` as root when sudo needs no password, otherwise as the user.
 /// Returns `(output, complete)`; a user only sees every entry as a member of `adm` or `systemd-journal`.
-/// `None` without journalctl or when the journal can't be read at all. Use `-t`/`-u` filters, not `-g`:
-/// `--grep` exits 1 when nothing matches.
+/// `None` without journalctl, when the journal can't be read at all, or when that took too long. Use `-t`/`-u` filters,
+/// not `-g`: `--grep` exits 1 when nothing matches.
 pub fn read_journal(args: &str) -> Option<(String, bool)> {
     if !command_exists("journalctl") {
         return None;
     }
     let cmd = format!("journalctl -q --no-pager {}", args);
-    if let Some(out) = exec_root_noninteractive(&cmd) {
-        return Some((out, true));
+    match read_as_root(&cmd) {
+        Some(Answer::Done(out)) => return Some((out, true)),
+        // for a user who sees less of it, it takes as long again
+        Some(Answer::GaveUp) => return None,
+        Some(Answer::Failed) | None => {}
     }
-    let (is_err, out) = util::exec(&format!("{} 2>/dev/null", cmd), false, false);
-    if is_err {
-        return None;
+    match root_shell::run_directly("", Reading::new(&cmd)).0 {
+        Answer::Done(out) => Some((out, is_root() || in_log_group())),
+        Answer::Failed | Answer::GaveUp => None,
     }
-    let groups = util::exec("id -Gn 2>/dev/null", false, false).1;
-    let complete = groups.split_whitespace().any(|g| g == "adm" || g == "systemd-journal");
-    Some((out, complete))
+}
+
+fn in_log_group() -> bool {
+    util::exec("id -Gn 2>/dev/null", false, false).1.split_whitespace().any(|g| g == "adm" || g == "systemd-journal")
+}
+
+/// This user sees the whole system log: root, or a member of `adm` / `systemd-journal`.
+pub fn log_readable() -> bool {
+    root_reads_available() || in_log_group()
 }
 
 /// Split a `journalctl -o short-iso` line (`2026-12-13T09:58:01+0000 host sshd[42]: message`) into
@@ -609,450 +730,83 @@ pub fn exec_capture(cmd: &str) -> (bool, String) {
     util::exec(cmd, false, false)
 }
 
-/// Print `$ cmd` and run it with the terminal attached; returns success.
+/// Run a shell script as root and capture what it says: `(is_err, output)`. Requires a prior `sudo_validate`.
+pub fn root_sh(script: &str) -> (bool, String) {
+    util::exec(&root_script_cmd(script), false, false)
+}
+
+/// Print `$ cmd` and run it with the terminal attached; returns success. Ctrl-C goes to the command, and sq waits until
+/// it has ended: apt finishes the step it is in, and leaving before that would show a prompt while dpkg still works.
+/// An interrupted command counts as failed, so nothing that depends on it runs.
 pub fn run_shown(cmd: &str) -> bool {
     println!("{}", color::gray(&format!("$ {}", cmd)));
-    !util::exec(cmd, false, true).0
+    history::step(cmd);
+    let (is_err, interrupted) = util::exec_attached(cmd);
+    history::step_done(!is_err && !interrupted);
+    if interrupted {
+        eprintln!("{} interrupted with Ctrl-C", color::yellow("⚠"));
+    }
+    !is_err && !interrupted
 }
 
 /// Shell script (run as root, content on stdin) that writes `path` with `mode`, creating its parent directory.
 /// The content goes into a temporary file next to the target, then one rename puts it in place: a full disk or a
 /// dropped session leaves the old file as it was, never an empty or half-written one (`tee` truncates first).
 /// A symlinked target is written through the link. `umask 022` keeps a directory this creates readable whatever
-/// the admin's own umask is (sudo keeps a stricter one).
-pub fn root_write_script(path: &str, mode: &str) -> String {
+/// the admin's own umask is (sudo keeps a stricter one). `Perm::New` is for a new file only: one that exists keeps its
+/// owner and its permissions, so a file the admin made private stays private.
+pub fn root_write_script(path: &str, perm: Perm) -> String {
     let dir = Path::new(path).parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "/".to_string());
+    let set_mode = match perm {
+        Perm::New(mode) => format!(
+            "if [ -e \"$f\" ]; then chown --reference=\"$f\" \"$t\" && chmod --reference=\"$f\" \"$t\"; else chmod {} \"$t\"; fi",
+            mode
+        ),
+        Perm::Always(mode) => format!("chmod {} \"$t\"", mode),
+    };
     format!(
         "umask 022; mkdir -p {d} || exit 1; f=$(readlink -f {p} 2>/dev/null); [ -n \"$f\" ] || f={p}; \
-         t=$(mktemp \"${{f%/*}}/.sq-write.XXXXXX\") || exit 1; \
-         if cat > \"$t\" && chmod {m} \"$t\" && mv -f \"$t\" \"$f\"; then exit 0; fi; rm -f \"$t\"; exit 1",
+         if [ -d \"$f\" ]; then echo \"$f is a directory\"; exit 1; fi; \
+         t=$(mktemp \"${{f%/*}}/.sq-write.XXXXXX\") || exit 1; mode() {{ {set_mode}; }}; \
+         if cat > \"$t\" && mode && mv -f \"$t\" \"$f\"; then exit 0; fi; rm -f \"$t\"; exit 1",
         d = util::shell_single_quote(&dir),
         p = util::shell_single_quote(path),
-        m = mode
     )
 }
 
-/// Write `content` to a root-owned file with `mode`, creating its parent directory. Requires a prior `sudo_validate`.
-pub fn write_root_file_mode(path: &str, content: &str, mode: &str) -> Result<(), String> {
-    let cmd = sudo(&format!("sh -c {}", util::shell_single_quote(&root_write_script(path, mode))));
-    let (is_err, out) = util::exec_stdin(&cmd, content, false, false);
+/// The permissions of a file sq writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Perm {
+    /// For a new file; one that exists keeps its own.
+    New(&'static str),
+    /// Whatever the file had before: for files with secrets and for scripts.
+    Always(&'static str),
+}
+
+/// Write `content` to a root-owned file, creating its parent directory; `sq linux history` keeps what was there before.
+/// Requires a prior `sudo_validate`.
+pub fn write_root_file_perm(path: &str, content: &str, perm: Perm) -> Result<(), String> {
+    match perm {
+        Perm::Always(_) => history::before_private_change(path),
+        Perm::New(_) => history::before_change(&[path]),
+    }
+    write_as_root(path, content, perm)
+}
+
+/// The same for sq's own files, which are no change of this server.
+pub fn write_as_root(path: &str, content: &str, perm: Perm) -> Result<(), String> {
+    let (is_err, out) = util::exec_stdin(&root_script_cmd(&root_write_script(path, perm)), content, false, false);
     if is_err { Err(format!("failed to write {}: {}", path, out.trim())) } else { Ok(()) }
 }
 
-/// Write `content` to a root-owned file (mode 0644). Requires a prior `sudo_validate`.
+/// Write a file sq keeps for itself (0600).
+pub fn write_state_file(path: &str, content: &str) -> Result<(), String> {
+    write_as_root(path, content, Perm::Always("0600"))
+}
+
+/// Write `content` to a root-owned file (a new one gets mode 0644). Requires a prior `sudo_validate`.
 pub fn write_root_file(path: &str, content: &str) -> Result<(), String> {
-    write_root_file_mode(path, content, "0644")
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Backups & auto-revert (lockout safety for ssh / firewall)
-// ---------------------------------------------------------------------------------------------------------------------
-
-pub const REVERT_DIR: &str = "/var/lib/sq/revert";
-/// How long the user has to confirm a fresh SSH login before sq reverts the change.
-pub const REVERT_SECS: u64 = 120;
-/// The systemd timer fires a little later than the prompt times out, so sq reverts first when it can.
-const REVERT_GRACE_SECS: u64 = 15;
-
-/// Copies of files taken before a change, so a shell script can put them back (or delete files that did not exist).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileBackup {
-    pub dir: String,
-    pub files: Vec<String>,
-}
-
-fn backup_name(file: &str) -> String {
-    file.trim_start_matches('/').replace('/', "__")
-}
-
-impl FileBackup {
-    pub fn new(topic: &str, files: &[&str]) -> Self {
-        Self { dir: format!("{}/{}", REVERT_DIR, topic), files: files.iter().map(|f| f.to_string()).collect() }
-    }
-
-    fn backup_path(&self, file: &str) -> String {
-        format!("{}/{}", self.dir, backup_name(file))
-    }
-
-    /// Shell script that takes the backup (replacing an older one).
-    pub fn take_script(&self) -> String {
-        let q = util::shell_single_quote;
-        let mut parts = vec![format!("rm -rf {d} && mkdir -p {d} && chmod 0700 {d}", d = q(&self.dir))];
-        for f in &self.files {
-            parts.push(format!("if [ -e {f} ]; then cp -a {f} {b}; fi", f = q(f), b = q(&self.backup_path(f))));
-        }
-        parts.join(" && ")
-    }
-
-    /// Shell script that restores every file: copies the backup back, or removes files that did not exist before.
-    pub fn restore_script(&self) -> String {
-        let q = util::shell_single_quote;
-        self.files
-            .iter()
-            .map(|f| format!("if [ -e {b} ]; then cp -a {b} {f}; else rm -f {f}; fi", f = q(f), b = q(&self.backup_path(f))))
-            .collect::<Vec<_>>()
-            .join("; ")
-    }
-
-    pub fn take(&self) -> Result<(), String> {
-        let (is_err, out) = util::exec(&sudo(&format!("sh -c {}", util::shell_single_quote(&self.take_script()))), false, false);
-        if is_err { Err(format!("failed to back up {}: {}", self.files.join(", "), out.trim())) } else { Ok(()) }
-    }
-
-    pub fn restore(&self) -> bool {
-        !util::exec(&sudo(&format!("sh -c {}", util::shell_single_quote(&self.restore_script()))), false, false).0
-    }
-}
-
-/// A pending revert scheduled with `systemd-run --on-calendar`, so it still runs if this SSH session drops.
-/// The script is stored as `/var/lib/sq/revert/<name>/revert.sh` (systemd would have to re-escape an inline
-/// `sh -c` script, which breaks on `daemon-reload`).
-pub struct RevertTimer {
-    unit: String,
-    script_path: String,
-    /// Keep-or-revert lock: `mkdir` is atomic, so whoever creates this directory first decides. The revert script
-    /// exits without touching anything when sq created it ("keep"), and sq knows the revert ran when the script did.
-    decided: String,
-    /// Epoch seconds at which the timer fires.
-    deadline: u64,
-}
-
-/// The revert script: claims the keep-or-revert decision (`mkdir` is atomic), then restores. `revert.sh force`
-/// (sq's own revert) restores even when the timer got there first, e.g. while a slow apply was still running.
-pub fn revert_script_content(name: &str, decided: &str, script: &str) -> String {
-    format!(
-        "#!/bin/sh\n# written by sq: undoes the last `sq linux {}` change unless you confirmed it\n\
-         # sq (keep) and this script (revert) both try to create the directory below: only the first one succeeds\n\
-         # (if mkdir fails for another reason, e.g. a full disk, the revert still runs)\n\
-         if [ \"$1\" = force ]; then mkdir -p {d} 2>/dev/null; \
-         else mkdir {d} 2>/dev/null || {{ [ -d {d} ] && {{ echo 'sq: this change was already kept or reverted: nothing to do' >&2; exit 0; }}; }}; fi\n{s}\n",
-        name,
-        d = util::shell_single_quote(decided),
-        s = script
-    )
-}
-
-pub fn epoch_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-/// Active `sq-revert-*` units (a timer still waiting, or a revert running) left by an earlier run of any topic:
-/// the ssh revert restores ufw's files too, so an ssh and a firewall revert can undo each other's changes.
-pub fn pending_reverts() -> Vec<(String, String)> {
-    let (_, out) = util::exec("systemctl list-units --all --no-legend --plain 'sq-revert-*' 2>/dev/null", false, false);
-    parse_pending_units(&out)
-}
-
-/// `systemctl list-units --plain` lines (`unit load active sub description…`) → active units with their sub-state:
-/// a timer is still waiting (`waiting`) or has fired (`running`, while its revert service runs).
-fn parse_pending_units(out: &str) -> Vec<(String, String)> {
-    out.lines()
-        .filter_map(|l| {
-            let cols: Vec<&str> = l.split_whitespace().collect();
-            (cols.len() >= 4 && matches!(cols[2], "active" | "activating" | "reloading"))
-                .then(|| (cols[0].to_string(), cols[3].to_string()))
-        })
-        .collect()
-}
-
-/// Start of an ssh / firewall update on a real host (not --dry-run), before reading any state:
-/// the update lock (a second terminal is told another update runs, and this run plans from current state), then
-/// no earlier auto-revert may be waiting (it would undo what this run changes).
-pub fn begin_guarded_update() -> Option<UpdateLock> {
-    let lock = take_update_lock();
-    refuse_if_revert_pending();
-    lock
-}
-
-/// Before the first change (after "already up to date" and the plan): the keep-or-revert prompt needs a terminal and
-/// systemd-run, unless --no-revert.
-pub fn require_revert_tools(no_revert: bool) {
-    if no_revert {
-        return;
-    }
-    if !stdin_is_terminal() {
-        eprintln!("{} the keep-or-revert confirmation needs a terminal: add --no-revert to apply without it", color::bold_red("error:"));
-        std::process::exit(1);
-    }
-    if !command_exists("systemd-run") {
-        eprintln!("{} systemd-run not found: the auto-revert timer needs systemd", color::bold_red("error:"));
-        eprintln!("  add {} to apply without the safety timer", color::yellow("--no-revert"));
-        std::process::exit(1);
-    }
-}
-
-/// Held while an ssh / firewall update runs; the kernel releases it when sq exits (or dies).
-pub struct UpdateLock {
-    _file: std::fs::File,
-}
-
-/// Only one `sq linux ssh|firewall update` at a time: two terminals would back up and revert over each other.
-/// `None` (with a warning) when no lock file can be opened; the pending-revert check still runs.
-pub fn take_update_lock() -> Option<UpdateLock> {
-    use std::fs::OpenOptions;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    use std::os::unix::io::AsRawFd;
-    let path = if Path::new("/run/lock").is_dir() { "/run/lock/sq-linux-update.lock" } else { "/tmp/sq-linux-update.lock" };
-    // created by whoever runs first (root or a sudo user) as 0644 whatever the umask; others only need to read it
-    let file = match OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o644).open(path) {
-        Ok(f) => {
-            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o644));
-            f
-        }
-        Err(_) => match OpenOptions::new().read(true).open(path) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("{}", color::yellow(&format!("⚠ could not open the update lock {} ({}): continuing without it", path, e)));
-                return None;
-            }
-        },
-    };
-    // SAFETY: flock on a file descriptor we own; LOCK_NB never blocks.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        eprintln!("{} another `sq linux ssh/firewall update` is running on this server: finish it first", color::bold_red("refused:"));
-        std::process::exit(1);
-    }
-    Some(UpdateLock { _file: file })
-}
-
-/// Exit when an earlier ssh / firewall update is still waiting to auto-revert (or reverting): it would undo what this
-/// run changes, or a rerun would print "already up to date" seconds before the old change is rolled back.
-pub fn refuse_if_revert_pending() {
-    // `sq-revert-<topic>-<pid>.timer` → topic
-    let topic = |unit: &str| {
-        unit.trim_start_matches("sq-revert-")
-            .rsplit_once('-')
-            .map(|(t, _)| t.split('.').next().unwrap_or(t).to_string())
-            .unwrap_or_default()
-    };
-    let pending = pending_reverts();
-    if !pending.is_empty() {
-        match pending.iter().find(|(u, sub)| u.ends_with(".timer") && sub == "waiting").map(|(u, _)| u) {
-            Some(timer) => {
-                eprintln!(
-                    "{} an earlier `sq linux {} update` is still waiting to auto-revert ({})",
-                    color::bold_red("refused:"),
-                    topic(timer),
-                    timer
-                );
-                eprintln!(
-                    "  wait up to {}s for it to fire (it restores the previous configuration unless that change was confirmed),",
-                    REVERT_SECS + REVERT_GRACE_SECS
-                );
-                eprintln!("  or keep that change now with:");
-                eprintln!("    {}", color::yellow(&sudo(&format!("systemctl stop {}", timer))));
-            }
-            None => eprintln!(
-                "{} an earlier `sq linux {} update` is being reverted right now ({}): wait a few seconds and run again",
-                color::bold_red("refused:"),
-                topic(&pending[0].0),
-                pending[0].0
-            ),
-        }
-        std::process::exit(1);
-    }
-}
-
-impl RevertTimer {
-    pub fn schedule(name: &str, script: &str) -> Result<Self, String> {
-        if !command_exists("systemd-run") {
-            return Err("systemd-run not found".to_string());
-        }
-        let script_path = format!("{}/{}/revert.sh", REVERT_DIR, name);
-        let decided = format!("{}/{}/decided", REVERT_DIR, name);
-        write_root_file_mode(&script_path, &revert_script_content(name, &decided, script), "0700")?;
-        if util::exec(&sudo(&format!("rm -rf {}", util::shell_single_quote(&decided))), false, false).0 {
-            return Err(format!("could not reset {}", decided));
-        }
-        let unit = format!("sq-revert-{}-{}", name, std::process::id());
-        // An absolute time (not --on-active): a monotonic timer restarts its countdown on every
-        // `systemctl daemon-reload` (e.g. a package install), which could postpone the revert indefinitely.
-        let deadline = epoch_now() + REVERT_SECS + REVERT_GRACE_SECS;
-        let at = format_utc_calendar(deadline);
-        let cmd = sudo(&format!(
-            "systemd-run --quiet --collect --unit={} --on-calendar={} --timer-property=AccuracySec=1s /bin/sh {}",
-            unit,
-            util::shell_single_quote(&at),
-            script_path
-        ));
-        let (is_err, out) = util::exec(&cmd, false, false);
-        if is_err { Err(out.trim().to_string()) } else { Ok(Self { unit, script_path, decided, deadline }) }
-    }
-
-    /// `false` when the timer could not be stopped (e.g. sudo failed): it is still armed.
-    fn stop(&self) -> bool {
-        !util::exec(&sudo(&format!("systemctl stop {}.timer", self.unit)), false, false).0
-    }
-
-    /// Seconds left to answer, keeping the grace period so sq reverts itself before the timer does.
-    fn seconds_to_answer(&self) -> u64 {
-        self.deadline.saturating_sub(epoch_now() + REVERT_GRACE_SECS)
-    }
-
-    /// Wait (up to 30s) for a revert the timer started to finish: stopping a timer doesn't stop the service it started.
-    fn wait_revert_done(&self) {
-        for _ in 0..60 {
-            let (_, out) = util::exec(&format!("systemctl is-active {}.service", self.unit), false, false);
-            if !matches!(out.trim(), "active" | "activating" | "deactivating" | "reloading") {
-                return;
-            }
-            thread::sleep(Duration::from_millis(500));
-        }
-    }
-
-    /// Keep the change. Race-free: sq and the revert script both try to create the `decided` directory and only one
-    /// can, so a timer firing at the same moment either finds it (and exits) or wins (and sq reports the revert).
-    pub fn cancel(&self) -> CancelResult {
-        let d = util::shell_single_quote(&self.decided);
-        let script = format!("mkdir {d} 2>/dev/null && echo kept || {{ [ -d {d} ] && echo reverted || echo error; }}", d = d);
-        let (_, out) = util::exec(&sudo(&format!("sh -c {}", util::shell_single_quote(&script))), false, false);
-        match out.trim() {
-            "kept" => {
-                if !self.stop() {
-                    // Harmless: when the timer fires, the script finds the decision and exits.
-                    eprintln!("{}", color::gray(&format!("note: {}.timer could not be stopped; it will fire and do nothing", self.unit)));
-                }
-                CancelResult::Cancelled
-            }
-            "reverted" => {
-                self.wait_revert_done();
-                CancelResult::AlreadyRan
-            }
-            _ => CancelResult::Failed(format!("could not cancel {}.timer (sudo failed?)", self.unit)),
-        }
-    }
-
-    /// Run the revert now (and drop the timer). When the timer got there first, let its revert finish before
-    /// restoring again: two restores at once would copy the same files and reload the service concurrently.
-    pub fn revert_now(&self) -> bool {
-        self.stop();
-        self.wait_revert_done();
-        !util::exec(&sudo(&format!("/bin/sh {} force", self.script_path)), false, false).0
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CancelResult {
-    Cancelled,
-    AlreadyRan,
-    Failed(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeepAnswer {
-    Keep,
-    Revert,
-    Timeout,
-}
-
-/// `<question> [yes/N]` with a deadline; reading happens on a thread so the prompt can time out.
-pub fn ask_keep(question: &str, timeout_secs: u64) -> KeepAnswer {
-    print!("{} [yes/N] ", question);
-    let _ = io::stdout().flush();
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut buf = String::new();
-        let res = io::stdin().read_line(&mut buf);
-        let _ = tx.send(match res {
-            Ok(0) | Err(_) => None,
-            Ok(_) => Some(buf),
-        });
-    });
-    match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
-        Ok(Some(s)) if matches!(s.trim().to_ascii_lowercase().as_str(), "y" | "yes") => KeepAnswer::Keep,
-        Ok(_) => KeepAnswer::Revert,
-        Err(_) => {
-            println!();
-            KeepAnswer::Timeout
-        }
-    }
-}
-
-/// Apply a change that could lock you out of the server:
-/// 1. schedule `revert_script` with systemd-run (fires after REVERT_SECS + grace even if this session dies),
-/// 2. run `apply`, 3. ask you to test a fresh login (`test_cmd`) and confirm within REVERT_SECS,
-/// 4. cancel the timer on "yes", otherwise revert right away.
-///
-/// `no_revert` skips the timer and the confirmation. Returns `true` when the change was kept.
-pub fn guarded_apply(name: &str, revert_script: &str, test_cmd: &str, no_revert: bool, apply: impl FnOnce() -> Result<(), String>) -> bool {
-    if no_revert {
-        // --no-revert skips the timer and the confirmation, not the clean-up of a change that failed half-way
-        if let Err(e) = apply() {
-            eprintln!("{} {}", color::bold_red("error:"), e);
-            let ok = !util::exec(&sudo(&format!("sh -c {}", util::shell_single_quote(revert_script))), false, false).0;
-            eprintln!(
-                "{}",
-                if ok { color::yellow("↩ reverted: the previous configuration is back") } else { color::red("✗ revert failed") }
-            );
-            std::process::exit(1);
-        }
-        return true;
-    }
-
-    if !stdin_is_terminal() {
-        eprintln!("{} the keep-or-revert confirmation needs a terminal: add --no-revert to apply without it", color::bold_red("error:"));
-        std::process::exit(1);
-    }
-
-    let timer = match RevertTimer::schedule(name, revert_script) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("{} could not schedule the auto-revert ({}); nothing changed.", color::bold_red("error:"), e);
-            eprintln!("  add {} to apply without the safety timer", color::yellow("--no-revert"));
-            std::process::exit(1);
-        }
-    };
-    println!("{} auto-revert scheduled in {}s ({})", color::green("✓"), REVERT_SECS + REVERT_GRACE_SECS, color::gray(&timer.unit));
-
-    if let Err(e) = apply() {
-        eprintln!("{} {}", color::bold_red("error:"), e);
-        let ok = timer.revert_now();
-        eprintln!("{}", if ok { color::yellow("↩ reverted: the previous configuration is back") } else { color::red("✗ revert failed") });
-        std::process::exit(1);
-    }
-
-    // The timer was set before apply: whatever apply took comes off the time to answer.
-    let secs = timer.seconds_to_answer();
-    let answer = if secs < 10 {
-        println!("{} applying took too long to leave time for the login check", color::yellow("⚠"));
-        KeepAnswer::Timeout
-    } else {
-        println!();
-        println!("{} keep this session open. In a NEW terminal, check that you can still log in:", color::yellow("⚠"));
-        println!("    {}", color::cyan(test_cmd));
-        if let Some(hint) = ssh_test_hint() {
-            println!("  {}", color::gray(&format!("({})", hint)));
-        }
-        println!("  {}", color::gray(&format!("no answer within {}s (or this session drops) → sq reverts the change automatically", secs)));
-        ask_keep("does the new login work? keep the change?", secs)
-    };
-    match answer {
-        KeepAnswer::Keep => match timer.cancel() {
-            CancelResult::Cancelled => {
-                println!("{} kept: auto-revert cancelled", color::green("✓"));
-                true
-            }
-            CancelResult::AlreadyRan => {
-                println!("{} the auto-revert already ran: the previous configuration is back; run the update again", color::yellow("⚠"));
-                false
-            }
-            CancelResult::Failed(why) => {
-                eprintln!("{} {}: the auto-revert may still restore the previous configuration", color::bold_red("✗"), why);
-                eprintln!("  to keep the change, run now: {}", color::yellow(&sudo(&format!("systemctl stop {}.timer", timer.unit))));
-                false
-            }
-        },
-        answer => {
-            let why = if answer == KeepAnswer::Timeout { "no confirmation" } else { "not confirmed" };
-            let ok = timer.revert_now();
-            if ok {
-                println!("{} {}: reverted, the previous configuration is back", color::yellow("↩"), why);
-            } else {
-                eprintln!("{} {}: revert failed, check the configuration manually", color::bold_red("✗"), why);
-            }
-            false
-        }
-    }
+    write_root_file_perm(path, content, Perm::New("0644"))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1096,7 +850,8 @@ pub fn parse_action_args(args: &[String], value_flags: &[&str], bool_flags: &[&s
                     None => (arg, None),
                 };
                 if !value_flags.contains(&name) {
-                    return Err(format!("unknown option: {}", arg));
+                    let known = value_flags.iter().chain(bool_flags).copied().chain(["--yes", "--dry-run", "--help"]);
+                    return Err(format!("unknown option: {}{}", arg, util::did_you_mean(name, known)));
                 }
                 let value = match inline {
                     Some(v) => v,
@@ -1130,7 +885,8 @@ pub fn parse_or_exit(cmd: &str, args: &[String], value_flags: &[&str], bool_flag
 
 /// Route `<topic> [action]`: no action → `show`; unknown actions exit with a help pointer.
 pub fn unknown_action(cmd: &str, action: &str) -> ! {
-    eprintln!("{} unknown action: {}", color::bold_red(&format!("{}:", cmd)), action);
+    let near = util::did_you_mean(action, super::actions_of(cmd));
+    eprintln!("{} unknown action: {}{}", color::bold_red(&format!("{}:", cmd)), action, near);
     eprintln!("  see {}", color::yellow(&format!("{} --help", cmd)));
     std::process::exit(1);
 }
@@ -1139,7 +895,7 @@ pub fn unknown_action(cmd: &str, action: &str) -> ! {
 // Prompts & value validation
 // ---------------------------------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum ValueKind {
     /// systemd size: number + K/M/G/T
     Size,
@@ -1159,6 +915,10 @@ pub enum ValueKind {
     Subset(&'static [&'static str]),
     /// a timezone in /usr/share/zoneinfo, e.g. `UTC`, `Asia/Jakarta`
     Timezone,
+    /// `anyone`, or comma-separated addresses, networks and interfaces
+    Places,
+    /// whatever this function accepts; it returns the value to use
+    Checked(fn(&str) -> Result<String, String>),
 }
 
 /// What to ask for when a value flag is missing. Asked as a guided question: the setting, its current value, what
@@ -1380,6 +1140,8 @@ pub fn validate_value(kind: ValueKind, optional: bool, raw: &str) -> Result<Stri
         ValueKind::Ports => normalize_ports(trimmed),
         ValueKind::Subset(options) => normalize_subset(trimmed, options),
         ValueKind::Timezone => normalize_timezone(trimmed, ZONEINFO),
+        ValueKind::Places => super::net::normalize_places(trimmed),
+        ValueKind::Checked(check) => check(trimmed),
     }
 }
 
@@ -1401,6 +1163,22 @@ pub fn normalize_timezone(raw: &str, zoneinfo: &str) -> Result<String, String> {
 
 pub fn stdin_is_terminal() -> bool {
     io::stdin().is_terminal()
+}
+
+/// Ask for one line on the terminal; `None` at the end of the input (Ctrl-D). Every question of `sq linux` goes through
+/// here: nothing of sq runs as root while it waits for the answer.
+pub fn ask_line(prompt: &str) -> Option<String> {
+    stop_root_shell();
+    print!("{}", prompt);
+    let _ = io::stdout().flush();
+    let mut line = String::new();
+    match io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => {
+            println!();
+            None
+        }
+        Ok(_) => Some(line.trim().to_string()),
+    }
 }
 
 /// Resolve one value from (in order) its flag, the default when `-y` is set, or an interactive prompt.
@@ -1448,22 +1226,11 @@ fn prompt_value(spec: &PromptSpec) -> Option<String> {
             println!("    {}", color::gray("('-' = none / leave unset)"));
         }
         loop {
-            print!("  {} [{}]: ", ask, color::yellow(&spec.default));
-            let _ = io::stdout().flush();
-            let mut buf = String::new();
-            match io::stdin().read_line(&mut buf) {
-                Ok(0) | Err(_) => {
-                    println!();
-                    return None;
-                }
-                Ok(_) => {
-                    let input = buf.trim();
-                    let candidate = if input.is_empty() { spec.default.as_str() } else { input };
-                    match validate_value(spec.kind, spec.optional, candidate) {
-                        Ok(v) => break v,
-                        Err(e) => eprintln!("  {}", color::red(&e)),
-                    }
-                }
+            let input = ask_line(&format!("  {} [{}]: ", ask, color::yellow(&spec.default)))?;
+            let candidate = if input.is_empty() { &spec.default } else { &input };
+            match validate_value(spec.kind, spec.optional, candidate) {
+                Ok(v) => break v,
+                Err(e) => eprintln!("  {}", color::red(&e)),
             }
         }
     };
@@ -1478,35 +1245,18 @@ pub fn confirm(question: &str) -> bool {
         eprintln!("{} stdin is not a terminal: add -y to apply without the confirmation", color::bold_red("error:"));
         std::process::exit(1);
     }
-    print!("{} [y/N]: ", question);
-    let _ = io::stdout().flush();
-    let mut buf = String::new();
-    match io::stdin().read_line(&mut buf) {
-        Ok(0) | Err(_) => {
-            println!();
-            false
-        }
-        Ok(_) => matches!(buf.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
-    }
+    ask_line(&format!("{} [y/N]: ", question)).is_some_and(|answer| matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 
 /// `<question> [Y/n]:` (or `[y/N]:`): Enter takes the default, anything but y / n asks again. `None` on end of input.
 pub fn ask_yes_no(question: &str, default: bool) -> Option<bool> {
     loop {
-        print!("{} {}: ", question, if default { "[Y/n]" } else { "[y/N]" });
-        let _ = io::stdout().flush();
-        let mut buf = String::new();
-        match io::stdin().read_line(&mut buf) {
-            Ok(0) | Err(_) => {
-                println!();
-                return None;
-            }
-            Ok(_) => match buf.trim().to_ascii_lowercase().as_str() {
-                "" => return Some(default),
-                "y" | "yes" => return Some(true),
-                "n" | "no" => return Some(false),
-                _ => println!("  {}", color::red("answer y (yes) or n (no)")),
-            },
+        let answer = ask_line(&format!("{} {}: ", question, if default { "[Y/n]" } else { "[y/N]" }))?;
+        match answer.to_ascii_lowercase().as_str() {
+            "" => return Some(default),
+            "y" | "yes" => return Some(true),
+            "n" | "no" => return Some(false),
+            _ => println!("  {}", color::red("answer y (yes) or n (no)")),
         }
     }
 }
@@ -1526,6 +1276,11 @@ pub fn confirm_apply(opts: &ActionArgs, question: &str) -> bool {
 
 pub fn cancelled() {
     println!("{}", color::gray("cancelled: nothing changed"));
+}
+
+/// Every step was answered with no.
+pub fn nothing_chosen() {
+    println!("{} nothing chosen: nothing changed", color::gray("·"));
 }
 
 pub fn normalize_choice(raw: &str, options: &[&'static str]) -> Result<String, String> {
@@ -1685,13 +1440,18 @@ pub fn format_size(bytes: u64) -> String {
     format!("{:.1}{}", value, unit)
 }
 
-/// Size of a directory tree in bytes via `du -sk` (as root when possible, so unreadable subdirs are counted).
+/// How long sq looks through a folder. Below it can be a network share whose server is gone, and never answers.
+pub const FOLDER_SECS: u32 = 20;
+
+/// Size of a directory tree in bytes, without what is mounted below it (as root when possible, so unreadable subdirs are
+/// counted). A folder that isn't there uses nothing: cloud images come without `/var/cache/apt/archives`, for example.
+/// `None` when it can't be read, or that took too long: `du` only prints its sum at the end.
 pub fn du_bytes(path: &str) -> Option<u64> {
-    if !Path::new(path).exists() {
-        return None;
+    if matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Some(0);
     }
-    let cmd = format!("du -sk {}", util::shell_single_quote(path));
-    let out = exec_root_noninteractive(&cmd).unwrap_or_else(|| util::exec(&format!("{} 2>/dev/null", cmd), false, false).1);
+    let script = format!("timeout -k 2 {} du -xsk \"$1\"", FOLDER_SECS);
+    let (out, _) = read_script(&script, &[path.to_string()], FOLDER_SECS + 10);
     out.split_whitespace().next()?.parse::<u64>().ok().map(|k| k * 1024)
 }
 
@@ -1780,6 +1540,10 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+pub fn epoch_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
 /// Civil date for days since 1970-01-01 (inverse of `days_from_civil`).
 pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -1807,11 +1571,12 @@ pub fn format_date(days: i64) -> String {
     format!("{:04}-{:02}-{:02}", y, m, d)
 }
 
-/// Parse `YYYY-MM-DD` into days since the epoch.
+/// Parse `YYYY-MM-DD` into days since the epoch; `None` for a day that does not exist (`2026-02-30`).
 pub fn parse_date_days(s: &str) -> Option<i64> {
     let mut it = s.split('-');
     let (y, m, d) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
-    Some(days_from_civil(y, m, d))
+    let days = days_from_civil(y, m, d);
+    (it.next().is_none() && civil_from_days(days) == (y, m, d)).then_some(days)
 }
 
 /// Unix time of a journal / ISO timestamp: `2026-12-13T09:58:01+0000`, `…+07:00`, `…Z`, `2026-12-13 09:58:01`.
@@ -1836,6 +1601,24 @@ pub fn parse_iso_epoch(ts: &str) -> Option<i64> {
     Some(date * 86_400 + h * 3_600 + m * 60 + s - offset)
 }
 
+/// `btime 1798121026` of `/proc/stat`: Unix time of the last start.
+pub fn parse_btime(text: &str) -> Option<i64> {
+    text.lines().find_map(|l| l.strip_prefix("btime ")).and_then(|v| v.trim().parse().ok())
+}
+
+/// `2026-12-24 21:55` in this server's time zone.
+pub fn local_time(epoch: i64) -> String {
+    let time = epoch as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: both pointers are valid for the call; localtime_r fills the buffer or returns null.
+    if unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
+        return "?".to_string();
+    }
+    // SAFETY: filled just now.
+    let tm = unsafe { tm.assume_init() };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+}
+
 /// `35 min ago`, `5 hours ago`, `12 days ago` for a time `secs` seconds back.
 pub fn ago(secs: i64) -> String {
     match secs.max(0) {
@@ -1858,94 +1641,8 @@ pub fn file_age_days(path: &str) -> Option<i64> {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Review findings & output
+// Output
 // ---------------------------------------------------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Level {
-    Ok,
-    Info,
-    Warn,
-    Fail,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Finding {
-    pub level: Level,
-    pub message: String,
-    pub fix: Option<String>,
-    /// Lines shown indented under the message (what happened, how to fix it).
-    pub details: Vec<String>,
-}
-
-impl Finding {
-    pub fn new(level: Level, message: impl Into<String>) -> Self {
-        Self { level, message: message.into(), fix: None, details: Vec::new() }
-    }
-
-    pub fn with_fix(mut self, fix: &str) -> Self {
-        self.fix = Some(fix.to_string());
-        self
-    }
-
-    pub fn with_details(mut self, details: Vec<String>) -> Self {
-        self.details = details;
-        self
-    }
-}
-
-pub fn ok(message: impl Into<String>) -> Finding {
-    Finding::new(Level::Ok, message)
-}
-
-pub fn info(message: impl Into<String>) -> Finding {
-    Finding::new(Level::Info, message)
-}
-
-pub fn warn(message: impl Into<String>) -> Finding {
-    Finding::new(Level::Warn, message)
-}
-
-pub fn fail(message: impl Into<String>) -> Finding {
-    Finding::new(Level::Fail, message)
-}
-
-pub fn worst_level(findings: &[Finding]) -> Level {
-    findings.iter().map(|f| f.level).max().unwrap_or(Level::Ok)
-}
-
-/// Render findings as `  ✓ / · / ⚠ / ✗ message` lines followed by a single deduplicated `fix:` line.
-pub fn render_findings(findings: &[Finding]) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut fixes: Vec<&str> = Vec::new();
-    for f in findings {
-        let mark = match f.level {
-            Level::Ok => color::green("✓"),
-            Level::Info => color::gray("·"),
-            Level::Warn => color::yellow("⚠"),
-            Level::Fail => color::red("✗"),
-        };
-        let msg = if f.level == Level::Info { color::gray(&f.message) } else { f.message.clone() };
-        lines.push(format!("  {} {}", mark, msg));
-        lines.extend(f.details.iter().map(|d| format!("      {}", d)));
-        if let Some(fix) = &f.fix
-            && !fixes.contains(&fix.as_str())
-        {
-            fixes.push(fix);
-        }
-    }
-    if !fixes.is_empty() {
-        lines.push(format!("  {} {}", color::gray("fix:"), color::yellow(&fixes.join(" && "))));
-    }
-    lines
-}
-
-/// `<topic> review` output: a title line plus the rendered findings.
-pub fn print_review(topic: &str, findings: &[Finding]) {
-    let mut lines = vec![format!("{} {}", color::bold_green(topic), color::gray("review"))];
-    lines.extend(render_findings(findings));
-    util::print(lines.join("\n"));
-}
 
 pub fn indent(text: &str) -> String {
     text.lines().map(|l| format!("  {}", l)).collect::<Vec<_>>().join("\n")
@@ -2102,8 +1799,8 @@ mod tests {
         assert_eq!(loginuid_user("", &users), None);
         assert_eq!(loginuid_user("4242", &users), None, "no such account");
 
-        assert_eq!(ssh_test_command_for(22, "andy", Some("203.0.113.5")), "ssh andy@203.0.113.5");
-        assert_eq!(ssh_test_command_for(2222, "andy", None), "ssh -p 2222 andy@<server>");
+        assert_eq!(ssh_test_command_for(22, "andy", Some("203.0.113.5")), "ssh -S none andy@203.0.113.5");
+        assert_eq!(ssh_test_command_for(2222, "andy", None), "ssh -S none -p 2222 andy@<server>");
         for private in ["10.0.0.5", "172.16.3.4", "192.168.1.9", "100.64.0.1", "169.254.169.254", "127.0.0.1", "fd00::1", "fe80::1", "::1"]
         {
             assert!(is_private_address(private), "{}", private);
@@ -2136,9 +1833,9 @@ mod tests {
         assert_eq!(child_path(""), "/usr/local/sbin:/usr/sbin:/sbin");
 
         // a temporary file next to the target, then one rename: never a half-written or empty file
-        let script = root_write_script("/etc/ssh/sshd_config.d/90-sq.conf", "0644");
+        let script = root_write_script("/etc/ssh/sshd_config.d/90-sq.conf", Perm::New("0644"));
         assert!(script.starts_with("umask 022; mkdir -p '/etc/ssh/sshd_config.d' || exit 1;"), "{}", script);
-        assert!(script.contains("mktemp \"${f%/*}/.sq-write.XXXXXX\"") && script.contains("chmod 0644 \"$t\" && mv -f \"$t\" \"$f\""));
+        assert!(script.contains("mktemp \"${f%/*}/.sq-write.XXXXXX\"") && script.contains("&& mv -f \"$t\" \"$f\""));
         assert!(script.contains("readlink -f '/etc/ssh/sshd_config.d/90-sq.conf'"), "a symlinked target is written through the link");
         assert!(script.ends_with("rm -f \"$t\"; exit 1") && !script.contains("tee "));
 
@@ -2156,6 +1853,33 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn test_root_write_keeps_the_permissions_of_a_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sq-write-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("daemon.json");
+        let p = path.to_string_lossy().to_string();
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let write = |content: &str, perm: Perm| util::exec_stdin(&root_write_script(&p, perm), content, false, false);
+        assert!(!write("new", Perm::New("0644")).0);
+        assert_eq!((std::fs::read_to_string(&path).unwrap().as_str(), mode()), ("new", 0o644));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!write("changed", Perm::New("0644")).0);
+        assert_eq!((std::fs::read_to_string(&path).unwrap().as_str(), mode()), ("changed", 0o600), "a private file stays private");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!write("secret", Perm::Always("0600")).0);
+        assert_eq!(mode(), 0o600, "a file with secrets never keeps looser permissions");
+        // `mv` into a directory of that name would report success without writing the file
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let (bad, out) = write("x", Perm::New("0644"));
+        assert!(bad && out.contains("daemon.json is a directory"), "{}", out);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().chain(std::fs::read_dir(&path).unwrap()).count(), 1, "nothing left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn test_parse_group_and_members() {
         let groups = parse_group("root:x:0:\nsudo:x:27:andy, bob\ngoogle-sudoers:x:1001:\nbroken\n");
         assert_eq!(groups.len(), 3);
@@ -2168,7 +1892,7 @@ mod tests {
 
     #[test]
     fn test_parse_journal_line() {
-        let l = "2026-12-13T09:58:01+0000 gce-sg sshd[4242]: Accepted publickey for andy from 203.0.113.5 port 51234 ssh2: ED25519";
+        let l = "2026-12-13T09:58:01+0000 web-1 sshd[4242]: Accepted publickey for andy from 203.0.113.5 port 51234 ssh2: ED25519";
         assert_eq!(
             parse_journal_line(l),
             Some(("2026-12-13T09:58:01+0000", "sshd", "Accepted publickey for andy from 203.0.113.5 port 51234 ssh2: ED25519"))
@@ -2203,6 +1927,22 @@ mod tests {
         assert!(normalize_size_input("200P").is_err());
         assert!(normalize_size_input("-").is_err());
         assert!(normalize_size_input("").is_err());
+    }
+
+    #[test]
+    fn test_this_as_root() {
+        let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(this_as_root(&args(&["linux", "ssh", "update", "--port", "2222"])), "sudo sq linux ssh update --port 2222");
+        assert_eq!(
+            this_as_root(&args(&["linux", "accept", "x", "--reason", "it's mine"])),
+            "sudo sq linux accept x --reason 'it'\\''s mine'"
+        );
+    }
+
+    #[test]
+    fn test_a_folder_that_is_not_there_uses_nothing() {
+        let missing = std::env::temp_dir().join(format!("sq-du-{}", std::process::id()));
+        assert_eq!(du_bytes(&missing.to_string_lossy()), Some(0));
     }
 
     #[test]
@@ -2308,36 +2048,6 @@ mod tests {
     }
 
     #[test]
-    fn test_render_findings_dedups_fixes_and_worst_level() {
-        let findings = vec![
-            fail("not set").with_fix("sq linux journal update"),
-            warn("too big").with_fix("sq linux journal clean"),
-            warn("again").with_fix("sq linux journal update"),
-            info("optional"),
-        ];
-        let lines = render_findings(&findings);
-        assert_eq!(lines.len(), 5);
-        assert!(lines[4].contains("sq linux journal update") && lines[4].contains("&& ") && lines[4].contains("sq linux journal clean"));
-        assert_eq!(lines[4].matches("journal update").count(), 1);
-        assert_eq!(worst_level(&findings), Level::Fail);
-        assert_eq!(worst_level(&[]), Level::Ok);
-    }
-
-    #[test]
-    fn test_file_backup_scripts() {
-        let b = FileBackup::new("ssh", &["/etc/ssh/sshd_config.d/10-sq.conf"]);
-        assert_eq!(b.dir, "/var/lib/sq/revert/ssh");
-        let take = b.take_script();
-        assert!(take.starts_with("rm -rf '/var/lib/sq/revert/ssh' && mkdir -p"));
-        assert!(take.contains("cp -a '/etc/ssh/sshd_config.d/10-sq.conf' '/var/lib/sq/revert/ssh/etc__ssh__sshd_config.d__10-sq.conf'"));
-        let restore = b.restore_script();
-        assert!(
-            restore.contains("then cp -a '/var/lib/sq/revert/ssh/etc__ssh__sshd_config.d__10-sq.conf' '/etc/ssh/sshd_config.d/10-sq.conf'")
-        );
-        assert!(restore.contains("else rm -f '/etc/ssh/sshd_config.d/10-sq.conf'"));
-    }
-
-    #[test]
     fn test_glob_classes_and_paths() {
         assert!(wildcard_match("[0-9]*.conf", "10-sq.conf"));
         assert!(!wildcard_match("[!0-9]*.conf", "10-sq.conf"));
@@ -2350,35 +2060,6 @@ mod tests {
         assert!(glob_path_match("/etc/ssh/./sshd_config.d/*.conf", "/etc/ssh/sshd_config.d/10-sq.conf"), "Include ./sshd_config.d/*.conf");
         assert!(glob_path_match("/etc/ssh//sshd_config.d/*.conf", "/etc/ssh/sshd_config.d/10-sq.conf"));
         assert!(!glob_path_match("etc/ssh/sshd_config.d/*.conf", "/etc/ssh/sshd_config.d/10-sq.conf"));
-    }
-
-    #[test]
-    fn test_revert_script_claims_the_decision_first() {
-        let s = revert_script_content("ssh", "/var/lib/sq/revert/ssh/decided", "cp -a a b; systemctl reload ssh");
-        let lines: Vec<&str> = s.lines().filter(|l| !l.starts_with('#')).collect();
-        // exits only when the decision directory already exists; any other mkdir failure still reverts;
-        // `force` (sq's own revert) always restores
-        assert_eq!(
-            lines[0],
-            "if [ \"$1\" = force ]; then mkdir -p '/var/lib/sq/revert/ssh/decided' 2>/dev/null; else mkdir '/var/lib/sq/revert/ssh/decided' 2>/dev/null || { [ -d '/var/lib/sq/revert/ssh/decided' ] && { echo 'sq: this change was already kept or reverted: nothing to do' >&2; exit 0; }; }; fi"
-        );
-        assert_eq!(lines[1], "cp -a a b; systemctl reload ssh");
-        assert!(s.starts_with("#!/bin/sh\n"));
-    }
-
-    #[test]
-    fn test_parse_pending_units() {
-        let out = "sq-revert-ssh-41.timer   loaded active   waiting Run /bin/sh /var/lib/sq/revert/ssh/revert.sh\n\
-                   sq-revert-ssh-40.service loaded inactive dead    /bin/sh /var/lib/sq/revert/ssh/revert.sh\n\
-                   sq-revert-ssh-39.service loaded activating start /bin/sh /var/lib/sq/revert/ssh/revert.sh\n";
-        assert_eq!(
-            parse_pending_units(out),
-            vec![
-                ("sq-revert-ssh-41.timer".to_string(), "waiting".to_string()),
-                ("sq-revert-ssh-39.service".to_string(), "start".to_string())
-            ]
-        );
-        assert!(parse_pending_units("").is_empty());
     }
 
     #[test]

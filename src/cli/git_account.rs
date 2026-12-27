@@ -7,6 +7,7 @@
  * All Rights Reserved.
  */
 
+use crate::cli::git::reject_argument;
 use crate::cli::kube::secret_crypto;
 use crate::{color, util};
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const CREDENTIAL_CACHE_TIMEOUT_SECS: u64 = 3600; // 1 hour RAM-only cache
+mod verify;
+
+/// The token stays in memory until it was not used for an hour (git counts from the last use, not from the first)
+const CREDENTIAL_CACHE_TIMEOUT_SECS: u64 = 3600;
 const MAX_KEY_ATTEMPTS: usize = 3;
 /// `git config` value pattern (extended regex) matching the unscoped `credential.helper` values that older
 /// sq versions wrote: the empty reset entry, the sq-owned credential-cache socket, and the sq helper itself.
@@ -128,7 +132,7 @@ const ACCOUNT_MENU_ITEMS: &[(&str, &str)] = &[
     ("add", "add a new encrypted git account (username, PAT, name, key)"),
     ("edit", "edit username, display name, email, or PAT of an account"),
     ("rm", "remove a stored git account"),
-    ("lock", "clear cached PAT(s) from the 1-hour RAM cache"),
+    ("lock", "clear cached PAT(s) from the RAM cache"),
 ];
 
 pub fn run_git_account(args: &[String]) {
@@ -149,7 +153,7 @@ pub fn run_git_account(args: &[String]) {
 fn dispatch_git_account(cmd: &str, args: &[String]) {
     match cmd {
         "_credential" => exec_credential_helper(args),
-        "ls" | "list" => exec_ls(),
+        "ls" | "list" => exec_ls(args),
         "add" => exec_add(args),
         "edit" => run_git_edit(args),
         "rm" | "remove" | "delete" => exec_rm(args),
@@ -289,11 +293,9 @@ pub fn run_git_edit(args: &[String]) {
         if arg == "-h" || arg == "--help" {
             print_git_edit_help();
             return;
-        } else if arg.starts_with('-') {
-            eprintln!("{}", color::bold_red(&format!("Unknown option: {}", arg)));
-            print_git_edit_help();
-            std::process::exit(1);
-        } else if target_name.is_none() {
+        } else if arg.starts_with('-') || target_name.is_some() {
+            reject_argument(arg, print_git_edit_help);
+        } else {
             target_name = Some(arg.clone());
         }
     }
@@ -434,7 +436,7 @@ pub fn run_git_clone(args: &[String]) {
         }
     };
 
-    let clean_url = strip_url_credentials(&parsed.url);
+    let clean_url = clean_remote_url(&parsed.url);
     let Some((protocol, host, _path)) = parse_http_url_parts(&clean_url) else {
         eprintln!("{}", color::bold_red("Error: sq git clone expects an HTTP(S) repository URL (e.g. https://github.com/user/repo.git)"));
         std::process::exit(1);
@@ -555,7 +557,7 @@ pub fn run_git_clone(args: &[String]) {
         "{} {} {}",
         color::bold_green("✓ cloned repository:"),
         color::cyan(&clean_url),
-        color::gray(&format!("(account: {}, token cached in RAM for 1h, zero PAT in .git/config)", account.name))
+        color::gray(&format!("(account: {}, token stays in RAM until 1h after its last use, zero PAT in .git/config)", account.name))
     );
 }
 
@@ -633,7 +635,7 @@ pub fn run_git_resolve(args: &[String]) {
         }
     };
 
-    let clean_url = strip_url_credentials(&current_url);
+    let clean_url = clean_remote_url(&current_url);
     let Some((protocol, host, _path)) = parse_http_url_parts(&clean_url) else {
         eprintln!(
             "{}",
@@ -705,48 +707,41 @@ pub fn run_git_resolve(args: &[String]) {
 
     println!("{}", color::gray("verifying remote access..."));
 
-    let scope = credential_scope(&protocol, &host);
     let cache_helper = format_cache_helper_spec(&sock);
+    let read = verify::ask(&clean_url, &cache_helper, verify::Service::Read);
+    let is_rejected = |answer: &verify::Answer| matches!(answer, verify::Answer::Rejected(_));
+    let mut is_expired = is_rejected(&read);
+    let is_reachable = !matches!(read, verify::Answer::Failed { asked: false, .. });
+    let verdict = verify::verdict(read, || {
+        let push = test_push(&remote_name, &protocol, &host, &cache_helper);
+        is_expired = matches!(&push, verify::Push::Tested(answer) if is_rejected(answer));
+        push
+    });
+    let message = redact_secret(&verdict.message, &token);
 
-    let verify = Command::new("git")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("LC_ALL", "C")
-        .args([
-            "-c",
-            &format!("credential.{}.useHttpPath=false", scope),
-            "-c",
-            &format!("credential.{}.helper=", scope),
-            "-c",
-            &format!("credential.{}.helper={}", scope, cache_helper),
-            "ls-remote",
-            "--heads",
-            "--",
-            &clean_url,
-        ])
-        .stdin(Stdio::null())
-        .output();
-
-    match verify {
-        Ok(o) if o.status.success() => {
-            secret_crypto::zeroize_string(&mut token);
-        }
-        Ok(o) => {
-            evict_account_cache(&account.name);
-            let err = redact_secret(&String::from_utf8_lossy(&o.stderr), &token);
-            secret_crypto::zeroize_string(&mut token);
-            eprintln!("{}", color::bold_red(&format!("✗ remote verification failed: {}", err.trim())));
+    if verdict.state == verify::State::Useless {
+        evict_account_cache(&account.name);
+        secret_crypto::zeroize_string(&mut token);
+        eprintln!("{}", color::bold_red(&format!("✗ remote verification failed for {}: {}", account.name, verdict.text)));
+        print_indented(&message);
+        if is_expired {
             eprintln!("{}", color::yellow("Tip: run 'sq git edit' to update the personal access token, then re-run 'sq git resolve'."));
-            std::process::exit(1);
+        } else if is_reachable {
+            let tip = "Tip: check which repositories the token may use, or choose another account with 'sq git resolve -c'.";
+            eprintln!("{}", color::yellow(tip));
         }
-        Err(e) => {
-            evict_account_cache(&account.name);
-            secret_crypto::zeroize_string(&mut token);
-            eprintln!("{}", color::bold_red(&format!("Could not verify remote: {}", e)));
-            std::process::exit(1);
-        }
+        std::process::exit(1);
     }
 
-    // Verification succeeded: now scrub any old plaintext credentials from fetch URL & pushurl(s) and configure repo auth
+    // Git throws a token out of the cache when the server refuses a push with it
+    let primed = prime_ram_cache(&sock, &protocol, &host, &account.username, &token);
+    secret_crypto::zeroize_string(&mut token);
+    if let Err(e) = primed {
+        eprintln!("{}", color::bold_red(&format!("Failed to update RAM credential cache: {}", e)));
+        std::process::exit(1);
+    }
+
+    // Only now scrub any old plaintext credentials from fetch URL & pushurl(s) and configure repo auth
     if let Err(e) = scrub_remote_urls(&remote_name, &current_url, &clean_url) {
         eprintln!("{}", color::bold_red(&format!("Failed to scrub remote URLs: {}", e)));
         std::process::exit(1);
@@ -759,16 +754,48 @@ pub fn run_git_resolve(args: &[String]) {
 
     println!(
         "{} {} -> {}",
-        color::green("✓ configured credential helper (1h RAM cache):"),
+        color::green("✓ configured credential helper (RAM cache):"),
         color::cyan(&remote_name),
         color::gray(&clean_url)
     );
+    let title = match verdict.state {
+        verify::State::Verified => color::bold_green("✓ token verified for"),
+        _ => color::yellow("⚠ token NOT verified for"),
+    };
+    let is_complete = verdict.state == verify::State::Verified && message.is_empty();
+    let text = if is_complete { verdict.text } else { color::yellow(&verdict.text) };
     println!(
-        "{} {} {}",
-        color::bold_green("✓ token verified successfully for"),
+        "{} {}: {} {}",
+        title,
         color::cyan(&account.name),
-        color::gray("(cached in RAM for 1h, zero PAT in .git/config)")
+        text,
+        color::gray("(in RAM until 1h after its last use, zero PAT in .git/config)")
     );
+    print_indented(&message);
+}
+
+/// Tests the address `git push` uses for this remote; it can be another one than for reading.
+fn test_push(remote_name: &str, protocol: &str, host: &str, cache_helper: &str) -> verify::Push {
+    let urls = Command::new("git").args(["remote", "get-url", "--push", "--all", "--", remote_name]).output();
+    let urls = urls.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+    let urls: Vec<String> = urls.lines().map(clean_remote_url).filter(|url| !url.is_empty()).collect();
+    if urls.len() > 1 {
+        println!("{}", color::gray(&format!("'{}' has {} addresses for pushing, only the first one is tested", remote_name, urls.len())));
+    }
+    let url = urls.into_iter().next().unwrap_or_default();
+    match parse_http_url_parts(&url) {
+        Some((p, h, _)) if (p.as_str(), h.as_str()) == (protocol, host) => {
+            verify::Push::Tested(verify::ask(&url, cache_helper, verify::Service::Push))
+        }
+        _ => verify::Push::Elsewhere(url),
+    }
+}
+
+/// Git's own message below a line of ours.
+fn print_indented(message: &str) {
+    for line in message.lines() {
+        eprintln!("  {}", color::gray(line));
+    }
 }
 
 fn scrub_remote_urls(remote_name: &str, current_url: &str, clean_url: &str) -> Result<(), String> {
@@ -789,10 +816,10 @@ fn scrub_remote_urls(remote_name: &str, current_url: &str, clean_url: &str) -> R
     {
         let push_urls: Vec<String> =
             String::from_utf8_lossy(&out.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-        if push_urls.iter().any(|u| strip_url_credentials(u) != *u) {
+        if push_urls.iter().any(|u| clean_remote_url(u) != *u) {
             let _ = Command::new("git").args(["config", "--local", "--unset-all", "--", &push_key]).output();
             for u in &push_urls {
-                let cleaned = strip_url_credentials(u);
+                let cleaned = clean_remote_url(u);
                 let add_out = Command::new("git")
                     .args(["config", "--local", "--add", "--", &push_key, &cleaned])
                     .output()
@@ -980,7 +1007,22 @@ fn decrypt_account_token_on_tty(account: &GitAccountRecord, target_desc: &str) -
     None
 }
 
-fn exec_ls() {
+/// The arguments of a `sq git account` command that takes at most `max` names. `None` when help was asked for.
+fn account_arguments(args: &[String], max: usize) -> Option<&[String]> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_git_account_help();
+        return None;
+    }
+    if let Some(arg) = args.iter().find(|a| a.starts_with('-')).or(args.get(max)) {
+        reject_argument(arg, print_git_account_help);
+    }
+    Some(args)
+}
+
+fn exec_ls(args: &[String]) {
+    if account_arguments(args, 0).is_none() {
+        return;
+    }
     if let Err(e) = accounts_dir() {
         eprintln!("{}", color::bold_red(&e));
         std::process::exit(1);
@@ -1007,8 +1049,7 @@ fn exec_ls() {
 }
 
 fn exec_add(args: &[String]) {
-    if args.first().is_some_and(|a| a == "-h" || a == "--help") {
-        print_git_account_help();
+    if account_arguments(args, 0).is_none() {
         return;
     }
 
@@ -1122,10 +1163,9 @@ fn exec_add(args: &[String]) {
 }
 
 fn exec_rm(args: &[String]) {
-    if args.first().is_some_and(|a| a == "-h" || a == "--help") {
-        print_git_account_help();
+    let Some(args) = account_arguments(args, 1) else {
         return;
-    }
+    };
 
     let accounts = load_all_accounts();
     if accounts.is_empty() {
@@ -1183,11 +1223,10 @@ fn exec_rm(args: &[String]) {
 }
 
 fn exec_lock(args: &[String]) {
+    let Some(args) = account_arguments(args, 1) else {
+        return;
+    };
     if let Some(name) = args.first() {
-        if name == "-h" || name == "--help" {
-            print_git_account_help();
-            return;
-        }
         if !is_valid_account_name(name) {
             eprintln!("{}", color::bold_red(&format!("Invalid git account name: '{}'", name)));
             std::process::exit(1);
@@ -1845,17 +1884,20 @@ fn ensure_git_repo() {
     }
 }
 
-fn strip_url_credentials(url: &str) -> String {
+/// The address without a user name and a password. Host names of web addresses are written in small letters: git asks
+/// for a token with the host as it is written, and the cached one is stored under the small letters.
+fn clean_remote_url(url: &str) -> String {
     let trimmed = url.trim();
-    if let Some(scheme_idx) = trimmed.find("://") {
-        let after_scheme = &trimmed[scheme_idx + 3..];
-        let auth_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
-        let authority = &after_scheme[..auth_end];
-        if let Some(at_idx) = authority.rfind('@') {
-            return format!("{}{}", &trimmed[..scheme_idx + 3], &after_scheme[at_idx + 1..]);
-        }
+    let Some((scheme, after_scheme)) = trimmed.split_once("://") else {
+        return trimmed.to_string();
+    };
+    let auth_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    let (authority, path) = after_scheme.split_at(auth_end);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http") {
+        return format!("{}://{}{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase(), path);
     }
-    trimmed.to_string()
+    format!("{}://{}{}", scheme, host, path)
 }
 
 fn parse_http_url_parts(clean_url: &str) -> Option<(String, String, String)> {
@@ -2034,7 +2076,7 @@ fn print_git_account_help() {
     let commands = color::bold_green("commands:");
     util::print(format!(
         r#"
-info : manage encrypted git personal access tokens in ~/.squirrel/git-account (1h RAM-only cache)
+info : manage encrypted git personal access tokens in ~/.squirrel/git-account (in use only in RAM, until 1h after the last use)
 usage: sq git account [command]   (no args: interactive fzf menu)
 
 {commands}
@@ -2063,7 +2105,7 @@ fn print_git_clone_help() {
     let options = color::bold_green("options:");
     util::print(format!(
         r#"
-info : clone an HTTP(S) git repository using a stored encrypted PAT (zero PAT in .git/config, 1h RAM cache)
+info : clone an HTTP(S) git repository using a stored encrypted PAT (zero PAT in .git/config, in RAM until 1h after the last use)
 usage: sq git clone [url] [directory] [options]
 
 {arguments}
@@ -2080,7 +2122,8 @@ fn print_git_resolve_help() {
     let options = color::bold_green("options:");
     util::print(format!(
         r#"
-info : scrub plaintext PATs, refresh credential helper (1h RAM cache), and verify access on current repo
+info : scrub plaintext PATs, refresh the credential helper (PAT in RAM until 1h after the last use), and verify access on current repo
+       tests reading and pushing (nothing is pushed), and says "verified" only if the server accepted the token
 usage: sq git resolve [account-name] [options]
 
 {options}
@@ -2097,11 +2140,16 @@ mod tests {
 
     #[test]
     fn test_strip_and_parse_http_url() {
-        let clean = strip_url_credentials("https://olduser:old_pat@github.com/org/repo.git");
+        let clean = clean_remote_url("https://olduser:old_pat@github.com/org/repo.git");
         assert_eq!(clean, "https://github.com/org/repo.git");
 
+        // Git asks for a token with the host as it is written; the cache knows it in small letters
+        assert_eq!(clean_remote_url("HTTPS://Me:Pat@GitHub.com:8443/Org/Repo.git"), "https://github.com:8443/Org/Repo.git");
+        assert_eq!(clean_remote_url("git@GitHub.com:Org/Repo.git"), "git@GitHub.com:Org/Repo.git");
+        assert_eq!(clean_remote_url("/srv/Repo.git"), "/srv/Repo.git");
+
         // Query strings containing '@' must not be stripped
-        assert_eq!(strip_url_credentials("https://github.com?email=a@b"), "https://github.com?email=a@b");
+        assert_eq!(clean_remote_url("https://github.com?email=a@b"), "https://github.com?email=a@b");
 
         let parts = parse_http_url_parts("HTTPS://GitHub.com/org/repo.git").unwrap();
         assert_eq!(parts, ("https".to_string(), "github.com".to_string(), "org/repo.git".to_string()));

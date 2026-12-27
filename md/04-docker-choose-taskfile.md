@@ -27,7 +27,7 @@ sq docker images <file.tar.gz.enc> -gze
 ```
 
 - **List mode:** Automatically supports both modern Docker CLI output (`IMAGE`, `DISK USAGE`, `EXTRA`) and classic output (`REPOSITORY`, `TAG`, `SIZE`, normalized into `IMAGE` as `repo:tag`), with optional `-c`/`--contains` case-insensitive substring filter.
-- **Encrypted Export (`<image> -gze`):** Verifies the image exists locally, prompts for & confirms a password, streams `docker save <image> | gzip` through chunked authenticated **AES-256-GCM** (PBKDF2-HMAC-SHA256, `100,000` iterations, 64 KiB chunks, `SQGZE1\0\0` magic header) into `<name>.tar.gz.enc` (customizable via `-o`/`--output`), written atomically via temp file + rename.
+- **Encrypted Export (`<image> -gze`):** Verifies the image exists locally, prompts for & confirms a password (at least 8 characters, and a warning below 12: see [encryption](./02-kube-and-secrets.md#encryption-specification-srcclikubesecret_cryptors)), streams `docker save <image> | gzip` through chunked authenticated **AES-256-GCM** (PBKDF2-HMAC-SHA256, `100,000` iterations, 64 KiB chunks, `SQGZE1\0\0` magic header) into `<name>.tar.gz.enc` (customizable via `-o`/`--output`), written atomically via temp file + rename.
 - **Encrypted Import (`<file.tar.gz.enc> -gze`):** Verifies the `SQGZE1` magic header, prompts for the password (up to 3 attempts), and authenticates the **entire archive** (every chunk, AEAD tag, and EOF) *before* launching `gzip -d | docker load`, guaranteeing zero unauthenticated or truncated plaintext ever reaches Docker.
 
 ### `sq docker compose`
@@ -161,7 +161,7 @@ sq ls [path] [options]
 
 - `path`: Target directory or file path (default: `.`).
 - `--d<number>`: Number of directory levels to display (default: `1`, minimum `1`).
-- `--size`: Recursively computes and caches directory sizes (displayed in `SIZE` column and total summary).
+- `--size`: Recursively computes and caches directory sizes (displayed in `SIZE` column and total summary). What this user can't read isn't counted, and the list says so: `?` is an unknown size, `≥1.2 MB` means at least that much, and the total reads `at least 1.2 MB`. A line on stderr explains the signs; `sudo sq ls --size` sees everything.
 - `-h, --help`: Show usage help.
 
 ### Formatting & Behavior
@@ -170,6 +170,7 @@ sq ls [path] [options]
 - Respects TTY detection and `NO_COLOR`.
 - Color-codes sizes by magnitude (`B` light gray, `KB` bright cyan, `MB` bright yellow, `GB` bright red, `TB`/`PB` bold red) and names by file type (directories blue, symlinks magenta with `-> target`, executables bright green, hidden files light gray).
 - Displays a summary header: `<display_path> (<N> dir(s), <M> file(s) · <total_size>)`, shortening `$HOME` to `~`.
+- A subfolder that can't be opened shows `(permission denied)`. One whose names can be listed, but not looked at (no `x` permission), shows `(3 entries: permission denied)`.
 
 ---
 
@@ -199,7 +200,7 @@ Interactive foreground SSH port-forward tunnel (`ssh -N -L <local-port>:<remote-
   - **`manual-port`:** Enter the remote server port (`1-65535`) manually, then an optional local port (defaults to the remote port).
   - **`docker-container`:** Queries `docker ps` on the remote SSH host, lists all published ports grouped by container name (with non-selectable headers, blank separators, and live `fzf` search like `sq ssh`), and then prompts for the local port (defaulting to the selected host port).
 - **Local Port Conflict Detection & Process Termination:** Checks both IPv4/IPv6 loopback availability and listening processes (`lsof -nP -iTCP:<port> -sTCP:LISTEN`, with `ss` fallback on Linux). If the local port is occupied, displays the owning process(es) with PID, user, bind addresses, and full command line so you can select one (or all) to terminate (`SIGTERM` -> `SIGKILL` fallback) before connecting.
-- **Synchronous Foreground Tunnel with Auto-Retry & `Ctrl+C`:** Runs `ssh -N` synchronously in the terminal with `ExitOnForwardFailure=yes`, `ServerAliveInterval=15`, `ServerAliveCountMax=3`, and `TCPKeepAlive=yes`. Automatically retries every 3 seconds on connection drop/failure, and handles `SIGINT` (`Ctrl+C`), `SIGTERM`, and `SIGHUP` to cleanly terminate `ssh` and exit immediately.
+- **Synchronous Foreground Tunnel with Auto-Retry & `Ctrl+C`:** Runs `ssh -N` synchronously in the terminal with `ExitOnForwardFailure=yes`, `ServerAliveInterval=15`, `ServerAliveCountMax=3`, and `TCPKeepAlive=yes`. Retries by itself when the connection drops or fails: after 3 seconds, and after 6, 12, 24 and then every 30 seconds while it does not get through. Handles `SIGINT` (`Ctrl+C`), `SIGTERM`, and `SIGHUP` to cleanly terminate `ssh` and exit immediately.
 
 ---
 
@@ -268,11 +269,12 @@ Package tools go first, then downloads. The run ends with `✓ N done`, or `✗ 
      - kubectl: the `.sha256` file next to it.
      - No checksum published means the tool isn't installed.
   3. **Skip when current.** If the installed copy (first on `PATH`, not outdated) is already the latest: `✓ already the latest: 0.75.0`.
-  4. **Download and verify.** `curl -fsSL` into a temp directory (`$TMPDIR/sq-prereq-<pid>`, removed afterwards), then the SHA-256 check. A mismatch installs nothing. Archives are unpacked with `tar -xzf`, and the binary is found inside.
+  4. **Download and verify.** `curl -fsSL`, https only, into a new temp directory that only this user can open (`$TMPDIR/sq-XXXXXX`, `mkdtemp`, mode `0700`; removed at the end, also after `Ctrl+C`), then the SHA-256 check. A mismatch installs nothing. Archives are unpacked with `tar -xzf`, and the binary is found inside.
   5. **Place.** The binary goes to `/usr/local/bin` (`--dir DIR`; `~/` expanded, must be absolute). The directory is created if missing (`sudo mkdir -p` when needed). The binary is placed with `update::place_binary`, the same step `sq update` uses:
-     - copy to `.<name>.sq-<pid>` next to the target, `chmod 0755`, rename over it;
-     - one `sudo sh -c` when the directory isn't writable.
-  6. **Check.** The new binary must run and report a version: `✓ fzf 0.75.0 → /usr/local/bin/fzf`.
+     - copy to `.<name>.sq-<random>` next to the target, with the mode of the copy it replaces, or `0755`;
+     - try it out there: it must run and report a version, otherwise it is deleted and an older copy stays as it is;
+     - rename it over the target. `sudo` does the copy and the rename when the directory isn't writable.
+  6. **Result.** `✓ fzf 0.75.0 → /usr/local/bin/fzf`.
   7. **Which copy runs now.** `PATH` is looked up again:
      - Another copy comes first, e.g. Homebrew's `/opt/homebrew/bin/fzf` on macOS: `⚠ … comes first in PATH, so fzf still runs 0.74.3 from there: brew uninstall fzf, or put /usr/local/bin earlier in PATH`.
      - The new copy hides older ones: `older copy /usr/bin/fzf is now hidden (sudo apt-get remove fzf to remove it)`, plus a reminder to open a new shell (or `hash -r`).
@@ -283,37 +285,71 @@ Package tools go first, then downloads. The run ends with `✓ N done`, or `✗ 
 
 ## 7. Git Toolkit (`sq git`)
 
-Implemented in `src/cli/git.rs` and `src/cli/git_account.rs`. Running `sq git` with no arguments opens an interactive grouped `fzf` menu (styled like `sq ssh`) covering both **workflow** (`-z`, `-d`, `-s`, `-p`, `-r`, `-b`, `-l`) and **account & auth** (`account`, `clone`, `edit`, `resolve`).
+Implemented in `src/cli/git.rs` (with `status.rs`, `select.rs`, `save.rs`, `secrets.rs` and `reset.rs` in `src/cli/git/`) and `src/cli/git_account.rs`. Running `sq git` with no arguments opens an interactive grouped `fzf` menu (styled like `sq ssh`) covering both **workflow** (`-z`, `-d`, `-s`, `-p`, `-r`, `-b`, `-l`) and **account & auth** (`account`, `clone`, `edit`, `resolve`).
+
+**Rules for every mode:**
+- **One list of changes.** `-z`, `-s` and `-r` read the changes in the same place (`status.rs`). Git settings that hide files or change the output have no effect (`status.showUntrackedFiles`, `status.relativePaths`, `core.quotePath`, `diff.ignoreSubmodules`, renames). What you see is what gets committed or reset.
+- **How files are shown.** Paths start at the repository root. A renamed file is two lines: the old name (deleted) and the new one (new). A new folder is one line with its number of files: `drafts/  (3 files)`. Control characters in names are written out (`\n`).
+- **A failing `git status` is an error.** sq shows git's message and stops with exit code `1`. It never looks like a clean repository.
+- **Unknown options and extra arguments are errors.** Only `sq git clone` passes options on to git.
 
 ### `sq git -z [--no-fetch]`
 - Runs `git fetch --prune --quiet` (unless `--no-fetch` is passed; gracefully warns if offline).
-- Prints repository name, active branch, remote repository URL (sanitized of embedded HTTP credentials), active git identity (`user.name` & `user.email`), and sync status against upstream (`up to date`, `ahead` / unpushed, `behind` / incoming, or `diverged`).
+- Prints repository name, active branch, remote repository URL (sanitized of embedded HTTP credentials), active git identity (`user.name` & `user.email`), and sync status against upstream (`up to date`, `ahead` / unpushed, `behind` / incoming, or `diverged`). When the branch follows another branch of this repository (`git switch -c x --track develop`), a `⚠` says that this is no server.
 - Lists up to 15 unpushed commits (`@{u}..HEAD`) and incoming remote commits (`HEAD..@{u}`) with short SHA, relative time, and subject.
-- Groups working tree changes into `conflicts`, `staged`, `modified`, and `untracked`, plus stash count if any.
+- Groups working tree changes into `conflicts`, `staged`, `modified`, and `untracked`, plus stash count if any. Other git repositories inside this one and submodules with changes inside have their own groups.
+- Says when a rebase, merge, cherry-pick, revert, bisect or `git am` is not finished, with the commands to go on or to cancel it.
+- Warns about folders that git could not read.
 
 ### `sq git -s [message] [file...] [--allow-secret]`
-- **Secret Guard:** Scans the repository root via `y_secret::find_unencrypted_secrets` and aborts if any plaintext `.secret.yml`/`.secret.yaml` files exist (override with `--allow-secret`).
-- Aborts cleanly on detached `HEAD` or unresolved merge conflicts before staging.
-- If local working tree changes exist: runs `git add -A` and `git commit -m <message>` (defaults to `"updated"` when no message is given).
-- **Selected files:** trailing arguments that exist on disk or are tracked by git (so deleted files count) are treated as files to commit; the words before them are the message. Examples: `sq git -s "fix login" src/a.rs src/b.rs`, `sq git -s src/a.rs` (message `"updated"`). Use `--` to mark the files explicitly (`sq git -s "msg" -- <file...>`, or `sq git -s docs --` to use `docs` as the message). With files, it runs `git add -A -- <files>` and `git commit -m <message> -- <files>`, so only those files are committed even if others are staged, and aborts when the given files have no changes.
-- If no working tree changes exist: skips commit and pushes any unpushed commits directly (exits cleanly if already up to date).
-- Pushes with up to **3 attempts** on transient errors, sleeping **1 second** between retries (auto-sets `-u <remote> refs/heads/<branch>` when no upstream tracking branch exists).
+- **Without file names** it commits all changed files. **With file names** it commits only those, even if others are staged.
+- **Message and files:** the message comes first, the files last. Put the message in quotes: then everything after it must be a file.
+
+  | Command | Commits |
+  | :--- | :--- |
+  | `sq git -s "fix login"` | all changed files |
+  | `sq git -s "fix login" src/a.rs docs` | `src/a.rs` and the changed files in `docs/` |
+  | `sq git -s "fix login" 'src/*.rs'` | the changed files that match the pattern |
+  | `sq git -s "fix login" ':!notes.txt'` | all changed files except `notes.txt` |
+  | `sq git -s src/a.rs` | `src/a.rs`, with the message `"updated"` |
+  | `sq git -s "fix login" -- -odd-name.txt` | `-odd-name.txt` (`--` marks where the files start) |
+  | `sq git -s docs --` | all changed files, with the message `docs` |
+
+- **Every name must match a changed file.** Otherwise nothing is staged, committed or pushed. sq shows each wrong name, why it is wrong, and the closest changed path if there is one: `confg.yml  matches no changed file, did you mean config.yml?`
+- **Messages without quotes** (`sq git -s fix login`) work too. sq stops if a word looks like a file name (`confg.yml`, `src/x`), or if one of the last words is almost the name of a changed file or folder (`kub` for `kube`). A wrong name that looks like any other word cannot be noticed there, so use quotes when you name files.
+- **Secret guard, files:** stops if there is a plaintext `.secret.yml`/`.secret.yaml` in the repository folder, also if git ignores it. In folders named `target` or `node_modules` only the files count that git would commit.
+- **Secret guard, commits:** also checks every commit that is not on the remote yet, before the commit and again before the push. Encrypting or deleting a file later does not change older commits. sq names the commits and prints the command that turns them back into uncommitted changes. If the push would also send other branches, tags or submodules (`push.default=matching`, `remote.<name>.push`, `push.recurseSubmodules`, ...), their commits are checked too.
+- **What the remote has, only the remote knows.** The branches this clone remembers (`origin/main`) can be from another server: the address was changed, or pushes go to a `pushurl`. So when an old commit has a plaintext secret file, sq asks the address it is going to push to (`git ls-remote`) and stops if that commit is new there. If somebody else pushed since your last fetch, sq gets those commits first: no branch, tag or setting of yours changes. If the server does not answer, nothing is pushed.
+- `--allow-secret` skips both checks.
+- Stops before staging on a detached `HEAD`, on unresolved conflicts, and when single files are named during a merge or cherry-pick (git can only commit those as a whole).
+- Prints the files of the new commit (up to 50), how many changed files were left out, and what cannot be in it (changes inside a submodule).
+- If nothing changed: skips the commit and pushes any unpushed commits directly (exits cleanly if already up to date).
+- Pushes with up to **3 attempts** on transient errors, sleeping **1 second** between retries. A branch without an upstream is pushed with `-u <remote> refs/heads/<branch>`. The remote is the one git is set up to push this branch to (`branch.<name>.pushRemote`, `remote.pushDefault`, `branch.<name>.remote`), otherwise `origin`, otherwise the first one.
+- **`✓ pushed successfully` means that a server has this branch.** `git push` also ends without an error when its settings name only other branches (`push.default=matching`, `remote.<name>.push`), or when the branch follows a local one. Then sq prints `✗ NOT pushed`, the reason and the command that sends the branch, and exits with `1`.
 
 ### `sq git -p`
 - Runs `git pull --rebase --autostash` with up to **3 attempts** and **1-second sleep** on transient network errors.
 - Detects rebase conflicts immediately (without retrying) and instructs the user to resolve them.
+- **Local changes that cannot be put back:** git reports success even if the changes it had put aside conflict with the new commits. sq then lists the files with conflicts, says what to do, and exits with `1`. `✓ pulled successfully` means that nothing is open.
+- **Ignored files:** git writes over a file that is ignored here without a word when the new commits have one in the same place (somebody added your `local.cfg` to git). sq fetches first, and if there is such a file it lists it and stops before anything is changed.
 
 ### `sq git -r [-y|-f|--yes|--force]`
-- Runs best-effort `git fetch --quiet`, summarizes exactly how many unpushed commits, modified/staged files, and untracked items will be dropped, and prompts `proceed with hard reset? [y/N]:` unless `-y`/`-f`/`--yes`/`--force` is passed.
-- Executes `git reset --hard <target>` (`@{u}`, falling back to `<remote>/<branch>`, then `HEAD`) followed by `git clean -fd` at the repo root.
+- Runs best-effort `git fetch --quiet`. The target is `@{u}`, falling back to `origin/<branch>`, then `HEAD`.
+- **Shows the whole list first**, also with `-y`: the commits it drops (up to 15 by name), the changes it undoes (also in files marked `assume-unchanged`, which git does not show), the untracked files it deletes, and the ignored files it replaces because the target has a file in the same place (also one that you took out of git, or replaced by a folder). Then it asks `proceed with hard reset? [y/N]:` unless `-y`/`-f`/`--yes`/`--force` is passed.
+- Runs `git reset --hard <target>` and deletes the untracked files from the list, and nothing else. If another file in git changes while the question is open, it stops. A new untracked file stays.
+- **Never touched:** all other ignored files, other git repositories inside this one, and submodules (their files and the commit they are on). The repositories and the changed submodules are listed under `not touched`. If the target has files where another repository is, for example because you put a clone in the place of a folder or a link, sq stops: git would delete it with its whole history.
+- **Unfinished operations:** a hard reset ends a merge, or a cherry-pick or revert of one commit, and sq lists that too. It would leave a rebase, `git am`, a bisect, or a cherry-pick or revert of several commits behind. So sq stops and prints the command that cancels it (e.g. `git rebase --abort`).
+- After dropping commits it prints the command that brings them back (`git reset --hard <old commit>`).
+- It takes no file names. For one file: `git restore --staged --worktree -- <file>`.
 
 ### `sq git -b [branch]`
-- With `[branch]`: runs `git switch -- <branch>` directly (rejects leading `-`).
-- Without arguments: launches `fzf` grouped into `local` (with active branch marked `* `) and `remote` (excluding symbolic `HEAD` and branches already present locally), separated by a non-selectable blank separator (`S`). Selecting a remote branch runs `git switch --track -- <remote-branch>`.
+- With `[branch]`: runs `git switch --no-overwrite-ignore -- <branch>` directly (rejects leading `-`). A local file that git ignores here and that the other branch has is never replaced: git names it and stops.
+- Without arguments: launches `fzf` grouped into `local` (with active branch marked `* `) and `remote` (excluding symbolic `HEAD` and branches already present locally), separated by a non-selectable blank separator (`S`). Selecting a remote branch adds `--track`.
 
-### `sq git -d [-s|--staged|--cached] [path...]`
+### `sq git -d [-s|--staged|--cached] [--] [path...]`
 - Prints the full diff directly to stdout (no pager) with clean per-file headers (`<path>  +<added> -<deleted>` and `[new]`/`[deleted]`/`[renamed]`/`[binary]` badges), stripping noisy `diff --git`, `index`, `---`/`+++`, and `@@` boilerplate.
 - Renders aligned old/new line numbers with colorized `+` (green), `-` (red), and context lines, separated by `⋮` between hunks.
+- A path that does not exist is an error (with the closest changed path, if there is one). Untracked files have nothing to compare with; if there are no other changes, sq says how many there are.
 
 ### `sq git -l [count | -n <count>]`
 - Prints a compact, colored visual commit graph log (`git log --graph --decorate --color=always`, default `20` commits) showing short SHA, refs, subject, relative time, and author.
@@ -322,23 +358,36 @@ Implemented in `src/cli/git.rs` and `src/cli/git_account.rs`. Running `sq git` w
 
 Implemented in `src/cli/git_account.rs`. Encrypted personal access token storage under `~/.squirrel/git-account/` (`0700` directory, `0600` per-account JSON files containing plaintext metadata `name`, `username`, optional `display_name`, optional `email`, `updated_at`, plus `token_encrypted` protected with AES-256-GCM + PBKDF2-HMAC-SHA256 `# SQUIRREL:ENCRYPTED:v1:...`).
 
-**Zero Plaintext PAT on Disk & 1-Hour RAM-Only Cache:**
+**Zero Plaintext PAT on Disk & RAM-Only Cache:**
 - No plaintext PAT is ever written into `<repo>/.git/config` or passed in `git clone` URLs. Remote URLs stay clean (`https://github.com/owner/repo.git`).
 - Repositories cloned via `sq git clone` or updated via `sq git resolve` configure a host-scoped repo-local Git `credential.<protocol>://<host>.helper` chain (clearing legacy unscoped `credential.helper` entries written by earlier sq versions; a helper you configured for the repo yourself is kept):
   1. Empty `credential.<protocol>://<host>.helper = ""` to clear global/system helpers so credentials never leak to OS keychains or other accounts.
-  2. Per-account 1-hour RAM-only cache: `cache --timeout=3600 --socket='<sock>'` (`git-credential-cache` daemon stores the decrypted token in memory only and automatically expires after 1 hour).
+  2. Per-account RAM-only cache: `cache --timeout=3600 --socket='<sock>'`. The `git-credential-cache` daemon keeps the decrypted token in memory only, and drops it **one hour after its last use**. An editor that fetches every few minutes therefore keeps it there for good; `sq git account lock` clears it at once.
   3. On-demand decryption fallback: `!'<sq>' git account _credential --account '<name>' --protocol '<proto>' --host '<host>'` which verifies Git's stdin `protocol` and `host` match the configured target (preventing cross-host exfiltration or HTTP downgrade), prompts on `/dev/tty` for the encryption key, and decrypts `~/.squirrel/git-account/<name>` in memory.
 - Works seamlessly for both direct `git` commands (`git push`, `git pull`, `git fetch`) and `sq` commands (`sq git -z`, `sq git -s`, `sq git -p`).
 
 Subcommands:
 - **`sq git account`** *(no args)*: Opens an interactive `fzf` menu (`ls`, `add`, `edit`, `rm`, `lock`).
 - **`sq git account ls`:** Lists all stored accounts (`NAME`, `USERNAME`, `DISPLAY NAME`, `EMAIL`, `PATH`) without requiring decryption.
-- **`sq git account add`:** Prompts for username, hidden personal access token, account name (filename, e.g. `github-x`), optional display name (for `git config user.name`), optional email (for `git config user.email`), and a 2-prompt confirmed encryption key.
+- **`sq git account add`:** Prompts for username, hidden personal access token, account name (filename, e.g. `github-x`), optional display name (for `git config user.name`), optional email (for `git config user.email`), and a 2-prompt confirmed encryption key (at least 8 characters, and a warning below 12).
 - **`sq git account rm [name]`:** Removes a stored account via `fzf` (or by name) with `[y/N]` confirmation and evicts its RAM cache.
-- **`sq git account lock [name]`:** Immediately clears the 1-hour RAM-only credential cache for one account (or all cached accounts if omitted), forcing the next Git operation to prompt for the encryption key.
+- **`sq git account lock [name]`:** Immediately clears the RAM-only credential cache for one account (or all cached accounts if omitted), forcing the next Git operation to prompt for the encryption key.
 - **`sq git edit [name]`** *(alias: `sq git account edit`)*: Picks an account via `fzf`, prefills existing username/display name/email as defaults, prompts for a new PAT (or keeps the current one by decrypting it), prompts for a confirmed encryption key, atomically updates `~/.squirrel/git-account/<name>` (`0600`), and evicts the account's RAM cache.
-- **`sq git clone [url] [dir] [-a <account>] [git clone flags...]`:** Prompts for URL/dir if invoked without arguments, picks a stored account via `fzf`, decrypts the PAT once to prime the account's 1-hour RAM cache, clones using the clean URL (zero PAT on CLI or in `.git/config`), and configures repo-local `squirrel.account`, host-scoped `credential.<protocol>://<host>.useHttpPath = false` and `credential.<protocol>://<host>.helper` chain, and `user.name`/`user.email`.
-- **`sq git resolve [account] [-c|--choose] [-r <remote>]`:** Inside a git repo whose PAT has expired (or that still has an embedded plaintext PAT), auto-detects `squirrel.account` (or opens the `fzf` account picker with `-c`), decrypts and verifies access with `git ls-remote --heads` *before* mutating `.git/config`, scrubs any embedded credentials from both `remote.<remote>.url` and `remote.<remote>.pushurl`, configures the host-scoped repo-local credential helper chain, and primes the 1-hour RAM cache.
+- **`sq git clone [url] [dir] [-a <account>] [git clone flags...]`:** Prompts for URL/dir if invoked without arguments, picks a stored account via `fzf`, decrypts the PAT once to prime the account's RAM cache, clones using the clean URL (zero PAT on CLI or in `.git/config`, the host name in small letters), and configures repo-local `squirrel.account`, host-scoped `credential.<protocol>://<host>.useHttpPath = false` and `credential.<protocol>://<host>.helper` chain, and `user.name`/`user.email`.
+- **`sq git resolve [account] [-c|--choose] [-r <remote>]`:** Inside a git repo whose PAT has expired (or that still has an embedded plaintext PAT), auto-detects `squirrel.account` (or opens the `fzf` account picker with `-c`), decrypts and tests the PAT *before* mutating `.git/config`, scrubs any embedded credentials from both `remote.<remote>.url` and `remote.<remote>.pushurl`, configures the host-scoped repo-local credential helper chain, and primes the RAM cache.
+
+**What `resolve` tests** (`src/cli/git_account/verify.rs`): it asks the server for the list of branches twice, the way a fetch starts and the way a push starts. Nothing is pushed. Anyone can read a public repository, so a request that works proves nothing by itself. "Verified" means that the server asked for a login and accepted this PAT. A login from another place (another credential helper, `~/.netrc`) does not count.
+
+| Result | Meaning |
+| :--- | :--- |
+| `✓ token verified for <account>: it can read and push` | the PAT was accepted for both |
+| `✓ token verified for <account>: it can read, but NOT push` | the server refused the push; its message is shown |
+| `✓ token verified for <account>: it can push; reading works without it` | public repository, the PAT was accepted for pushing |
+| `✓ token verified for <account>: it can read; …` | the PAT was accepted for reading, and the rest of the line says why sq cannot tell about pushing (e.g. pushes go to another host) |
+| `⚠ token NOT verified for <account>: …` | nothing proved that the PAT works here, and the line says what was tested: the server refused a push with it, it never asked for a login, or pushes go to another host |
+| `✗ remote verification failed for <account>: …` | the server did not accept the PAT, or the repository cannot be read; nothing is changed, exit code `1` |
+
+With `⚠` the account is still configured and the exit code is `0`. If the remote has several addresses for pushing, only the first one is tested. Rules for single branches (protected branches) are not tested: the server checks those only when something is pushed.
 
 ---
 
@@ -349,11 +398,11 @@ Implemented in `src/cli/tmux.rs`:
 | Shortcut | Equivalent `tmux` Command | Notes |
 | :--- | :--- | :--- |
 | `sq tmux` | *(prints help)* | Shows shortcut guide without starting a session |
-| `sq tmux ls [-CC]` | `fzf` session picker -> `attach-session` / `switch-client` | Interactive session selector (uses `switch-client` inside `$TMUX`) |
+| `sq tmux ls [-CC]` | `fzf` session picker -> `attach-session` / `switch-client` | Interactive session selector (uses `switch-client` inside `$TMUX`). Asks tmux with `-u`: where `LANG` isn't set (a bare ssh command, cron, a container), tmux otherwise prints `_` for tabs and accents, and the list can't be read |
 | `sq tmux -s` / `--shortcuts` | *(prints cheatsheet)* | Categorized tmux keyboard shortcuts (`Ctrl+b ...`) |
 | `sq tmux ++<session>` | `tmux -CC new-session -A -s <session>` | Control mode (`-CC`) create/attach |
 | `sq tmux +<session>` | `tmux new-session -A -s <session>` | Create or attach to session |
-| `sq tmux -<session>` | `tmux kill-session -t <session>` | Kill specific session (`<session>` 2+ chars) |
+| `sq tmux -<session>` | `tmux kill-session -t <session>` | Kill specific session (`<session>` 2+ chars). `-f…`, `-L…`, `-S…` and `-T…` are also options of tmux: they kill a session when one has exactly this name, and are passed on otherwise |
 | `sq tmux .` | `tmux detach-client` | Detach from current session (requires `$TMUX`) |
 | `sq tmux -` / `--kill` | `tmux kill-session` | Kill current session (requires `$TMUX`) |
 | `sq tmux --split-b` / `--sb` | `tmux split-window -v` | Split pane to bottom (requires `$TMUX`) |

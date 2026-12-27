@@ -8,11 +8,16 @@
  */
 
 mod actions;
+mod args;
+mod confirm;
 mod direct;
 mod gate;
 mod help;
+mod manifest;
 mod pod_actions;
 pub mod secret_crypto;
+mod target;
+mod values;
 mod var;
 
 pub fn run(args: &[String]) {

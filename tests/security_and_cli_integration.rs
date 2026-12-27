@@ -876,3 +876,25 @@ fn test_port_lists_and_searches_listening_ports() {
     drop(local);
     assert_eq!(sq(&[&tcp]).status.code(), Some(1), "a free port is exit code 1");
 }
+
+/// A typo in a script must not look like success, and an odd argument must not end in a crash.
+#[test]
+fn test_unknown_command_and_odd_arguments() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = TempDir::new("unknown");
+    let sq = |args: &[&std::ffi::OsStr]| {
+        let out = sq_cmd(tmp.path(), tmp.path()).args(args).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let (code, stdout, stderr) = sq(&["y-secrets".as_ref()]);
+    assert_eq!((code, stdout.as_str()), (Some(1), ""), "{}", stderr);
+    assert!(stderr.contains("unknown command: y-secrets") && stderr.contains("sq y-secret"), "{}", stderr);
+    let (code, _, stderr) = sq(&["linux".as_ref(), "firewal".as_ref()]);
+    assert!(code == Some(1) && stderr.contains("sq linux firewall"), "{}", stderr);
+    let (code, _, stderr) = sq(&["ls".as_ref(), std::ffi::OsStr::from_bytes(b"caf\xe9")]);
+    assert!(code == Some(1) && stderr.contains("argument 2 is not valid UTF-8"), "{}", stderr);
+    for help in [&[][..], &["help".as_ref()], &["--help".as_ref()]] {
+        let (code, stdout, _) = sq(help);
+        assert!(code == Some(0) && stdout.contains("usage:"));
+    }
+}

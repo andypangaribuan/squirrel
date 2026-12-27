@@ -7,216 +7,243 @@
  * All Rights Reserved.
  */
 
-use super::{help, var};
+use super::args::PodsAction;
+use super::gate::Run;
+use super::{confirm, help, target, var};
+use crate::util::KubeTarget;
 use crate::{color, util};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
-pub(super) fn cli_kube_action_pods(
-    namespace: &str,
-    app_name: &str,
-    args: &[String],
-    log_excludes: &[String],
-    hide_app_datetime: bool,
-    cloud_sdk_container: &str,
-) {
-    let more_info = "run 'sq kube action pods --help' for more information";
+/// How long `pods delete` watches a pod before it reports that it is still stopping. The grace period of a pod can be much
+/// longer, and is no failure.
+const POD_DELETE_WAIT: Duration = Duration::from_secs(15);
 
-    if args.is_empty() {
-        let commands_hdr = color::bold_green("commands:");
-        let mut items = Vec::new();
-        for (c, d) in var::COMMAND_ACTION_PODS {
-            items.push((*c, d.to_string()));
-        }
-        let max_len = items.iter().map(|(c, _)| c.len()).max().unwrap_or(0);
-        util::print(format!("{}\n{}", commands_hdr, help::print_two_center(&items, max_len)));
-        return;
-    }
+pub(super) fn show_commands() {
+    let commands_hdr = color::bold_green("commands:");
+    let items: Vec<(&str, String)> = var::COMMAND_ACTION_PODS.iter().map(|(c, d)| (*c, d.to_string())).collect();
+    let max_len = items.iter().map(|(c, _)| c.len()).max().unwrap_or(0);
+    util::print(format!("{}\n{}", commands_hdr, help::print_two_center(&items, max_len)));
+}
 
-    match args[0].as_str() {
-        "ls" => {
-            let out = exec_kube_pods(namespace, &[app_name.to_string()], cloud_sdk_container);
-            util::print(out);
-        }
+pub(super) fn cli_kube_action_pods(run: &Run, action: &PodsAction) {
+    let app_name = run.app.as_str();
+    match action {
+        PodsAction::Overview => show_commands(),
 
-        "watch" => {
-            let mut inner_parts = vec![util::current_sq_bin(), "kube".to_string(), "pods".to_string()];
-            if !namespace.is_empty() {
-                inner_parts.push("-n".to_string());
-                inner_parts.push(util::shell_single_quote(namespace));
-            }
-            if !cloud_sdk_container.is_empty() {
-                inner_parts.push("--cloud-sdk-container".to_string());
-                inner_parts.push(util::shell_single_quote(cloud_sdk_container));
-            }
-            inner_parts.push(util::shell_single_quote(app_name));
-            let inner_cmd = inner_parts.join(" ");
-            let _ = std::process::Command::new("watch")
-                .args(["-t", "-n", "1", &inner_cmd])
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::inherit())
-                .stderr(std::process::Stdio::inherit())
-                .status();
-        }
+        PodsAction::Ls => util::print(exec_kube_pods(&run.namespace, std::slice::from_ref(&run.app), &run.target)),
 
-        "rollout" => {
-            let mut cmd = format!("kubectl rollout restart deploy {}", util::shell_single_quote(app_name));
-            if !namespace.is_empty() {
-                cmd.push_str(&format!(" -n {}", util::shell_single_quote(namespace)));
-            }
-            let (_, out) = util::exec_kube(&cmd, cloud_sdk_container, true, false);
-            util::print(out);
-        }
+        PodsAction::Watch => watch_pods(&run.namespace, std::slice::from_ref(&run.app), &run.target),
 
-        "delete" => {
-            let pod_arg = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            let pod_name = get_target_pod_name(namespace, app_name, pod_arg, cloud_sdk_container);
-            if !pod_name.is_empty() {
-                super::help::validate_kube_ident("pod name", &pod_name);
-                let mut cmd = format!("kubectl delete pods {}", util::shell_single_quote(&pod_name));
-                if !namespace.is_empty() {
-                    cmd.push_str(&format!(" -n {}", util::shell_single_quote(namespace)));
-                }
-                let (_, out) = util::exec_kube(&cmd, cloud_sdk_container, true, false);
-                util::print(out);
-            }
-        }
-
-        "exec" => {
-            let pod_arg = args.get(1).map(|s| s.as_str()).unwrap_or("");
-            let pod_name = get_target_pod_name(namespace, app_name, pod_arg, cloud_sdk_container);
-            if !pod_name.is_empty() {
-                super::help::validate_kube_ident("pod name", &pod_name);
-                let ns_flag = if namespace.is_empty() { String::new() } else { format!(" -n {}", util::shell_single_quote(namespace)) };
-                // One round trip: the pod picks bash when it has it, sh otherwise
-                // (previously a separate `kubectl exec ... -- bash -c exit` probe ran first).
-                let shell_pick = "command -v bash >/dev/null 2>&1 && exec bash || exec sh";
-                let exec_cmd = format!(
-                    "kubectl exec -it {} -c {}{} -- sh -c {}",
-                    util::shell_single_quote(&pod_name),
-                    util::shell_single_quote(app_name),
-                    ns_flag,
-                    util::shell_single_quote(shell_pick)
-                );
-                util::exec_kube_tty(&exec_cmd, cloud_sdk_container, false);
-            }
-        }
-
-        "scale" => {
-            let Some(scale_num) = args.get(1).and_then(|s| s.parse::<usize>().ok()) else {
-                eprintln!("{}", more_info);
-                std::process::exit(1);
-            };
-            let mut cmd = format!("kubectl scale --replicas={} {}", scale_num, util::shell_single_quote(&format!("deploy/{}", app_name)));
-            if !namespace.is_empty() {
-                cmd.push_str(&format!(" -n {}", util::shell_single_quote(namespace)));
-            }
-            let (_, out) = util::exec_kube(&cmd, cloud_sdk_container, true, false);
-            util::print(out);
-        }
-
-        "logs" => {
-            let mut all_excludes: Vec<String> = log_excludes.to_vec();
-            let mut since = "60m".to_string();
-            let mut hide_app_dt = hide_app_datetime;
-
-            let mut idx = 1;
-            while idx < args.len() {
-                let a = &args[idx];
-                if a == "--hide-app-datetime" {
-                    hide_app_dt = true;
-                    idx += 1;
-                } else if a == "--log-exclude" {
-                    if idx + 1 < args.len() {
-                        all_excludes.push(args[idx + 1].clone());
-                        idx += 2;
-                    } else {
-                        idx += 1;
-                    }
-                } else if let Some(val) = a.strip_prefix("--log-exclude=") {
-                    all_excludes.push(val.to_string());
-                    idx += 1;
-                } else if !a.starts_with('-') {
-                    since = a.clone();
-                    idx += 1;
-                } else {
-                    idx += 1;
+        PodsAction::Rollout => {
+            let mut namespace = run.namespace.clone();
+            // Without a terminal it goes on: scripts rely on that, and a restart replaces the pods one after the other
+            if !run.yes && confirm::has_terminal() {
+                namespace = namespace_to_work_in(run);
+                if !agrees(run, &namespace, &format!("restart the pods of deploy/{}, one after the other", app_name)) {
+                    return;
                 }
             }
+            let cmd = format!("kubectl rollout restart deploy {}{}", util::shell_single_quote(app_name), help::namespace_flag(&namespace));
+            let (_, out) = util::exec_kube(&cmd, &run.target, true, false);
+            util::print(out);
+        }
 
+        PodsAction::Delete(pod) => {
+            let namespace = namespace_to_work_in(run);
+            let pod_name = get_target_pod_name(&namespace, app_name, pod.as_deref(), &run.target);
+            if !run.yes && !agrees(run, &namespace, &format!("delete the pod {}, its deployment starts a new one", pod_name)) {
+                return;
+            }
+            match delete_pod(&pod_name, &namespace, &run.target) {
+                Ok(message) => util::print(message),
+                Err(e) => {
+                    eprintln!("{}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        PodsAction::Exec(pod) => {
+            let pod_name = get_target_pod_name(&run.namespace, app_name, pod.as_deref(), &run.target);
+            // One round trip: the pod picks bash when it has it, sh otherwise
+            // (previously a separate `kubectl exec ... -- bash -c exit` probe ran first).
+            let shell_pick = "command -v bash >/dev/null 2>&1 && exec bash || exec sh";
+            let exec_cmd = format!(
+                "kubectl exec -it {} -c {}{} -- sh -c {}",
+                util::shell_single_quote(&pod_name),
+                util::shell_single_quote(app_name),
+                help::namespace_flag(&run.namespace),
+                util::shell_single_quote(shell_pick)
+            );
+            util::exec_kube_tty(&exec_cmd, &run.target, false);
+        }
+
+        PodsAction::Scale(replicas) => {
+            let mut namespace = run.namespace.clone();
+            if *replicas == 0 {
+                namespace = namespace_to_work_in(run);
+                if !run.yes && !agrees(run, &namespace, &format!("scale deploy/{} to 0: every pod stops, the app is down", app_name)) {
+                    return;
+                }
+            }
+            let deploy = util::shell_single_quote(&format!("deploy/{}", app_name));
+            let cmd = format!("kubectl scale --replicas={} {}{}", replicas, deploy, help::namespace_flag(&namespace));
+            let (_, out) = util::exec_kube(&cmd, &run.target, true, false);
+            util::print(out);
+        }
+
+        PodsAction::Logs(since) => {
+            let since = since.as_deref().unwrap_or("60m");
             let mut exclude_flags = String::new();
-            for exc in &all_excludes {
+            for exc in &run.log_excludes {
                 let converted = convert_like_to_regex(exc);
                 if !converted.is_empty() {
                     exclude_flags.push_str(&format!(" -e {}", util::shell_single_quote(&converted)));
                 }
             }
 
-            let hide_app_dt_sed = if hide_app_dt {
+            let hide_app_dt_sed = if run.hide_app_datetime {
                 " s/ [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]+ ([+-][0-9]{2}:[0-9]{2}|Z) / /g;"
             } else {
                 ""
             };
 
-            let ns_flag = if namespace.is_empty() { String::new() } else { format!("-n {} ", util::shell_single_quote(namespace)) };
             let esc = "\x1b";
             let sed_script = format!(
                 "s/{}-([a-zA-Z0-9-]+)/\\1/g; s/ ({}\\[[0-9;]*m)*{}({}\\[[0-9;]*m)*//g; s/ ›.*$//g;{} s/([0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})T([0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}})\\.[0-9]+([+-][0-9]{{2}}:[0-9]{{2}}|Z)/{}\\[34m\\1 \\2 \\3{}\\[0m/g",
                 app_name, esc, app_name, esc, hide_app_dt_sed, esc, esc
             );
             let stern_cmd = format!(
-                "stern --color always {}{} -c {} -l {} -t --since {}{} 2>&1 | sed -E -u {}",
-                ns_flag,
+                "stern --color always{} {} -c {} -l {} -t --since {}{} 2>&1 | sed -E -u {}",
+                help::namespace_flag(&run.namespace),
                 util::shell_single_quote(app_name),
                 util::shell_single_quote(app_name),
                 util::shell_single_quote(&format!("app={}", app_name)),
-                util::shell_single_quote(&since),
+                util::shell_single_quote(since),
                 exclude_flags,
                 util::shell_single_quote(&sed_script)
             );
-            util::exec_kube_stream(&stern_cmd, cloud_sdk_container, false);
+            util::exec_kube_stream(&stern_cmd, &run.target, false);
         }
 
-        "events" => {
-            let is_watch = args.iter().any(|a| a == "--watch");
-            if is_watch {
-                let mut sq_cmd =
-                    format!("unbuffer {} kube action --app {} --yml dep", util::current_sq_bin(), util::shell_single_quote(app_name));
-                if !namespace.is_empty() {
-                    sq_cmd.push_str(&format!(" --namespace {}", util::shell_single_quote(namespace)));
-                }
-                if !cloud_sdk_container.is_empty() {
-                    sq_cmd.push_str(&format!(" --cloud-sdk-container {}", util::shell_single_quote(cloud_sdk_container)));
-                }
-                sq_cmd.push_str(" pods events");
-                let _ = std::process::Command::new("watch")
-                    .args(["-c", "-t", "-n", "1", &sq_cmd])
-                    .stdin(std::process::Stdio::inherit())
-                    .stdout(std::process::Stdio::inherit())
-                    .stderr(std::process::Stdio::inherit())
-                    .status();
-            } else {
-                exec_pods_events(namespace, app_name, cloud_sdk_container);
+        PodsAction::Events { watch: false } => exec_pods_events(&run.namespace, app_name, &run.target),
+
+        PodsAction::Events { watch: true } => {
+            let mut sq_cmd = vec![format!("unbuffer {} kube action --yml dep", util::current_sq_bin())];
+            sq_cmd.push(format!("--app {}", util::shell_single_quote(app_name)));
+            if !run.namespace.is_empty() {
+                sq_cmd.push(format!("--namespace {}", util::shell_single_quote(&run.namespace)));
             }
-        }
-
-        unknown => {
-            eprintln!("Unknown pods command: {}\n{}", unknown, more_info);
-            std::process::exit(1);
+            sq_cmd.extend(target::options_of(&run.target));
+            sq_cmd.push("pods events".to_string());
+            run_watch(&["-c", "-t", "-n", "1", &sq_cmd.join(" ")]);
         }
     }
 }
 
-pub(super) fn exec_kube_pods(namespace: &str, deploy_names: &[String], cloud_sdk_container: &str) -> String {
+/// The namespace of a command that asks first. The question has to name one, so the default of the context is looked up when
+/// none was typed; the command then gets exactly that one.
+fn namespace_to_work_in(run: &Run) -> String {
+    if run.yes || !run.namespace.is_empty() {
+        return run.namespace.clone();
+    }
+    target::default_namespace(&run.target).unwrap_or_else(|e| help::fail(&e))
+}
+
+fn agrees(run: &Run, namespace: &str, action: &str) -> bool {
+    confirm::go_on(&confirm::Question { target: &run.target, namespace, app: &run.app, action })
+}
+
+/// `sq kube pods` once per second. `watch` starts a new `sq` every time; the context goes along with it, so that the
+/// screen does not jump to another cluster when the active context changes.
+pub(super) fn watch_pods(namespace: &str, deploy_names: &[String], target: &KubeTarget) {
+    let mut sq_cmd = vec![format!("{} kube pods{}", util::current_sq_bin(), help::namespace_flag(namespace))];
+    sq_cmd.extend(target::options_of(target));
+    sq_cmd.extend(deploy_names.iter().map(|name| util::shell_single_quote(name)));
+    run_watch(&["-t", "-n", "1", &sq_cmd.join(" ")]);
+}
+
+fn run_watch(args: &[&str]) {
+    // `watch` hands sq a pipe instead of the terminal: without this the colors would be gone
+    if let Err(e) = std::process::Command::new("watch").args(args).env("SQ_COLOR", "always").status() {
+        help::fail(&format!("cannot start 'watch': {} (see 'sq prereq --check')", e));
+    }
+}
+
+/// Deletes a pod and reports what became of it. kubectl itself waits for the whole grace period of the pod; the timeout that
+/// ends every kubectl call of sq would then turn a pod that needs a minute to stop into a failure.
+fn delete_pod(pod_name: &str, namespace: &str, target: &KubeTarget) -> Result<String, String> {
+    let (name, ns_flag) = (util::shell_single_quote(pod_name), help::namespace_flag(namespace));
+    let (err, out) = util::exec_kube(&format!("kubectl delete pods {}{} --wait=false", name, ns_flag), target, false, false);
+    if err {
+        return Err(out.trim_end().to_string());
+    }
+
+    let fields = "{.kind} {.metadata.deletionTimestamp} {.metadata.deletionGracePeriodSeconds}";
+    // Nothing is printed once the pod is gone; `echo` keeps a warning on stderr from being taken for the answer
+    let query = format!("kubectl get pods {}{} --ignore-not-found -o jsonpath='{}' && echo", name, ns_flag, fields);
+    let started = Instant::now();
+    let mut is_announced = false;
+    loop {
+        let (err, out) = util::exec_kube(&query, target, false, false);
+        let state = if err { PodState::Unknown(out.trim().to_string()) } else { pod_state(&out) };
+        if state == PodState::Gone || started.elapsed() >= POD_DELETE_WAIT {
+            return Ok(state.message(pod_name));
+        }
+        if !is_announced {
+            eprintln!("{}", color::gray(&format!("pod \"{}\" is stopping, waiting up to {} s", pod_name, POD_DELETE_WAIT.as_secs())));
+            is_announced = true;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum PodState {
+    Gone,
+    /// Still there, with the grace period it was given, in seconds.
+    Stopping(String),
+    Unknown(String),
+}
+
+/// Reads `<kind> <deletion time> <grace period>`, or nothing when there is no such pod.
+fn pod_state(out: &str) -> PodState {
+    match out.split_whitespace().collect::<Vec<_>>()[..] {
+        [] => PodState::Gone,
+        // Not being deleted: the new pod of a StatefulSet, which has the name of the old one
+        [_kind] => PodState::Gone,
+        [_kind, _deleted_at, grace] => PodState::Stopping(grace.to_string()),
+        _ => PodState::Unknown(out.trim().to_string()),
+    }
+}
+
+impl PodState {
+    fn message(&self, pod_name: &str) -> String {
+        match self {
+            PodState::Gone => format!("pod \"{}\" deleted", pod_name),
+            PodState::Stopping(grace) => format!(
+                "pod \"{}\" is still terminating: it has {} s to stop by itself (grace period), then it is removed; see 'pods ls'",
+                pod_name, grace
+            ),
+            PodState::Unknown(answer) => {
+                format!("pod \"{}\": the cluster accepted the deletion, but cannot tell whether the pod is gone: {}", pod_name, answer)
+            }
+        }
+    }
+}
+
+pub(super) fn exec_kube_pods(namespace: &str, deploy_names: &[String], target: &KubeTarget) -> String {
     let mut results = Vec::new();
     let mut handles = Vec::new();
 
     for app_name in deploy_names {
         let ns = namespace.to_string();
         let app = app_name.to_string();
-        let container = cloud_sdk_container.to_string();
-        handles.push(thread::spawn(move || get_info_pods(&ns, &app, &container)));
+        let target = target.clone();
+        handles.push(thread::spawn(move || get_info_pods(&ns, &app, &target)));
     }
 
     for h in handles {
@@ -228,45 +255,41 @@ pub(super) fn exec_kube_pods(namespace: &str, deploy_names: &[String], cloud_sdk
     results.join("\n\n\n\n")
 }
 
-fn get_target_pod_name(namespace: &str, app_name: &str, pod_arg: &str, cloud_sdk_container: &str) -> String {
-    if !pod_arg.is_empty() {
-        return format!("{}-{}", app_name, pod_arg);
+/// `<app>-<pod>` for a pod that was named, else the first pod of the app.
+fn get_target_pod_name(namespace: &str, app_name: &str, pod: Option<&str>, target: &KubeTarget) -> String {
+    if let Some(pod) = pod {
+        let pod_name = format!("{}-{}", app_name, pod);
+        help::validate_kube_ident("pod name", &pod_name);
+        return pod_name;
     }
 
-    let cmd = if namespace.is_empty() {
-        format!("kubectl get pod -l app={}", app_name)
-    } else {
-        format!("kubectl get pod -n {} -l app={}", namespace, app_name)
-    };
-
-    let (err, out) = util::exec_kube(&cmd, cloud_sdk_container, false, false);
+    let cmd = format!("kubectl get pod{} -l app={}", help::namespace_flag(namespace), app_name);
+    let (err, out) = util::exec_kube(&cmd, target, false, false);
     if err {
         if !out.trim().is_empty() {
             eprintln!("{}", color::red(out.trim()));
         }
         std::process::exit(1);
     }
-    if out.is_empty() {
-        return String::new();
-    }
 
     let hdrs = vec!["NAME", "READY", "STATUS", "RESTARTS", "AGE"];
-    let loaded = util::table_loader(&out, &hdrs);
-    if loaded.is_empty() {
-        return String::new();
+    let first = util::table_loader(&out, &hdrs).first().and_then(|row| row.get("NAME").cloned()).unwrap_or_default();
+    if first.is_empty() {
+        let place = if namespace.is_empty() { String::new() } else { format!(" in the namespace {}", namespace) };
+        help::fail(&format!("there is no pod with the label app={}{}", app_name, place));
     }
-
-    loaded[0].get("NAME").cloned().unwrap_or_default()
+    help::validate_kube_ident("pod name", &first);
+    first
 }
 
-fn exec_pods_events(namespace: &str, app_name: &str, cloud_sdk_container: &str) {
+fn exec_pods_events(namespace: &str, app_name: &str, target: &KubeTarget) {
     let cmd = if namespace.is_empty() {
         format!("kubectl get pod -l app={}", app_name)
     } else {
         format!("kubectl get pod -n {} -l app={}", namespace, app_name)
     };
 
-    let (err, out) = util::exec_kube(&cmd, cloud_sdk_container, false, false);
+    let (err, out) = util::exec_kube(&cmd, target, false, false);
     if err {
         if !out.trim().is_empty() {
             eprintln!("{}", color::red(out.trim()));
@@ -287,7 +310,7 @@ fn exec_pods_events(namespace: &str, app_name: &str, cloud_sdk_container: &str) 
 
     for pod_name in pod_names {
         let ns = namespace.to_string();
-        let container = cloud_sdk_container.to_string();
+        let target = target.clone();
         handles.push(thread::spawn(move || {
             let desc_cmd = if ns.is_empty() {
                 format!("kubectl describe pods {}", util::shell_single_quote(&pod_name))
@@ -295,7 +318,7 @@ fn exec_pods_events(namespace: &str, app_name: &str, cloud_sdk_container: &str) 
                 format!("kubectl describe pods -n {} {}", util::shell_single_quote(&ns), util::shell_single_quote(&pod_name))
             };
 
-            let (desc_err, desc_out) = util::exec_kube(&desc_cmd, &container, false, false);
+            let (desc_err, desc_out) = util::exec_kube(&desc_cmd, &target, false, false);
             if desc_err {
                 let mut header = color::bold_green(&pod_name);
                 if !desc_out.trim().is_empty() {
@@ -381,7 +404,7 @@ fn exec_pods_events(namespace: &str, app_name: &str, cloud_sdk_container: &str) 
     util::print(outputs.join("\n\n"));
 }
 
-fn get_info_pods(namespace: &str, app_name: &str, cloud_sdk_container: &str) -> String {
+fn get_info_pods(namespace: &str, app_name: &str, target: &KubeTarget) -> String {
     let hpa_res = Arc::new(Mutex::new((Vec::<String>::new(), Vec::<Vec<String>>::new())));
     let pod_items_res = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
     let pod_err_res = Arc::new(Mutex::new(String::new()));
@@ -394,11 +417,11 @@ fn get_info_pods(namespace: &str, app_name: &str, cloud_sdk_container: &str) -> 
     {
         let ns = namespace.to_string();
         let app = app_name.to_string();
-        let container = cloud_sdk_container.to_string();
+        let target = target.clone();
         let hpa_res_clone = Arc::clone(&hpa_res);
         handles.push(thread::spawn(move || {
             let cmd = if ns.is_empty() { format!("kubectl get hpa {}", app) } else { format!("kubectl get hpa -n {} {}", ns, app) };
-            let (err, out) = util::exec_kube(&cmd, &container, false, false);
+            let (err, out) = util::exec_kube(&cmd, &target, false, false);
             if !err && !out.is_empty() {
                 let hdrs = vec!["NAME", "TARGETS", "MINPODS", "MAXPODS", "REPLICAS"];
                 let loaded = util::table_loader(&out, &hdrs);
@@ -425,13 +448,13 @@ fn get_info_pods(namespace: &str, app_name: &str, cloud_sdk_container: &str) -> 
     {
         let ns = namespace.to_string();
         let app = app_name.to_string();
-        let container = cloud_sdk_container.to_string();
+        let target = target.clone();
         let pod_items_clone = Arc::clone(&pod_items_res);
         let pod_err_clone = Arc::clone(&pod_err_res);
         handles.push(thread::spawn(move || {
             let cmd =
                 if ns.is_empty() { format!("kubectl get pod -l app={}", app) } else { format!("kubectl get pod -n {} -l app={}", ns, app) };
-            let (err, out) = util::exec_kube(&cmd, &container, false, false);
+            let (err, out) = util::exec_kube(&cmd, &target, false, false);
             if err {
                 if !out.to_lowercase().contains("no resources found") && !out.trim().is_empty() {
                     let mut guard = pod_err_clone.lock().unwrap();
@@ -451,12 +474,12 @@ fn get_info_pods(namespace: &str, app_name: &str, cloud_sdk_container: &str) -> 
     {
         let ns = namespace.to_string();
         let app = app_name.to_string();
-        let container = cloud_sdk_container.to_string();
+        let target = target.clone();
         let top_items_clone = Arc::clone(&top_items_res);
         handles.push(thread::spawn(move || {
             let cmd =
                 if ns.is_empty() { format!("kubectl top pod -l app={}", app) } else { format!("kubectl top pod -n {} -l app={}", ns, app) };
-            let (err, out) = util::exec_kube(&cmd, &container, false, false);
+            let (err, out) = util::exec_kube(&cmd, &target, false, false);
             if !err && !out.is_empty() {
                 let hdrs = vec!["NAME", "CPU(cores)", "MEMORY(bytes)"];
                 let loaded = util::table_loader(&out, &hdrs);
@@ -477,7 +500,7 @@ fn get_info_pods(namespace: &str, app_name: &str, cloud_sdk_container: &str) -> 
     {
         let ns = namespace.to_string();
         let app = app_name.to_string();
-        let container = cloud_sdk_container.to_string();
+        let target = target.clone();
         let img_items_clone = Arc::clone(&img_items_res);
         handles.push(thread::spawn(move || {
             let cmd = if ns.is_empty() {
@@ -485,7 +508,7 @@ fn get_info_pods(namespace: &str, app_name: &str, cloud_sdk_container: &str) -> 
             } else {
                 format!("kubectl get pods -o custom-columns='NAME:.metadata.name,IMAGES:.spec.containers[*].image,CREATION:.metadata.creationTimestamp' -n {} -l app={}", ns, app)
             };
-            let (err, out) = util::exec_kube(&cmd, &container, false, false);
+            let (err, out) = util::exec_kube(&cmd, &target, false, false);
             if !err && !out.is_empty() {
                 let hdrs = vec!["NAME", "IMAGES", "CREATION"];
                 let loaded = util::table_loader(&out, &hdrs);
@@ -615,4 +638,19 @@ fn convert_like_to_regex(pattern: &str) -> String {
     }
 
     regex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_pod_that_is_stopping_is_not_a_failure() {
+        assert_eq!(pod_state(""), PodState::Gone);
+        assert_eq!(pod_state("Pod  "), PodState::Gone, "the next pod of a StatefulSet has the same name");
+        let stopping = pod_state("Pod 2026-12-24T10:00:00Z 60");
+        assert_eq!(stopping, PodState::Stopping("60".to_string()));
+        assert!(stopping.message("demo-api-x").contains("still terminating: it has 60 s"));
+        assert!(matches!(pod_state("Error from server: something else"), PodState::Unknown(_)));
+    }
 }

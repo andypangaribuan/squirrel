@@ -10,7 +10,7 @@
 use crate::{color, util};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
-use std::io::IsTerminal;
+use std::io::{ErrorKind, IsTerminal};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -102,24 +102,24 @@ pub fn run(args: &[String]) {
         rows: Vec::new(),
         dir_count: 0,
         file_count: 0,
-        total_bytes: 0,
+        total: DirSize::default(),
         root_failed: false,
     };
 
     if is_root_dir {
         if calc_size {
-            ctx.total_bytes = ctx.get_dir_size(target_path, 0);
+            ctx.total = ctx.get_dir_size(target_path, 0);
         }
         ctx.walk_dir(target_path, 1, "");
         if ctx.root_failed {
             std::process::exit(1);
         }
         if calc_size && let Some(&cached) = ctx.dir_size_cache.get(target_path) {
-            ctx.total_bytes = cached;
+            ctx.total = cached;
         }
     } else {
         ctx.file_count = 1;
-        ctx.total_bytes = target_lstat.len();
+        ctx.total.bytes = target_lstat.len();
         let sz_str = format_size(target_lstat.len(), use_color);
         let name = target_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| target.clone());
         let nm_str = format_name(&name, &target_lstat, target_path, use_color);
@@ -129,8 +129,8 @@ pub fn run(args: &[String]) {
     let d_label = if ctx.dir_count == 1 { "dir" } else { "dirs" };
     let f_label = if ctx.file_count == 1 { "file" } else { "files" };
     let mut summary = format!("{} {}, {} {}", ctx.dir_count, d_label, ctx.file_count, f_label);
-    if ctx.file_count > 0 || (calc_size && ctx.dir_count > 0) {
-        summary.push_str(&format!(" · {}", human_size(ctx.total_bytes)));
+    if ctx.file_count > 0 || (calc_size && ctx.dir_count > 0) || ctx.total.incomplete {
+        summary.push_str(&format!(" · {}", ctx.total.in_words()));
     }
 
     println!("{} {}", paint(BOLD_CYAN, &display_path, use_color), paint(LIGHT_GRAY, &format!("({})", summary), use_color));
@@ -145,31 +145,69 @@ pub fn run(args: &[String]) {
     for (sz_str, nm_str) in ctx.rows {
         println!("{}  {}", sz_str, nm_str);
     }
+    if ctx.total.incomplete {
+        eprintln!("ls: some folders can't be read by this user (try sudo): ? is an unknown size, ≥ is at least that much");
+    }
+}
+
+/// The size of everything in a folder, as far as this user can see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct DirSize {
+    bytes: u64,
+    /// Something in it can't be read: the real size is more than `bytes`, nobody knows how much.
+    incomplete: bool,
+}
+
+impl DirSize {
+    fn add(&mut self, other: DirSize) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.incomplete |= other.incomplete;
+    }
+
+    /// For the column: `1.2 MB`, `≥1.2 MB`, `?`.
+    fn in_column(self, use_color: bool) -> String {
+        match (self.incomplete, self.bytes) {
+            (false, bytes) => format_size(bytes, use_color),
+            (true, 0) => paint(LIGHT_GRAY, &format!("{:>8}", "?"), use_color),
+            (true, bytes) => {
+                let (text, unit) = human_size_parts(bytes);
+                paint(size_color(unit), &format!("{:>8}", format!("≥{}", text)), use_color)
+            }
+        }
+    }
+
+    fn in_words(self) -> String {
+        match (self.incomplete, self.bytes) {
+            (false, bytes) => human_size(bytes),
+            (true, 0) => "size unknown".to_string(),
+            (true, bytes) => format!("at least {}", human_size(bytes)),
+        }
+    }
 }
 
 struct WalkContext {
     max_depth: usize,
     use_color: bool,
     calc_size: bool,
-    dir_size_cache: HashMap<PathBuf, u64>,
+    dir_size_cache: HashMap<PathBuf, DirSize>,
     rows: Vec<(String, String)>,
     dir_count: usize,
     file_count: usize,
-    total_bytes: u64,
+    total: DirSize,
     root_failed: bool,
 }
 
 impl WalkContext {
     /// Iterative post-order directory size calculation: closes each ReadDir immediately (zero FD exhaustion)
     /// and tracks visited (dev, ino) pairs on Unix to avoid bind-mount loops and hardlink double-counting.
-    fn get_dir_size(&mut self, root: &Path, root_depth: usize) -> u64 {
+    fn get_dir_size(&mut self, root: &Path, root_depth: usize) -> DirSize {
         if let Some(&cached) = self.dir_size_cache.get(root) {
             return cached;
         }
 
         enum Frame {
             Enter(PathBuf, usize),
-            Exit(PathBuf, usize, Vec<PathBuf>, u64),
+            Exit(PathBuf, usize, Vec<PathBuf>, DirSize),
         }
 
         #[cfg(unix)]
@@ -177,7 +215,7 @@ impl WalkContext {
         #[cfg(unix)]
         let mut seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
 
-        let mut local_sizes: HashMap<PathBuf, u64> = HashMap::new();
+        let mut local_sizes: HashMap<PathBuf, DirSize> = HashMap::new();
         let mut stack: Vec<Frame> = vec![Frame::Enter(root.to_path_buf(), root_depth)];
 
         while let Some(frame) = stack.pop() {
@@ -191,43 +229,49 @@ impl WalkContext {
                     if let Ok(meta) = fs::metadata(&dir)
                         && !visited_dirs.insert((meta.dev(), meta.ino()))
                     {
-                        local_sizes.insert(dir, 0);
+                        local_sizes.insert(dir, DirSize::default());
                         continue;
                     }
 
-                    let mut direct_bytes: u64 = 0;
+                    let mut direct = DirSize::default();
                     let mut child_dirs: Vec<PathBuf> = Vec::new();
 
-                    if let Ok(entries) = fs::read_dir(&dir) {
-                        for entry in entries.flatten() {
-                            let p = entry.path();
-                            let Ok(meta) = fs::symlink_metadata(&p) else {
-                                continue;
-                            };
-                            if meta.file_type().is_dir() {
-                                child_dirs.push(p);
-                            } else {
-                                #[cfg(unix)]
-                                if meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino())) {
-                                    continue;
+                    // what was deleted in the meantime has no size; anything else that can't be read has an unknown one
+                    match fs::read_dir(&dir) {
+                        Ok(entries) => {
+                            for entry in entries {
+                                let (p, meta) = match entry.and_then(|e| Ok((e.path(), fs::symlink_metadata(e.path())?))) {
+                                    Ok(found) => found,
+                                    Err(e) => {
+                                        direct.incomplete |= e.kind() != ErrorKind::NotFound;
+                                        continue;
+                                    }
+                                };
+                                if meta.file_type().is_dir() {
+                                    child_dirs.push(p);
+                                } else {
+                                    #[cfg(unix)]
+                                    if meta.nlink() > 1 && !seen_hardlinks.insert((meta.dev(), meta.ino())) {
+                                        continue;
+                                    }
+                                    direct.bytes = direct.bytes.saturating_add(meta.len());
                                 }
-                                direct_bytes = direct_bytes.saturating_add(meta.len());
                             }
                         }
+                        Err(e) => direct.incomplete = e.kind() != ErrorKind::NotFound,
                     }
 
                     // Drop ReadDir before descending into children
                     let children_for_exit = child_dirs.clone();
-                    stack.push(Frame::Exit(dir, depth, children_for_exit, direct_bytes));
+                    stack.push(Frame::Exit(dir, depth, children_for_exit, direct));
                     for child in child_dirs {
                         stack.push(Frame::Enter(child, depth + 1));
                     }
                 }
-                Frame::Exit(dir, depth, child_dirs, direct_bytes) => {
-                    let mut total = direct_bytes;
+                Frame::Exit(dir, depth, child_dirs, direct) => {
+                    let mut total = direct;
                     for child in child_dirs {
-                        let csz = local_sizes.remove(&child).or_else(|| self.dir_size_cache.get(&child).copied()).unwrap_or(0);
-                        total = total.saturating_add(csz);
+                        total.add(local_sizes.remove(&child).or_else(|| self.dir_size_cache.get(&child).copied()).unwrap_or_default());
                     }
                     if depth <= self.max_depth {
                         self.dir_size_cache.insert(dir.clone(), total);
@@ -237,7 +281,16 @@ impl WalkContext {
             }
         }
 
-        local_sizes.get(root).copied().or_else(|| self.dir_size_cache.get(root).copied()).unwrap_or(0)
+        local_sizes.get(root).copied().or_else(|| self.dir_size_cache.get(root).copied()).unwrap_or_default()
+    }
+
+    /// A line in the list that is not an entry, but says why there is none.
+    fn push_note(&mut self, depth: usize, prefix: &str, note: &str) {
+        let connector = if depth == 1 { String::new() } else { format!("{}└── ", prefix) };
+        self.rows.push((
+            paint(LIGHT_GRAY, &format!("{:>8}", "-"), self.use_color),
+            paint(LIGHT_GRAY, &format!("{}({})", connector, note), self.use_color),
+        ));
     }
 
     fn walk_dir(&mut self, dir_path: &Path, depth: usize, prefix: &str) {
@@ -249,26 +302,25 @@ impl WalkContext {
                     self.root_failed = true;
                     return;
                 }
-                let connector = "└── ";
-                let dash = paint(LIGHT_GRAY, &format!("{:>8}", "-"), self.use_color);
-                let reason = format!("({})", e.kind());
-                let msg = format!(
-                    "{}{}",
-                    paint(LIGHT_GRAY, &format!("{}{}", prefix, connector), self.use_color),
-                    paint(LIGHT_GRAY, &reason, self.use_color)
-                );
-                self.rows.push((dash, msg));
+                self.push_note(depth, prefix, &e.kind().to_string());
                 return;
             }
         };
 
         let mut dirs: Vec<(String, PathBuf, Metadata)> = Vec::new();
         let mut files: Vec<(String, PathBuf, Metadata)> = Vec::new();
+        let mut unreadable: Vec<ErrorKind> = Vec::new();
 
         for entry in entries.flatten() {
             let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                continue;
+            let meta = match fs::symlink_metadata(&p) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => {
+                    // a folder without the x permission: its names can be listed, but not what they are
+                    unreadable.push(e.kind());
+                    continue;
+                }
             };
             let name = entry.file_name().to_string_lossy().to_string();
             if meta.file_type().is_dir() {
@@ -284,7 +336,7 @@ impl WalkContext {
         let mut ordered = dirs;
         ordered.extend(files);
 
-        let total_items = ordered.len();
+        let total_items = ordered.len() + usize::from(!unreadable.is_empty());
         for (idx, (name, path, meta)) in ordered.into_iter().enumerate() {
             let is_last = idx + 1 == total_items;
             let is_dir = meta.file_type().is_dir();
@@ -292,14 +344,13 @@ impl WalkContext {
             let sz_str = if is_dir {
                 self.dir_count += 1;
                 if self.calc_size {
-                    let dsz = self.get_dir_size(&path, depth);
-                    format_size(dsz, self.use_color)
+                    self.get_dir_size(&path, depth).in_column(self.use_color)
                 } else {
                     paint(LIGHT_GRAY, &format!("{:>8}", "-"), self.use_color)
                 }
             } else {
                 self.file_count += 1;
-                self.total_bytes = self.total_bytes.saturating_add(meta.len());
+                self.total.add(DirSize { bytes: meta.len(), incomplete: false });
                 format_size(meta.len(), self.use_color)
             };
 
@@ -318,6 +369,10 @@ impl WalkContext {
             if is_dir && depth < self.max_depth {
                 self.walk_dir(&path, depth + 1, &child_prefix);
             }
+        }
+        if let Some(why) = unreadable.first() {
+            let label = if unreadable.len() == 1 { "entry" } else { "entries" };
+            self.push_note(depth, prefix, &format!("{} {}: {}", unreadable.len(), label, why));
         }
     }
 }
@@ -428,7 +483,8 @@ usage: sq ls [path] [options]
 
 {options}
   --d<number>   number of directory levels to display (default: 1)
-  --size        calculate and display recursive directory sizes
+  --size        calculate and display recursive directory sizes; what this user can't read is not counted:
+                ? is an unknown size, ≥1.2 MB is at least 1.2 MB
   -h, --help    show this help message
 
 {examples}
@@ -456,6 +512,79 @@ mod tests {
         assert_eq!(human_size_parts(1_048_452), ("1.0 MB".to_string(), "MB"));
         assert_eq!(human_size_parts(5 * 1024 * 1024), ("5.0 MB".to_string(), "MB"));
         assert_eq!(human_size_parts(2 * 1024 * 1024 * 1024), ("2.0 GB".to_string(), "GB"));
+    }
+
+    /// A walk as `sq ls <dir> --size --d<depth>` does it: the total, and the rows without colors.
+    fn walk(dir: &Path, max_depth: usize) -> (DirSize, Vec<String>) {
+        let mut ctx = WalkContext {
+            max_depth,
+            use_color: false,
+            calc_size: true,
+            dir_size_cache: HashMap::new(),
+            rows: Vec::new(),
+            dir_count: 0,
+            file_count: 0,
+            total: DirSize::default(),
+            root_failed: false,
+        };
+        let total = ctx.get_dir_size(dir, 0);
+        ctx.walk_dir(dir, 1, "");
+        (total, ctx.rows.into_iter().map(|(size, name)| format!("{} {}", size, name)).collect())
+    }
+
+    #[test]
+    fn test_size_of_folders_that_cannot_be_read() {
+        // SAFETY: geteuid() takes no arguments and can't fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return eprintln!("skipped: root can read every folder");
+        }
+        let tmp = crate::temp::TempDir::new().unwrap();
+        let root = tmp.path().join("root");
+        let chmod = |dir: &str, mode: u32| fs::set_permissions(root.join(dir), fs::Permissions::from_mode(mode)).unwrap();
+        for (dir, bytes) in [("open", 3 * 1024), ("closed", 5000), ("part", 7 * 1024), ("part/closed", 5000), ("names", 5000)] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("file"), vec![0; bytes]).unwrap();
+        }
+        let complete = walk(&root, 1);
+        chmod("closed", 0o000);
+        chmod("part/closed", 0o000);
+        chmod("names", 0o444); // the names in it can be listed, the files not looked at
+        let shallow = walk(&root, 1);
+        let deep = walk(&root, 3);
+        let names = walk(&root.join("names"), 1);
+        ["closed", "part/closed", "names"].iter().for_each(|dir| chmod(dir, 0o755));
+
+        assert_eq!(complete.0, DirSize { bytes: 10 * 1024 + 15000, incomplete: false });
+        assert_eq!(complete.1, ["  4.9 KB closed/", "  4.9 KB names/", "  3.0 KB open/", "   12 KB part/"]);
+        assert_eq!(shallow.0, DirSize { bytes: 10 * 1024, incomplete: true });
+        assert_eq!(shallow.1, ["       ? closed/", "       ? names/", "  3.0 KB open/", " ≥7.0 KB part/"]);
+        assert_eq!(
+            deep.1,
+            [
+                "       ? closed/",
+                "       - └── (permission denied)",
+                "       ? names/",
+                "       - └── (1 entry: permission denied)",
+                "  3.0 KB open/",
+                "  3.0 KB └── file",
+                " ≥7.0 KB part/",
+                "       ? ├── closed/",
+                "       - │   └── (permission denied)",
+                "  7.0 KB └── file",
+            ]
+        );
+        assert_eq!(names, (DirSize { bytes: 0, incomplete: true }, vec!["       - (1 entry: permission denied)".to_string()]));
+    }
+
+    #[test]
+    fn test_dir_size_in_words() {
+        let size = |bytes, incomplete| DirSize { bytes, incomplete }.in_words();
+        assert_eq!(size(0, false), "0 B");
+        assert_eq!(size(0, true), "size unknown");
+        assert_eq!(size(1536, false), "1.5 KB");
+        assert_eq!(size(1536, true), "at least 1.5 KB");
+        // the widest value still fits the column
+        assert_eq!(DirSize { bytes: 1000 * 1024, incomplete: true }.in_column(false), "≥1000 KB");
     }
 
     #[test]

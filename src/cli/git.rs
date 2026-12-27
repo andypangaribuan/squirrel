@@ -7,7 +7,7 @@
  * All Rights Reserved.
  */
 
-use crate::cli::{git_account, y_secret};
+use crate::cli::git_account;
 use crate::{color, util};
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -16,9 +16,20 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+mod reset;
+mod save;
+mod secrets;
+mod select;
+mod status;
+
+pub use status::show as show_path;
+use status::{Status, Unfinished, show};
+
 const RETRY_MAX_ATTEMPTS: usize = 3;
 const RETRY_DELAY_SECS: u64 = 1;
 const DEFAULT_LOG_COUNT: usize = 20;
+/// Git's id for a folder without files: what a branch without commits is compared with
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 const GIT_MENU_GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
@@ -63,9 +74,9 @@ fn dispatch_git(cmd: &str, args: &[String]) {
     match cmd {
         "-z" => run_gitz(args),
         "-d" => run_gitd(args),
-        "-s" => run_gits(args),
+        "-s" => save::run_gits(args),
         "-p" => run_gitp(args),
-        "-r" => run_gitr(args),
+        "-r" => reset::run_gitr(args),
         "-b" => run_gitb(args),
         "-l" => run_gitl(args),
         "account" => git_account::run_git_account(args),
@@ -241,6 +252,8 @@ pub fn run_gitz(args: &[String]) {
             return;
         } else if arg == "--no-fetch" {
             no_fetch = true;
+        } else {
+            reject_argument(arg, print_gitz_help);
         }
     }
 
@@ -259,7 +272,8 @@ pub fn run_gitz(args: &[String]) {
     let repo_name = get_repo_name();
     let branch = get_current_branch();
     let upstream = get_upstream_ref();
-    let remote_url = get_remote_url(upstream.as_deref());
+    let follows_local = upstream.is_some() && is_upstream_local();
+    let remote_url = get_remote_url(upstream.as_deref().filter(|_| !follows_local));
     let git_user = get_git_identity();
 
     let mut lines: Vec<String> = Vec::new();
@@ -280,19 +294,26 @@ pub fn run_gitz(args: &[String]) {
     let mut behind: usize = 0;
 
     if let Some(ref up) = upstream {
-        let (a, b) = get_ahead_behind(up);
-        ahead = a;
-        behind = b;
+        let compared = get_ahead_behind(up);
+        (ahead, behind) = compared.clone().unwrap_or_default();
 
-        let sync_status = match (ahead, behind) {
-            (0, 0) => color::green(&format!("✓ up to date with {}", up)),
-            (a, 0) => color::yellow(&format!("↑ {} unpushed commit{} (ahead of {})", a, plural(a), up)),
-            (0, b) => color::bold_red(&format!("↓ {} incoming commit{} (behind {})", b, plural(b), up)),
-            (a, b) => color::bold_red(&format!("⇅ diverged from {} (↑ {} ahead, ↓ {} behind)", up, a, b)),
+        let sync_status = match compared {
+            Ok((0, 0)) => color::green(&format!("✓ up to date with {}", up)),
+            Ok((a, 0)) => color::yellow(&format!("↑ {} unpushed commit{} (ahead of {})", a, plural(a), up)),
+            Ok((0, b)) => color::bold_red(&format!("↓ {} incoming commit{} (behind {})", b, plural(b), up)),
+            Ok((a, b)) => color::bold_red(&format!("⇅ diverged from {} (↑ {} ahead, ↓ {} behind)", up, a, b)),
+            Err(e) => color::yellow(&format!("⚠ cannot compare with {}: {}", up, e.lines().next().unwrap_or_default())),
         };
         lines.push(format!("  {}", sync_status));
+        if follows_local {
+            lines.push(format!("  {}", color::yellow(&format!("⚠ {} is a branch of this repository, not of a server", up))));
+        }
     } else {
         lines.push(format!("  {}", color::yellow("⚠ no upstream tracking branch configured")));
+    }
+    for op in read_unfinished() {
+        let (go_on, cancel) = op.commands();
+        lines.push(format!("  {}", color::yellow(&format!("⚠ {} is not finished: '{}' or '{}'", op.name(), go_on, cancel))));
     }
 
     if ahead > 0
@@ -321,37 +342,16 @@ pub fn run_gitz(args: &[String]) {
         }
     }
 
-    let (_, status_out, _) = git_cmd_readonly(&["-c", "core.quotePath=false", "status", "--porcelain=v1"]);
-    let parsed = parse_porcelain_status(&status_out);
-
     lines.push(String::new());
-    if parsed.is_clean() {
-        lines.push(color::green("✓ working tree clean"));
-    } else {
-        if !parsed.conflicts.is_empty() {
-            lines.push(color::bold_red(&format!("conflicts ({}):", parsed.conflicts.len())));
-            for file in &parsed.conflicts {
-                lines.push(format!("  {}  {}", color::bold_red("U"), file));
-            }
-        }
-        if !parsed.staged.is_empty() {
-            lines.push(color::bold_green(&format!("staged ({}):", parsed.staged.len())));
-            for (code, file) in &parsed.staged {
-                lines.push(format!("  {}  {}", color::green(&code.to_string()), file));
-            }
-        }
-        if !parsed.unstaged.is_empty() {
-            lines.push(color::yellow(&format!("modified ({}):", parsed.unstaged.len())));
-            for (code, file) in &parsed.unstaged {
-                let badge = if *code == 'D' { color::red("D") } else { color::yellow(&code.to_string()) };
-                lines.push(format!("  {}  {}", badge, file));
-            }
-        }
-        if !parsed.untracked.is_empty() {
-            lines.push(color::cyan(&format!("untracked ({}):", parsed.untracked.len())));
-            for file in &parsed.untracked {
-                lines.push(format!("  {}  {}", color::cyan("?"), file));
-            }
+    let changes = status::read().and_then(|status| {
+        let untracked = status::group_untracked(&get_repo_root(), &status.untracked)?;
+        Ok(render_status(&status, &untracked))
+    });
+    match changes {
+        Ok(changes) => lines.extend(changes),
+        Err(e) => {
+            util::print(lines.join("\n"));
+            fail(&format!("Error running git status: {}", e));
         }
     }
 
@@ -365,184 +365,69 @@ pub fn run_gitz(args: &[String]) {
     util::print(lines.join("\n"));
 }
 
-pub fn run_gits(args: &[String]) {
-    let mut allow_secret = false;
-    let mut positional: Vec<String> = Vec::new();
-    let mut explicit_paths: Option<Vec<String>> = None;
-    for arg in args {
-        if let Some(paths) = explicit_paths.as_mut() {
-            paths.push(arg.clone());
-        } else if arg == "-h" || arg == "--help" {
-            print_gits_help();
-            return;
-        } else if arg == "--allow-secret" {
-            allow_secret = true;
-        } else if arg == "--" {
-            explicit_paths = Some(Vec::new());
-        } else {
-            positional.push(arg.clone());
-        }
+/// The working tree part of `sq git -z`: every change git knows of, in the groups people think in.
+fn render_status(status: &Status, untracked: &[status::Untracked]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if status.is_clean() {
+        lines.push(match status.warnings.is_empty() {
+            true => color::green("✓ working tree clean"),
+            false => color::yellow("no changes found, but git could not read everything:"),
+        });
     }
-
-    ensure_git_repo();
-
-    // Paths come after `--`, or are the trailing arguments that name a file or directory
-    // (existing on disk or known to git, so deleted files count too).
-    let (msg_parts, paths) = match explicit_paths {
-        Some(paths) => (positional, paths),
-        None => split_message_and_paths(&positional, is_commit_path),
-    };
-
-    let Some(branch) = get_symbolic_branch() else {
-        eprintln!("{}", color::bold_red("✗ aborted: HEAD is detached — checkout a branch before running 'sq git -s'"));
-        std::process::exit(1);
-    };
-
-    let (_, status_out, _) = git_cmd_readonly(&["-c", "core.quotePath=false", "status", "--porcelain=v1"]);
-    let parsed_status = parse_porcelain_status(&status_out);
-    if !parsed_status.conflicts.is_empty() {
-        eprintln!("{}", color::bold_red("✗ aborted: unresolved merge conflict(s) detected:"));
-        for path in &parsed_status.conflicts {
-            eprintln!("  {}", color::red(path));
-        }
-        eprintln!("{}", color::yellow("Resolve conflicts before running 'sq git -s'."));
-        std::process::exit(1);
+    if !status.conflicts.is_empty() {
+        lines.push(color::bold_red(&format!("conflicts ({}):", status.conflicts.len())));
+        lines.extend(status.conflicts.iter().map(|path| format!("  {}  {}", change_badge('U'), show(path))));
     }
-
-    if !allow_secret {
-        let repo_root = get_repo_root();
-        let unencrypted = y_secret::find_unencrypted_secrets(&repo_root);
-        if !unencrypted.is_empty() {
-            eprintln!("{}", color::bold_red("✗ aborted: unencrypted secret file(s) detected:"));
-            for path in &unencrypted {
-                eprintln!("  {}", color::red(path));
-            }
-            eprintln!("{}", color::yellow("Run 'sq y-secret -x' to encrypt them, or pass '--allow-secret' to override."));
-            std::process::exit(1);
-        }
+    let staged: Vec<_> = status.tracked.iter().filter(|c| c.staged != '.').collect();
+    if !staged.is_empty() {
+        lines.push(color::bold_green(&format!("staged ({}):", staged.len())));
+        lines.extend(staged.iter().map(|c| format!("  {}  {}", color::green(&c.staged.to_string()), show(&c.path))));
     }
-
-    let message = resolve_commit_message(&msg_parts);
-    let upstream = get_upstream_ref();
-
-    if !paths.is_empty() {
-        let mut status_args = vec!["-c", "core.quotePath=false", "status", "--porcelain=v1", "--"];
-        status_args.extend(paths.iter().map(|p| p.as_str()));
-        let (status_ok, path_status, status_err) = git_cmd_readonly(&status_args);
-        if !status_ok {
-            eprintln!("{}", color::bold_red(&format!("Error running git status: {}", status_err.trim())));
-            std::process::exit(1);
-        }
-        if path_status.trim().is_empty() {
-            eprintln!("{}", color::bold_red(&format!("✗ aborted: no changes to commit in: {}", paths.join(" "))));
-            std::process::exit(1);
-        }
+    let modified: Vec<_> = status.tracked.iter().filter(|c| c.unstaged != '.').collect();
+    if !modified.is_empty() {
+        lines.push(color::yellow(&format!("modified ({}):", modified.len())));
+        lines.extend(modified.iter().map(|c| format!("  {}  {}", change_badge(c.unstaged), show(&c.path))));
     }
-
-    let has_changes = !parsed_status.is_clean();
-
-    if has_changes {
-        let mut add_args = vec!["add", "-A"];
-        if !paths.is_empty() {
-            add_args.push("--");
-            add_args.extend(paths.iter().map(|p| p.as_str()));
-        }
-        let (add_ok, _, add_err) = git_cmd(&add_args);
-        if !add_ok {
-            eprintln!("{}", color::bold_red(&format!("Error running git add -A: {}", add_err.trim())));
-            std::process::exit(1);
-        }
-
-        // With paths, `git commit -- <paths>` commits only those paths, even if other files are staged.
-        let mut commit_args = vec!["commit", "-m", message.as_str()];
-        if !paths.is_empty() {
-            commit_args.push("--");
-            commit_args.extend(paths.iter().map(|p| p.as_str()));
-        }
-        let (commit_ok, commit_out, commit_err) = git_cmd(&commit_args);
-        if !commit_ok {
-            let detail = if !commit_err.trim().is_empty() { commit_err.trim() } else { commit_out.trim() };
-            eprintln!("{}", color::bold_red(&format!("Error running git commit: {}", detail)));
-            std::process::exit(1);
-        }
-
-        let summary = commit_out.lines().next().unwrap_or("committed").trim();
-        println!("{} {}", color::green("✓ committed:"), summary);
-    } else {
-        let (has_head, _, _) = git_cmd_readonly(&["rev-parse", "--verify", "HEAD"]);
-        if !has_head {
-            println!("{}", color::green("✓ nothing to commit (repository has no commits yet)"));
-            return;
-        }
-
-        let has_unpushed = match &upstream {
-            Some(up) => get_ahead_behind(up).0 > 0,
-            None => true,
-        };
-
-        if !has_unpushed {
-            println!("{}", color::green("✓ nothing to commit, branch is up to date"));
-            return;
-        }
-
-        println!("{}", color::cyan("no local changes to commit — pushing unpushed commits..."));
+    if !untracked.is_empty() {
+        lines.push(color::cyan(&format!("untracked ({}):", status.untracked.len())));
+        lines.extend(untracked.iter().map(|entry| format!("  {}  {}", color::cyan("?"), entry.label())));
     }
-
-    let push_args: Vec<String> = if upstream.is_some() {
-        vec!["push".to_string()]
-    } else {
-        let Some(remote) = resolve_default_remote() else {
-            eprintln!("{}", color::bold_red("✗ no git remote configured; add one before pushing"));
-            std::process::exit(1);
-        };
-        vec!["push".to_string(), "-u".to_string(), "--".to_string(), remote, format!("refs/heads/{}", branch)]
-    };
-    let push_arg_refs: Vec<&str> = push_args.iter().map(|s| s.as_str()).collect();
-
-    for attempt in 1..=RETRY_MAX_ATTEMPTS {
-        println!("{}", color::gray(&format!("pushing (attempt {}/{})...", attempt, RETRY_MAX_ATTEMPTS)));
-        let (ok, out, err) = git_cmd(&push_arg_refs);
-        if ok {
-            println!("{}", color::bold_green("✓ pushed successfully"));
-            if !out.trim().is_empty() {
-                println!("{}", color::gray(out.trim()));
-            }
-            return;
-        }
-
-        let combined = format!("{}\n{}", err.trim(), out.trim());
-        let raw_err = if !err.trim().is_empty() { err.trim() } else { out.trim() };
-        let err_msg = git_account::redact_url_creds_in_text(raw_err);
-        eprintln!("{}", color::red(&err_msg));
-
-        if !is_transient_git_error(&combined) {
-            std::process::exit(1);
-        }
-
-        if attempt < RETRY_MAX_ATTEMPTS {
-            eprintln!("{}", color::yellow(&format!("push failed (transient), retrying in {}s...", RETRY_DELAY_SECS)));
-            thread::sleep(Duration::from_secs(RETRY_DELAY_SECS));
-        }
+    if !status.nested.is_empty() {
+        lines.push(color::cyan(&format!("other git repositories in here ({}):", status.nested.len())));
+        lines.extend(status.nested.iter().map(|path| format!("  {}  {}/", color::cyan("?"), show(path))));
     }
-
-    eprintln!("{}", color::bold_red(&format!("✗ git push failed after {} attempts", RETRY_MAX_ATTEMPTS)));
-    std::process::exit(1);
+    if !status.dirty_submodules.is_empty() {
+        lines.push(color::yellow(&format!("submodules with changes inside ({}):", status.dirty_submodules.len())));
+        lines.extend(status.dirty_submodules.iter().map(|path| format!("  {}  {}", color::yellow("M"), show(path))));
+    }
+    lines.extend(status.warnings.iter().map(|warning| color::yellow(&format!("⚠ {}", warning))));
+    lines
 }
 
 pub fn run_gitp(args: &[String]) {
-    for arg in args {
-        if arg == "-h" || arg == "--help" {
-            print_gitp_help();
-            return;
-        }
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        print_gitp_help();
+        return;
+    }
+    if let Some(arg) = args.first() {
+        reject_argument(arg, print_gitp_help);
     }
 
     ensure_git_repo();
+    let old_stash = commit_id("refs/stash");
 
     for attempt in 1..=RETRY_MAX_ATTEMPTS {
         println!("{}", color::gray(&format!("pulling with rebase & autostash (attempt {}/{})...", attempt, RETRY_MAX_ATTEMPTS)));
-        let (ok, out, err) = git_cmd(&["pull", "--rebase", "--autostash"]);
+        let (ok, out, err) = match fetch_incoming() {
+            Ok(Incoming::Nothing) => {
+                println!("{}", color::green("✓ already up to date"));
+                return;
+            }
+            Ok(Incoming::Commits | Incoming::Unknown) => git_cmd(&["pull", "--rebase", "--autostash"]),
+            Err(e) => (false, String::new(), e),
+        };
         if ok {
+            stop_on_stuck_autostash(old_stash.as_deref());
             let trimmed = out.trim();
             if trimmed.lines().any(|l| l.trim().eq_ignore_ascii_case("already up to date.")) {
                 println!("{}", color::green("✓ already up to date"));
@@ -560,9 +445,13 @@ pub fn run_gitp(args: &[String]) {
         let err_msg = git_account::redact_url_creds_in_text(raw_err);
         eprintln!("{}", color::red(&err_msg));
 
-        if is_rebase_in_progress() || is_rebase_conflict(&combined) {
+        if is_rebase_in_progress() {
             eprintln!("{}", color::bold_red("✗ rebase conflict detected — resolve conflicts manually, then run 'git rebase --continue'"));
+            eprintln!("{}", color::yellow("(or go back to how it was before the pull: 'git rebase --abort')"));
             std::process::exit(1);
+        }
+        if is_rebase_conflict(&combined) {
+            fail("✗ not pulled: resolve the open conflicts first ('sq git -z' lists them), then run 'git add <file>'");
         }
 
         if !is_transient_git_error(&combined) {
@@ -579,136 +468,68 @@ pub fn run_gitp(args: &[String]) {
     std::process::exit(1);
 }
 
-pub fn run_gitr(args: &[String]) {
-    let mut skip_confirm = false;
-    for arg in args {
-        if arg == "-h" || arg == "--help" {
-            print_gitr_help();
-            return;
-        } else if arg == "-y" || arg == "--yes" || arg == "-f" || arg == "--force" {
-            skip_confirm = true;
-        } else if arg.starts_with('-') {
-            eprintln!("{}", color::bold_red(&format!("Unknown option: {}", arg)));
-            print_gitr_help();
-            std::process::exit(1);
-        }
-    }
+/// What a pull is going to bring.
+enum Incoming {
+    Nothing,
+    Commits,
+    /// There is nothing to compare with, or something is in the way that git has to explain
+    Unknown,
+}
 
-    ensure_git_repo();
-
-    let branch = get_current_branch();
-    let (fetch_ok, _, fetch_err) = git_cmd(&["fetch", "--quiet"]);
-    if !fetch_ok {
-        let safe_err = git_account::redact_url_creds_in_text(&fetch_err);
-        eprintln!(
-            "{} {}",
-            color::yellow("⚠ git fetch failed (remote ref may be stale):"),
-            color::gray(safe_err.lines().next().unwrap_or("fetch failed").trim())
-        );
-    }
-
-    let (has_head, _, _) = git_cmd_readonly(&["rev-parse", "--verify", "HEAD"]);
-
-    let target = if let Some(up) = get_upstream_ref() {
-        up
-    } else if has_head {
-        let origin_branch = format!("origin/{}", branch);
-        let (exists, _, _) = git_cmd_readonly(&["rev-parse", "--verify", "--", &origin_branch]);
-        if exists {
-            origin_branch
-        } else {
-            eprintln!("{}", color::yellow("⚠ no upstream branch found; resetting working tree to local HEAD"));
-            "HEAD".to_string()
-        }
-    } else {
-        "HEAD".to_string()
+/// Fetches, and stops when the new commits would write over a local file that git ignores: git does that without a word.
+/// `Err` is what git said when it could not fetch.
+fn fetch_incoming() -> Result<Incoming, String> {
+    let status = read_status();
+    let Some(upstream) = get_upstream_ref().filter(|_| status.conflicts.is_empty() && read_unfinished().is_empty()) else {
+        return Ok(Incoming::Unknown);
     };
-
-    let (unpushed, behind) = if !has_head || target == "HEAD" { (0, 0) } else { get_ahead_behind(&target) };
-    let (_, status_out, _) = git_cmd_readonly(&["-c", "core.quotePath=false", "status", "--porcelain=v1"]);
-    let parsed = parse_porcelain_status(&status_out);
-
-    let mut tracked_set: HashSet<&str> = HashSet::new();
-    for p in &parsed.conflicts {
-        tracked_set.insert(p.as_str());
+    let (ok, _, err) = git_cmd(&["fetch", "--quiet"]);
+    if !ok {
+        return Err(err);
     }
-    for (_, p) in &parsed.staged {
-        tracked_set.insert(p.as_str());
+    let (Some(new), true) = (commit_id("@{u}"), has_head()) else {
+        return Ok(Incoming::Unknown);
+    };
+    match get_ahead_behind(&new) {
+        Ok((_, 0)) => return Ok(Incoming::Nothing),
+        Ok(_) => {}
+        Err(_) => return Ok(Incoming::Unknown),
     }
-    for (_, p) in &parsed.unstaged {
-        tracked_set.insert(p.as_str());
-    }
-    let tracked_changes = tracked_set.len();
-    let untracked_changes = parsed.untracked.len();
 
-    if unpushed == 0 && behind == 0 && tracked_changes == 0 && untracked_changes == 0 {
-        println!("{}", color::green("✓ nothing to reset, repository is already clean"));
+    let replaced = reset::ignored_in_the_way(&get_repo_root(), &upstream, &new, None, &status);
+    let replaced = replaced.unwrap_or_else(|e| fail(&format!("✗ not pulled: {}", e)));
+    if replaced.is_empty() {
+        return Ok(Incoming::Commits);
+    }
+    eprintln!("{}", color::bold_red(&format!("✗ not pulled: {} has files of its own in the place of these ignored files:", upstream)));
+    for entry in &replaced {
+        eprintln!("  {}  {}", color::red("!"), entry.label());
+    }
+    eprintln!("{}", color::yellow("Move them somewhere else, or delete them, then run 'sq git -p' again."));
+    std::process::exit(1);
+}
+
+/// `git pull --autostash` also reports success when it could not put the local changes back.
+fn stop_on_stuck_autostash(old_stash: Option<&str>) {
+    let conflicts = read_status().conflicts;
+    let is_kept = commit_id("refs/stash").is_some_and(|stash| Some(stash.as_str()) != old_stash);
+    if conflicts.is_empty() && !is_kept {
         return;
     }
-
-    let mut summary_parts = Vec::new();
-    if unpushed > 0 {
-        summary_parts.push(format!("{} unpushed commit{}", unpushed, plural(unpushed)));
-    }
-    if behind > 0 {
-        summary_parts.push(format!("fast-forward {} incoming commit{}", behind, plural(behind)));
-    }
-    if tracked_changes > 0 {
-        summary_parts.push(format!("{} modified/staged file{}", tracked_changes, plural(tracked_changes)));
-    }
-    if untracked_changes > 0 {
-        summary_parts.push(format!("{} untracked item{}", untracked_changes, plural(untracked_changes)));
-    }
-
-    if !skip_confirm {
-        println!("{} {} -> reset to {}", color::yellow("will apply:"), color::bold_red(&summary_parts.join(", ")), color::cyan(&target));
-        print!("proceed with hard reset? [y/N]: ");
-        let _ = io::stdout().flush();
-
-        let mut input = String::new();
-        if io::stdin().read_line(&mut input).is_err() {
-            eprintln!("{}", color::yellow("cancelled"));
-            return;
-        }
-        let ans = input.trim().to_lowercase();
-        if ans != "y" && ans != "yes" {
-            println!("{}", color::yellow("cancelled"));
-            return;
-        }
-    }
-
-    let mut reset_line = String::new();
-    if has_head {
-        if target.starts_with('-') {
-            eprintln!("{}", color::bold_red(&format!("Refusing invalid reset target: {}", target)));
-            std::process::exit(1);
-        }
-        let (reset_ok, reset_out, reset_err) = git_cmd(&["reset", "--hard", &target, "--"]);
-        if !reset_ok {
-            eprintln!("{}", color::bold_red(&format!("Error running git reset --hard {}: {}", target, reset_err.trim())));
-            std::process::exit(1);
-        }
-        reset_line = reset_out.lines().next().unwrap_or("").trim().to_string();
-    }
-
-    let repo_root = get_repo_root();
-    let repo_root_str = repo_root.to_string_lossy().to_string();
-    let (clean_ok, clean_out, clean_err) = git_cmd(&["-C", &repo_root_str, "clean", "-fd"]);
-    if !clean_ok {
-        eprintln!("{}", color::bold_red(&format!("Error running git clean -fd: {}", clean_err.trim())));
+    if conflicts.is_empty() {
+        eprintln!("{}", color::bold_red("✗ pulled, but your local changes could not be put back"));
+        eprintln!("{}", color::yellow("They are in the stash. To try again: git stash pop"));
         std::process::exit(1);
     }
-
-    if has_head {
-        println!("{} {} {}", color::bold_green("✓ hard reset to"), color::cyan(&target), color::gray(&reset_line));
-    } else {
-        println!("{}", color::bold_green("✓ cleaned untracked files"));
+    eprintln!("{}", color::bold_red("✗ pulled, but your local changes conflict with the new commits:"));
+    for path in &conflicts {
+        eprintln!("  {}  {}", change_badge('U'), show(path));
     }
-
-    let removed_count = clean_out.lines().filter(|l| !l.trim().is_empty()).count();
-    if removed_count > 0 {
-        println!("{}", color::yellow(&format!("  cleaned {} untracked item{}", removed_count, plural(removed_count))));
+    eprintln!("{}", color::yellow("Fix the marked places in these files, then mark them as done: git add <file>"));
+    if is_kept {
+        eprintln!("{}", color::yellow("Your changes are also in the stash. Delete them there when everything is fixed: git stash drop"));
     }
+    std::process::exit(1);
 }
 
 pub fn run_gitb(args: &[String]) {
@@ -717,11 +538,9 @@ pub fn run_gitb(args: &[String]) {
         if arg == "-h" || arg == "--help" {
             print_gitb_help();
             return;
-        } else if arg.starts_with('-') {
-            eprintln!("{}", color::bold_red(&format!("Unknown option: {}", arg)));
-            print_gitb_help();
-            std::process::exit(1);
-        } else if direct.is_none() {
+        } else if arg.starts_with('-') || direct.is_some() {
+            reject_argument(arg, print_gitb_help);
+        } else {
             direct = Some(arg.clone());
         }
     }
@@ -734,8 +553,11 @@ pub fn run_gitb(args: &[String]) {
     }
 
     let current = get_current_branch();
-    let (_, local_out, _) = git_cmd_readonly(&["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
-    let (_, remote_out, _) = git_cmd_readonly(&["for-each-ref", "--format=%(refname:short)\t%(symref)", "refs/remotes"]);
+    let (local_ok, local_out, local_err) = git_cmd_readonly(&["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+    let (remote_ok, remote_out, remote_err) = git_cmd_readonly(&["for-each-ref", "--format=%(refname:short)\t%(symref)", "refs/remotes"]);
+    if !local_ok || !remote_ok {
+        fail(&format!("Error reading the branches: {}", format!("{}{}", local_err, remote_err).trim()));
+    }
 
     let local_branches: Vec<String> = local_out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     let local_set: HashSet<&str> = local_branches.iter().map(|s| s.as_str()).collect();
@@ -853,31 +675,32 @@ pub fn run_gitb(args: &[String]) {
 }
 
 pub fn run_gitl(args: &[String]) {
-    let mut count = DEFAULT_LOG_COUNT;
+    let mut count: Option<usize> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
         if arg == "-h" || arg == "--help" {
             print_gitl_help();
             return;
-        } else if arg == "-n" {
+        } else if arg == "-n" && count.is_none() {
             if i + 1 >= args.len() {
                 eprintln!("{}", color::bold_red("Error: -n requires a positive integer count"));
                 std::process::exit(1);
             }
             match args[i + 1].parse::<usize>() {
-                Ok(n) if n > 0 && n <= i32::MAX as usize => count = n,
+                Ok(n) if n > 0 && n <= i32::MAX as usize => count = Some(n),
                 _ => {
                     eprintln!("{}", color::bold_red(&format!("Invalid commit count: '{}'", args[i + 1])));
                     std::process::exit(1);
                 }
             }
             i += 2;
-        } else if let Ok(n) = arg.parse::<usize>()
+        } else if count.is_none()
+            && let Ok(n) = arg.parse::<usize>()
             && n > 0
             && n <= i32::MAX as usize
         {
-            count = n;
+            count = Some(n);
             i += 1;
         } else {
             eprintln!("{}", color::bold_red(&format!("Invalid argument: '{}'", arg)));
@@ -888,7 +711,7 @@ pub fn run_gitl(args: &[String]) {
 
     ensure_git_repo();
 
-    let count_arg = format!("-{}", count);
+    let count_arg = format!("-{}", count.unwrap_or(DEFAULT_LOG_COUNT));
     let status = Command::new("git")
         .args([
             "log",
@@ -916,42 +739,57 @@ pub fn run_gitl(args: &[String]) {
 pub fn run_gitd(args: &[String]) {
     let mut staged_only = false;
     let mut paths: Vec<String> = Vec::new();
+    let mut options_end = false;
 
     for arg in args {
-        if arg == "-h" || arg == "--help" {
+        if options_end {
+            paths.push(arg.clone());
+        } else if arg == "-h" || arg == "--help" {
             print_gitd_help();
             return;
         } else if arg == "--staged" || arg == "--cached" || arg == "-s" {
             staged_only = true;
+        } else if arg == "--" {
+            options_end = true;
+        } else if arg.starts_with('-') {
+            reject_option(arg, print_gitd_help);
         } else {
             paths.push(arg.clone());
         }
     }
 
     ensure_git_repo();
+    stop_on_unknown_paths(&paths);
 
-    let mut diff_args: Vec<String> = vec![
-        "--no-pager".into(),
-        "-c".into(),
-        "diff.mnemonicPrefix=false".into(),
-        "-c".into(),
-        "diff.noprefix=false".into(),
-        "-c".into(),
-        "core.quotePath=false".into(),
-        "diff".into(),
-        "--no-color".into(),
-        "--no-ext-diff".into(),
-    ];
+    // Settings that change the format, or that hide files, are switched off
+    let mut diff_args: Vec<String> = [
+        "--no-pager",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.srcPrefix=a/",
+        "-c",
+        "diff.dstPrefix=b/",
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-relative",
+        "--submodule=short",
+        "--ignore-submodules=none",
+    ]
+    .map(String::from)
+    .to_vec();
     if staged_only {
         diff_args.push("--cached".into());
+    } else if has_head() {
+        diff_args.push("HEAD".into());
     } else {
-        let (has_head, _, _) = git_cmd_readonly(&["rev-parse", "--verify", "HEAD"]);
-        if has_head {
-            diff_args.push("HEAD".into());
-        } else {
-            // Unborn HEAD: diff against Git's empty tree so staged files are still displayed
-            diff_args.push("4b825dc642cb6eb9a060e54bf8d69288fbee4904".into());
-        }
+        // Unborn HEAD: diff against Git's empty tree so staged files are still displayed
+        diff_args.push(EMPTY_TREE.into());
     }
 
     if !paths.is_empty() {
@@ -962,22 +800,43 @@ pub fn run_gitd(args: &[String]) {
     let arg_refs: Vec<&str> = diff_args.iter().map(|s| s.as_str()).collect();
     let (ok, out, err) = git_cmd(&arg_refs);
     if !ok {
-        eprintln!("{}", color::bold_red(&format!("Error running git diff: {}", err.trim())));
-        std::process::exit(1);
-    }
-
-    if out.trim().is_empty() {
-        println!("{}", color::green("✓ no changes"));
-        return;
+        fail(&format!("Error running git diff: {}", err.trim()));
     }
 
     let files = parse_unified_diff(&out);
     if files.is_empty() {
         println!("{}", color::green("✓ no changes"));
+        let untracked = if staged_only { 0 } else { read_status().untracked.len() };
+        if untracked > 0 {
+            println!(
+                "{}",
+                color::gray(&format!("  ({} untracked file{} not compared, 'sq git -z' lists them)", untracked, plural(untracked)))
+            );
+        }
         return;
     }
 
     util::print(render_clean_diff(&files));
+}
+
+/// A mistyped path would look like a file without changes.
+fn stop_on_unknown_paths(paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    let (root, prefix, status) = (get_repo_root(), get_repo_prefix(), read_status());
+    let changed = status.changed_paths();
+    let finder = select::Finder { root: &root, prefix: &prefix, status: &status, changed: &changed };
+    let is_unknown =
+        |path: &&String| finder.look(path) == select::Named::Unknown && !git_cmd_readonly(&["ls-files", "--error-unmatch", "--", path]).0;
+    let unknown: Vec<&String> = paths.iter().filter(is_unknown).collect();
+    for path in &unknown {
+        let hint = select::closest(path, false, &changed, &prefix).map(|near| format!(", did you mean {}?", near)).unwrap_or_default();
+        eprintln!("{}", color::bold_red(&format!("No such file or folder: '{}'{}", show(path.as_bytes()), hint)));
+    }
+    if !unknown.is_empty() {
+        std::process::exit(1);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1035,6 +894,38 @@ fn parse_combined_hunk_header(line: &str) -> Option<(usize, String)> {
     Some((new_start, context))
 }
 
+/// The file name in a header line of a diff, without its `a/` or `b/`. Git puts a tab behind a name with spaces, and
+/// a name with special characters in quotes with backslashes.
+fn diff_path(text: &str, prefix: &str) -> Option<String> {
+    let Some(quoted) = text.strip_prefix('"').and_then(|t| t.trim_end().strip_suffix('"')) else {
+        return text.strip_prefix(prefix).map(|p| p.trim_end_matches('\t').to_string()).filter(|p| !p.is_empty());
+    };
+    let mut path: Vec<u8> = Vec::new();
+    let mut bytes = quoted.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            path.push(byte);
+            continue;
+        }
+        path.push(match bytes.next()? {
+            b'a' => 7,
+            b'b' => 8,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => b'\r',
+            // Three octal digits
+            digit @ b'0'..=b'3' => {
+                let (second, third) = (bytes.next()?.checked_sub(b'0')?, bytes.next()?.checked_sub(b'0')?);
+                (digit - b'0') * 64 + second * 8 + third
+            }
+            other => other,
+        });
+    }
+    path.strip_prefix(prefix.as_bytes()).filter(|p| !p.is_empty()).map(show)
+}
+
 fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
     let mut files: Vec<DiffFile> = Vec::new();
     let mut current: Option<DiffFile> = None;
@@ -1050,7 +941,9 @@ fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
             if let Some(f) = current.take() {
                 files.push(f);
             }
-            let path = rest.rsplit_once(" b/").map(|(_, b)| b).unwrap_or(rest).to_string();
+            let quoted = rest.rsplit_once(" \"b/").map(|(_, b)| format!("\"b/{}", b));
+            let path = quoted.and_then(|b| diff_path(&b, "b/")).or_else(|| rest.rsplit_once(" b/").map(|(_, b)| b.to_string()));
+            let path = path.unwrap_or_else(|| rest.to_string());
             current = Some(DiffFile { path, ..Default::default() });
             in_hunk = false;
             is_combined = false;
@@ -1082,10 +975,10 @@ fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
                 file.badge = Some("deleted".to_string());
                 continue;
             } else if let Some(from) = line.strip_prefix("rename from ") {
-                rename_from = Some(from.to_string());
+                rename_from = diff_path(from, "");
                 continue;
-            } else if let Some(to) = line.strip_prefix("rename to ") {
-                file.path = to.to_string();
+            } else if let Some(to) = line.strip_prefix("rename to ").and_then(|to| diff_path(to, "")) {
+                file.path = to;
                 if let Some(ref from) = rename_from {
                     file.badge = Some(format!("renamed from {}", from));
                 } else {
@@ -1095,14 +988,12 @@ fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
             } else if line.starts_with("Binary files ") && line.ends_with(" differ") {
                 file.is_binary = true;
                 continue;
-            } else if let Some(plus_path) = line.strip_prefix("+++ b/") {
-                if !plus_path.is_empty() {
-                    file.path = plus_path.to_string();
-                }
+            } else if let Some(plus_path) = line.strip_prefix("+++ ").and_then(|p| diff_path(p, "b/")) {
+                file.path = plus_path;
                 continue;
-            } else if let Some(minus_path) = line.strip_prefix("--- a/") {
-                if file.badge.as_deref() == Some("deleted") && !minus_path.is_empty() {
-                    file.path = minus_path.to_string();
+            } else if let Some(minus_path) = line.strip_prefix("--- ").and_then(|p| diff_path(p, "a/")) {
+                if file.badge.as_deref() == Some("deleted") {
+                    file.path = minus_path;
                 }
                 continue;
             } else if line.starts_with("index ")
@@ -1201,6 +1092,12 @@ fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
     files
 }
 
+/// A line of a file for the terminal. Sequences in it must not move the cursor or set the clipboard, so everything but
+/// the tabs is written out.
+fn show_content(text: &str) -> String {
+    text.split('\t').map(|part| show(part.as_bytes())).collect::<Vec<_>>().join("\t")
+}
+
 fn render_clean_diff(files: &[DiffFile]) -> String {
     let mut blocks: Vec<String> = Vec::new();
 
@@ -1237,33 +1134,34 @@ fn render_clean_diff(files: &[DiffFile]) -> String {
         let w = max_num.to_string().len().max(3);
 
         for dl in &file.lines {
+            let text = show_content(&dl.text);
             match &dl.kind {
                 DiffLineKind::HunkSep(ctx) => {
                     let pad = " ".repeat(w * 2 + 1);
                     if ctx.is_empty() {
                         lines.push(color::gray(&format!("{} ⋮", pad)));
                     } else {
-                        lines.push(color::gray(&format!("{} ⋮  {}", pad, ctx)));
+                        lines.push(color::gray(&format!("{} ⋮  {}", pad, show_content(ctx))));
                     }
                 }
                 DiffLineKind::Context => {
                     let o = dl.old_num.map(|n| n.to_string()).unwrap_or_default();
                     let n = dl.new_num.map(|n| n.to_string()).unwrap_or_default();
-                    lines.push(format!("{} {}", color::gray(&format!("{:>w$} {:>w$} │", o, n, w = w)), dl.text));
+                    lines.push(format!("{} {}", color::gray(&format!("{:>w$} {:>w$} │", o, n, w = w)), text));
                 }
                 DiffLineKind::Added => {
                     let n = dl.new_num.map(|n| n.to_string()).unwrap_or_default();
                     let gutter = color::green(&format!("{:>w$} {:>w$} │", "", n, w = w));
-                    lines.push(format!("{} {}", gutter, color::green(&format!("+{}", dl.text))));
+                    lines.push(format!("{} {}", gutter, color::green(&format!("+{}", text))));
                 }
                 DiffLineKind::Deleted => {
                     let o = dl.old_num.map(|n| n.to_string()).unwrap_or_default();
                     let gutter = color::red(&format!("{:>w$} {:>w$} │", o, "", w = w));
-                    lines.push(format!("{} {}", gutter, color::red(&format!("-{}", dl.text))));
+                    lines.push(format!("{} {}", gutter, color::red(&format!("-{}", text))));
                 }
                 DiffLineKind::Note => {
                     let pad = " ".repeat(w * 2 + 1);
-                    lines.push(color::gray(&format!("{} │ {}", pad, dl.text)));
+                    lines.push(color::gray(&format!("{} │ {}", pad, text)));
                 }
             }
         }
@@ -1279,7 +1177,10 @@ fn checkout_branch(target: &str, is_remote: bool) {
         eprintln!("{}", color::bold_red(&format!("Invalid branch name: '{}'", target)));
         std::process::exit(1);
     }
-    let (ok, out, err) = if is_remote { git_cmd(&["switch", "--track", "--", target]) } else { git_cmd(&["switch", "--", target]) };
+    // Without the option git writes over a file that is ignored here and part of the other branch
+    let mut args = vec!["switch", "--no-overwrite-ignore"];
+    args.extend(is_remote.then_some("--track"));
+    let (ok, out, err) = git_cmd(&[&args[..], &["--", target]].concat());
     if ok {
         let msg = if !err.trim().is_empty() { err.trim() } else { out.trim() };
         println!("{}", color::bold_green(&format!("✓ switched to {}", target)));
@@ -1386,12 +1287,92 @@ fn is_transient_git_error(output: &str) -> bool {
         || lower.contains("unable to access")
 }
 
-fn ensure_git_repo() {
-    let (ok, out, _) = git_cmd_readonly(&["rev-parse", "--is-inside-work-tree"]);
-    if !ok || out.trim() != "true" {
-        eprintln!("{}", color::bold_red("Error: not inside a git repository"));
-        std::process::exit(1);
+/// Prints an error and ends sq.
+fn fail(message: &str) -> ! {
+    eprintln!("{}", color::bold_red(message));
+    std::process::exit(1);
+}
+
+/// An option this command does not have. Going on without it would do something else than what was asked for.
+fn reject_option(arg: &str, print_help: fn()) -> ! {
+    eprintln!("{}", color::bold_red(&format!("Unknown option: {}", arg)));
+    print_help();
+    std::process::exit(1);
+}
+
+pub fn reject_argument(arg: &str, print_help: fn()) -> ! {
+    if arg.starts_with('-') {
+        reject_option(arg, print_help);
     }
+    eprintln!("{}", color::bold_red(&format!("Unexpected extra argument: {}", arg)));
+    print_help();
+    std::process::exit(1);
+}
+
+fn ensure_git_repo() {
+    let (ok, out, err) = git_cmd_readonly(&["rev-parse", "--is-inside-work-tree"]);
+    if ok && out.trim() == "true" {
+        return;
+    }
+    if ok || err.contains("not a git repository") {
+        fail("Error: not inside a git repository");
+    }
+    // It is one, but git does not want to work in it (another owner, a broken config, ...)
+    fail(&format!("Error: {}", err.trim()));
+}
+
+fn read_status() -> Status {
+    status::read().unwrap_or_else(|e| fail(&format!("Error running git status: {}", e)))
+}
+
+fn read_unfinished() -> Vec<Unfinished> {
+    status::git_dir().map(|dir| status::unfinished(&dir)).unwrap_or_else(|e| fail(&format!("Error: {}", e)))
+}
+
+/// Git's letter for a change, in the color of what happens to the file.
+fn change_badge(letter: char) -> String {
+    match letter {
+        'A' => color::green("A"),
+        'D' => color::red("D"),
+        'U' => color::bold_red("U"),
+        _ => color::yellow(&letter.to_string()),
+    }
+}
+
+/// `git <args>`, with English messages and with paths read the normal way whatever the environment says.
+fn git_command(args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.env("LC_ALL", "C").args(args);
+    for name in ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] {
+        cmd.env_remove(name);
+    }
+    cmd
+}
+
+/// Runs git with `input` on stdin. File names can be in any encoding, so the output stays as it is. `Ok` has the
+/// output and what git printed on stderr, `Err` what git said when it failed.
+fn run_git(cmd: &mut Command, input: &[u8]) -> Result<(Vec<u8>, String), String> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to execute git: {}", e))?;
+    let stdin = child.stdin.take();
+    let output = thread::scope(|scope| {
+        // From a second thread: git can start to answer, and wait for a reader, before it has read everything
+        scope.spawn(move || stdin.map(|mut pipe| pipe.write_all(input)));
+        child.wait_with_output()
+    });
+    let output = output.map_err(|e| format!("failed to run git: {}", e))?;
+
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+    let messages = text(&output.stderr);
+    if output.status.success() {
+        return Ok((output.stdout, messages));
+    }
+    let reason = [messages, text(&output.stdout)].into_iter().find(|t| !t.is_empty());
+    Err(reason.unwrap_or_else(|| format!("git stopped with {}", output.status)))
 }
 
 fn git_cmd(args: &[&str]) -> (bool, String, String) {
@@ -1412,10 +1393,32 @@ fn git_cmd_readonly(args: &[&str]) -> (bool, String, String) {
     }
 }
 
+/// Output of a git command that prints one path, without the line break at its end.
+fn git_path_output(args: &[&str]) -> Option<Vec<u8>> {
+    let (mut path, _) = run_git(&mut git_command(args), &[]).ok()?;
+    path.pop_if(|b| *b == b'\n');
+    Some(path)
+}
+
 fn get_repo_root() -> PathBuf {
-    let (ok, out, _) = git_cmd_readonly(&["rev-parse", "--show-toplevel"]);
-    let trimmed = out.trim_end_matches(['\r', '\n']);
-    if ok && !trimmed.is_empty() { PathBuf::from(trimmed) } else { PathBuf::from(".") }
+    use std::os::unix::ffi::OsStringExt;
+    let root = git_path_output(&["rev-parse", "--show-toplevel"]).filter(|root| !root.is_empty());
+    root.map_or(PathBuf::from("."), |root| std::ffi::OsString::from_vec(root).into())
+}
+
+/// The current folder below the repository root: empty, or with a slash at the end (`src/cli/`).
+fn get_repo_prefix() -> Vec<u8> {
+    git_path_output(&["rev-parse", "--show-prefix"]).unwrap_or_default()
+}
+
+/// The id of a commit, if there is one under this name.
+fn commit_id(name: &str) -> Option<String> {
+    let (ok, out, _) = git_cmd_readonly(&["rev-parse", "--verify", "--quiet", &format!("{}^{{commit}}", name)]);
+    ok.then(|| out.trim().to_string())
+}
+
+fn has_head() -> bool {
+    commit_id("HEAD").is_some()
 }
 
 fn get_repo_name() -> String {
@@ -1472,6 +1475,12 @@ fn get_upstream_ref() -> Option<String> {
     if ok && !trimmed.is_empty() { Some(trimmed.to_string()) } else { None }
 }
 
+/// Does this branch follow another one of this repository (`git switch -c x --track develop`), not one of a server?
+fn is_upstream_local() -> bool {
+    let (ok, out, _) = git_cmd_readonly(&["rev-parse", "--symbolic-full-name", "@{u}"]);
+    ok && out.starts_with("refs/heads/")
+}
+
 fn get_remote_url(upstream: Option<&str>) -> Option<String> {
     let remote_name = upstream.and_then(|u| u.split_once('/').map(|(r, _)| r.to_string())).or_else(resolve_default_remote)?;
 
@@ -1492,16 +1501,30 @@ fn sanitize_remote_url(url: &str) -> String {
     url.to_string()
 }
 
-fn get_ahead_behind(upstream: &str) -> (usize, usize) {
+/// How many commits only this branch has, and how many only the upstream has.
+fn get_ahead_behind(upstream: &str) -> Result<(usize, usize), String> {
     let range = format!("HEAD...{}", upstream);
-    let (ok, out, _) = git_cmd_readonly(&["rev-list", "--left-right", "--count", "--end-of-options", &range]);
+    let (ok, out, err) = git_cmd_readonly(&["rev-list", "--left-right", "--count", "--end-of-options", &range]);
     if !ok {
-        return (0, 0);
+        return Err(err.trim().to_string());
     }
-    let mut parts = out.split_whitespace();
-    let ahead = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-    let behind = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-    (ahead, behind)
+    let counts: Vec<usize> = out.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+    match counts[..] {
+        [ahead, behind] => Ok((ahead, behind)),
+        _ => Err(format!("cannot read the output of git rev-list: {}", out.trim())),
+    }
+}
+
+/// The remote that git is set up to push this branch to, also when the branch has no commit or no upstream yet. `.` is
+/// this repository itself, for a branch that was made with `--track <local branch>`: nothing would leave the machine.
+fn get_push_remote(branch: &str) -> Option<String> {
+    let setting = |key: &str| {
+        let (ok, out, _) = git_cmd_readonly(&["config", "--get", key]);
+        Some(out.trim().to_string()).filter(|remote| ok && !remote.is_empty() && remote != ".")
+    };
+    setting(&format!("branch.{}.pushRemote", branch))
+        .or_else(|| setting("remote.pushDefault"))
+        .or_else(|| setting(&format!("branch.{}.remote", branch)))
 }
 
 fn get_commit_list(range: &str, max_count: usize) -> Vec<(String, String, String)> {
@@ -1515,31 +1538,10 @@ fn get_commit_list(range: &str, max_count: usize) -> Vec<(String, String, String
             let mut parts = line.splitn(3, '\t');
             let sha = parts.next()?.trim().to_string();
             let rel = parts.next()?.trim().to_string();
-            let subj = parts.next().unwrap_or("").trim().to_string();
+            let subj = show(parts.next().unwrap_or("").trim().as_bytes());
             if sha.is_empty() { None } else { Some((sha, rel, subj)) }
         })
         .collect()
-}
-
-/// Splits `sq git -s` arguments into commit message words and paths. Trailing arguments that are paths
-/// are taken as the files to commit; everything before them is the message.
-fn split_message_and_paths(args: &[String], is_path: impl Fn(&str) -> bool) -> (Vec<String>, Vec<String>) {
-    let mut split = args.len();
-    while split > 0 && is_path(&args[split - 1]) {
-        split -= 1;
-    }
-    (args[..split].to_vec(), args[split..].to_vec())
-}
-
-fn is_commit_path(arg: &str) -> bool {
-    if arg.is_empty() || arg.contains(char::is_whitespace) {
-        return false;
-    }
-    if Path::new(arg).exists() {
-        return true;
-    }
-    let (tracked, _, _) = git_cmd_readonly(&["ls-files", "--error-unmatch", "--", arg]);
-    tracked
 }
 
 fn resolve_commit_message(parts: &[String]) -> String {
@@ -1549,51 +1551,6 @@ fn resolve_commit_message(parts: &[String]) -> String {
 
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
-}
-
-#[derive(Default, Debug, PartialEq, Eq)]
-struct ParsedStatus {
-    conflicts: Vec<String>,
-    staged: Vec<(char, String)>,
-    unstaged: Vec<(char, String)>,
-    untracked: Vec<String>,
-}
-
-impl ParsedStatus {
-    fn is_clean(&self) -> bool {
-        self.conflicts.is_empty() && self.staged.is_empty() && self.unstaged.is_empty() && self.untracked.is_empty()
-    }
-}
-
-fn parse_porcelain_status(output: &str) -> ParsedStatus {
-    let mut parsed = ParsedStatus::default();
-    for line in output.lines() {
-        let bytes = line.as_bytes();
-        if bytes.len() < 4 || !bytes[0].is_ascii() || !bytes[1].is_ascii() || bytes[2] != b' ' {
-            continue;
-        }
-        let x = bytes[0] as char;
-        let y = bytes[1] as char;
-        let file = line[3..].to_string();
-
-        if x == '?' && y == '?' {
-            parsed.untracked.push(file);
-            continue;
-        }
-
-        if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
-            parsed.conflicts.push(file);
-            continue;
-        }
-
-        if x != ' ' {
-            parsed.staged.push((x, file.clone()));
-        }
-        if y != ' ' {
-            parsed.unstaged.push((y, file));
-        }
-    }
-    parsed
 }
 
 fn print_gitz_help() {
@@ -1616,16 +1573,16 @@ fn print_gits_help() {
         r#"
 info : check for unencrypted secrets, stage & commit all or only the given files (default message: "updated"), and push with 3 retries
 usage: sq git -s [message] [file...] [options]
-       sq git -s [message] -- <file...>
+       sq git -s [message] -- [file...]
 
 {arguments}
-  message          optional commit message (default: "updated")
-  file...          commit only these files or directories; trailing arguments that exist
-                   (or are tracked by git) are treated as files, the rest is the message.
-                   Use `--` to mark where the files start explicitly.
+  message          optional commit message (default: "updated"); put it in quotes
+  file...          commit only these files, folders or patterns ('src/*.rs'). Each one must match
+                   a changed file, otherwise nothing is committed or pushed.
+                   Files come after the message; use `--` to mark explicitly where they start.
 
 {options}
-  --allow-secret   skip the unencrypted .secret.yml safety check
+  --allow-secret   skip the check for unencrypted .secret.yml files, in the working tree and in unpushed commits
   -h, --help       show this help message"#
     ));
 }
@@ -1647,6 +1604,7 @@ fn print_gitr_help() {
     util::print(format!(
         r#"
 info : hard reset local repo to upstream (drops unpushed commits and undoes all local/untracked changes)
+       lists every commit and file first, and touches nothing that is not in the list
 usage: sq git -r [options]
 
 {options}
@@ -1694,7 +1652,7 @@ fn print_gitd_help() {
     util::print(format!(
         r#"
 info : print full, clean colorized git diff with line numbers (no pager)
-usage: sq git -d [options] [path...]
+usage: sq git -d [options] [--] [path...]
 
 {arguments}
   path...                optional file or directory path filter(s)
@@ -1710,23 +1668,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_split_message_and_paths() {
-        let files = ["src/a.rs", "README.md", "docs"];
-        let is_path = |a: &str| files.contains(&a);
-        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-
-        assert_eq!(split_message_and_paths(&v(&["fix login"]), is_path), (v(&["fix login"]), v(&[])));
-        assert_eq!(split_message_and_paths(&v(&["fix", "login"]), is_path), (v(&["fix", "login"]), v(&[])));
-        assert_eq!(
-            split_message_and_paths(&v(&["fix login", "src/a.rs", "README.md"]), is_path),
-            (v(&["fix login"]), v(&["src/a.rs", "README.md"]))
-        );
-        assert_eq!(split_message_and_paths(&v(&["src/a.rs", "docs"]), is_path), (v(&[]), v(&["src/a.rs", "docs"])));
-        assert_eq!(split_message_and_paths(&v(&["update", "docs", "now"]), is_path), (v(&["update", "docs", "now"]), v(&[])));
-        assert_eq!(split_message_and_paths(&v(&[]), is_path), (v(&[]), v(&[])));
-    }
-
-    #[test]
     fn test_resolve_commit_message() {
         assert_eq!(resolve_commit_message(&[]), "updated");
         assert_eq!(resolve_commit_message(&["   ".to_string()]), "updated");
@@ -1734,14 +1675,60 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_porcelain_status() {
-        let sample = "M  src/main.rs\n M Cargo.toml\nAM src/new.rs\n?? temp.txt\nUU conflict.rs\n";
-        let parsed = parse_porcelain_status(sample);
-        assert!(!parsed.is_clean());
-        assert_eq!(parsed.conflicts, vec!["conflict.rs"]);
-        assert_eq!(parsed.staged, vec![('M', "src/main.rs".to_string()), ('A', "src/new.rs".to_string())]);
-        assert_eq!(parsed.unstaged, vec![('M', "Cargo.toml".to_string()), ('M', "src/new.rs".to_string())]);
-        assert_eq!(parsed.untracked, vec!["temp.txt"]);
+    fn test_render_status_lists_every_kind_of_change() {
+        use status::{Change, Untracked};
+        let path = |p: &str| p.as_bytes().to_vec();
+        let lines = |status: &Status, untracked: &[Untracked]| -> Vec<String> {
+            let strip = |line: String| line.split('\x1b').map(|p| p.split_once('m').map_or(p, |(_, t)| t)).collect::<String>();
+            render_status(status, untracked).into_iter().map(strip).collect()
+        };
+        assert_eq!(lines(&Status::default(), &[]), ["✓ working tree clean"]);
+
+        let unreadable = Status { warnings: vec!["warning: could not open directory 'x/'".to_string()], ..Default::default() };
+        let shown = lines(&unreadable, &[]);
+        assert_eq!(shown, ["no changes found, but git could not read everything:", "⚠ warning: could not open directory 'x/'"]);
+
+        let status = Status {
+            conflicts: vec![path("both.rs")],
+            tracked: vec![
+                Change { staged: 'A', unstaged: 'M', is_submodule: false, path: path("new.rs") },
+                Change { staged: '.', unstaged: 'D', is_submodule: false, path: path("old.rs") },
+            ],
+            untracked: vec![path("drafts/a"), path("drafts/b")],
+            nested: vec![path("other")],
+            dirty_submodules: vec![path("lib")],
+            warnings: Vec::new(),
+        };
+        assert_eq!(
+            lines(&status, &[Untracked::Folder(path("drafts"), 2)]),
+            [
+                "conflicts (1):",
+                "  U  both.rs",
+                "staged (1):",
+                "  A  new.rs",
+                "modified (2):",
+                "  M  new.rs",
+                "  D  old.rs",
+                "untracked (2):",
+                "  ?  drafts/  (2 files)",
+                "other git repositories in here (1):",
+                "  ?  other/",
+                "submodules with changes inside (1):",
+                "  M  lib",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_diff_path() {
+        assert_eq!(diff_path("b/src/main.rs", "b/").as_deref(), Some("src/main.rs"));
+        assert_eq!(diff_path("b/my notes.txt\t", "b/").as_deref(), Some("my notes.txt"));
+        assert_eq!(diff_path(r#""b/we\"ird \\ \303\251.txt""#, "b/").as_deref(), Some("we\"ird \\ é.txt"));
+        assert_eq!(diff_path(r#""old\nname""#, "").as_deref(), Some("old\\nname"));
+        assert_eq!((diff_path("/dev/null", "b/"), diff_path("b/", "b/")), (None, None));
+
+        let sample = "diff --git \"a/q\\\"1.txt\" \"b/q\\\"1.txt\"\nindex 1..2 100644\n--- \"a/q\\\"1.txt\"\n+++ \"b/q\\\"1.txt\"\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(parse_unified_diff(sample)[0].path, "q\"1.txt");
     }
 
     #[test]
@@ -1806,15 +1793,6 @@ index 66527a7..f27b1e0 100644
         assert_eq!(files[0].lines[2].old_num, None);
         assert_eq!(files[0].lines[2].new_num, Some(12));
         assert_eq!(files[0].lines[3].new_num, Some(13));
-    }
-
-    #[test]
-    fn test_parse_porcelain_status_utf8_and_malformed_lines() {
-        // Must never panic on non-ASCII bytes or short lines
-        let sample = "é\nM  café/日本語.rs\n?? naïve.txt\n\nXY\n";
-        let parsed = parse_porcelain_status(sample);
-        assert_eq!(parsed.staged, vec![('M', "café/日本語.rs".to_string())]);
-        assert_eq!(parsed.untracked, vec!["naïve.txt".to_string()]);
     }
 
     #[test]

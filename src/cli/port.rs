@@ -333,17 +333,11 @@ fn parse_ss(out: &str, users: &HashMap<String, String>) -> Vec<Socket> {
             continue;
         };
 
-        // the process name is free text: read each `("name",pid=N,fd=M)` up to its `",pid=`
         let mut procs: Vec<Proc> = Vec::new();
-        let mut rest = line.split_once("users:((").map_or("", |(_, r)| r);
-        while let Some((name, tail)) = rest.strip_prefix('"').and_then(|r| r.split_once("\",pid=")) {
-            let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
-            if let Ok(pid) = tail[..digits].parse()
-                && !procs.iter().any(|p| p.pid == pid)
-            {
+        for (name, pid) in util::ss_users(line) {
+            if !procs.iter().any(|p| p.pid == pid) {
                 procs.push(Proc { pid, name: clean(name) });
             }
-            rest = tail.split_once("),(").map_or("", |(_, r)| r);
         }
 
         let field = |key: &str| cols[5..].iter().rev().find_map(|c| c.strip_prefix(key));
@@ -598,7 +592,7 @@ mod tests {
         "tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* ino:1 sk:2f cgroup:/system.slice/ssh.service <-> \n",
         "tcp LISTEN 0 128 [::]:22 [::]:* ino:2 sk:36 cgroup:/system.slice/ssh.service v6only:1 <-> \n",
         "tcp LISTEN 0 511 127.0.0.1:3773 0.0.0.0:* users:((\"my app\",pid=1346,fd=26),(\"my app\",pid=1347,fd=26)) uid:1000 ino:3 sk:31 cgroup:/user.slice/t3.service <->\n",
-        "tcp LISTEN 0 4096 100.87.226.19%tailscale0:443 0.0.0.0:* ino:4 sk:2e cgroup:/system.slice/tailscaled.service <-> \n",
+        "tcp LISTEN 0 4096 100.101.102.103%tailscale0:443 0.0.0.0:* ino:4 sk:2e cgroup:/system.slice/tailscaled.service <-> \n",
         "tcp LISTEN 0 4096 *:20201 *:* uid:4242 ino:5 sk:37 cgroup:/system.slice/x.service v6only:0 <-> \n",
         "udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:* uid:989 ino:6 sk:13 cgroup:/system.slice/systemd-resolved.service <-> \n",
         "Netid State garbage\n",
@@ -616,7 +610,7 @@ mod tests {
         for a in ["0.0.0.0", "*", "[::]", "::", "", "[::ffff:0.0.0.0]"] {
             assert_eq!(Scope::of(a), Scope::Public, "{}", a);
         }
-        for a in ["10.1.0.20%ens3", "[fe80::1]%eth0", "172.17.0.1"] {
+        for a in ["10.0.0.5%ens3", "[fe80::1]%eth0", "172.17.0.1"] {
             assert_eq!(Scope::of(a), Scope::Interface, "{}", a);
         }
     }

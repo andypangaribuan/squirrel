@@ -126,66 +126,74 @@ pub fn review(a: &AppArmor) -> Vec<Finding> {
             Some((enforce, complain)) => {
                 sys::ok(format!("AppArmor is on: {} profiles enforced, {} only log (complain mode)", enforce, complain))
             }
-            None => sys::ok("AppArmor is on (the profile list needs root)"),
+            // on in the kernel says nothing about what it does: without a profile nothing is confined
+            None => sys::unchecked("AppArmor is on in the kernel; which profiles are loaded was not checked (needs root)"),
         }];
     }
     if a.selinux {
         return vec![sys::info("AppArmor is off: SELinux confines programs on this system instead")];
     }
     let nothing = "no program and no container is confined";
+    let apply = format!("{} && {}", sys::sudo("update-grub"), sys::sudo("reboot"));
     vec![match (&a.cmdline_off, a.in_kernel) {
         (Some(word), _) => {
-            sys::warn(format!("AppArmor is switched off on the kernel command line ({}): {}", word, nothing)).with_details(vec![
-                color::gray(WHAT),
-                color::gray(&format!(
-                    "to switch it on: remove {} from the line that starts with GRUB_CMDLINE_LINUX in /etc/default/grub (or in a \
-                     file under /etc/default/grub.d/), then: sudo update-grub && sudo reboot",
-                    word
-                )),
-                color::gray("breaks: rarely anything; when a profile blocks a program, the kernel log says apparmor=\"DENIED\""),
-            ])
+            sys::warn("apparmor-off", format!("AppArmor is switched off on the kernel command line ({}): {}", word, nothing)).with_details(
+                vec![
+                    color::gray(WHAT),
+                    color::gray(&format!(
+                        "to switch it on: remove {} from the line that starts with GRUB_CMDLINE_LINUX in /etc/default/grub (or in a \
+                         file under /etc/default/grub.d/), then: {}",
+                        word, apply
+                    )),
+                    color::gray("breaks: rarely anything; when a profile blocks a program, the kernel log says apparmor=\"DENIED\""),
+                ],
+            )
         }
-        (None, true) => sys::warn(format!("AppArmor is off in this kernel: {}", nothing)).with_details(vec![
+        (None, true) => sys::warn("apparmor-off", format!("AppArmor is off in this kernel: {}", nothing)).with_details(vec![
             color::gray(WHAT),
             color::gray("Debian's own kernels switch it on by default: this one (uname -r) leaves it off unless it is asked for"),
-            color::gray(
+            color::gray(&format!(
                 "to switch it on: add  apparmor=1 security=apparmor  to the line that starts with GRUB_CMDLINE_LINUX in \
-                 /etc/default/grub, then: sudo update-grub && sudo reboot",
-            ),
+                 /etc/default/grub, then: {}",
+                apply
+            )),
         ]),
-        (None, false) => sys::warn(format!("this kernel was built without AppArmor: {}", nothing)).with_details(vec![
-            color::gray(WHAT),
-            color::gray("Debian's own kernel (package linux-image-…) has it: a provider's or a custom kernel runs here (uname -r)"),
-            color::gray("some providers let you boot the system's own kernel instead: a boot setting in their control panel"),
-        ]),
+        (None, false) => {
+            sys::warn("apparmor-not-in-kernel", format!("this kernel was built without AppArmor: {}", nothing)).with_details(vec![
+                color::gray(WHAT),
+                color::gray("Debian's own kernel (package linux-image-…) has it: a provider's or a custom kernel runs here (uname -r)"),
+                color::gray("some providers let you boot the system's own kernel instead: a boot setting in their control panel"),
+            ])
+        }
     }]
-}
-
-/// `label command` under a finding. Not a `fix:` line: that one would be chained to `sq linux sysctl update`, which
-/// asks its own questions and has nothing to do with AppArmor.
-fn command(label: &str, cmd: &str) -> String {
-    format!("{} {}", color::gray(label), color::yellow(cmd))
 }
 
 /// On in the kernel, but nothing is loaded: say what is missing.
 fn no_profiles(a: &AppArmor, complain: usize) -> Finding {
     if complain > 0 {
-        return sys::warn(format!("AppArmor is on, but all {} profiles only log (complain mode): nothing is blocked", complain))
-            .with_details(vec![color::gray("enforce one: sudo aa-enforce <profile> (package apparmor-utils)")]);
-    }
-    let restart = color::gray("Docker uses it after its next restart (sudo systemctl restart docker), other programs after a reboot");
-    if !a.parser {
         return sys::warn(
-            "AppArmor is on in the kernel, but the apparmor package is missing: no profile is loaded, so nothing is confined",
+            "apparmor-complain-only",
+            format!("AppArmor is on, but all {} profiles only log (complain mode): nothing is blocked", complain),
         )
-        .with_details(vec![color::gray(WHAT), command("install it:", &sys::apt_install_cmd(&["apparmor"])), restart]);
+        .with_details(vec![color::gray(&format!("enforce one: {} (package apparmor-utils)", sys::sudo("aa-enforce <profile>")))]);
+    }
+    let warn = |message: &str| sys::warn("apparmor-no-profiles", message);
+    let restart = color::gray(&format!(
+        "Docker uses it after its next restart ({}), other programs after a reboot",
+        sys::sudo("systemctl restart docker")
+    ));
+    if !a.parser {
+        return warn("AppArmor is on in the kernel, but the apparmor package is missing: no profile is loaded, so nothing is confined")
+            .with_details(vec![color::gray(WHAT), restart])
+            .with_fix(&sys::apt_install_cmd(&["apparmor"]));
     }
     if !a.service_enabled {
-        return sys::warn("AppArmor is on, but apparmor.service is not enabled: no profile is loaded at boot, so nothing is confined")
-            .with_details(vec![color::gray(WHAT), command("enable it:", &sys::sudo("systemctl enable --now apparmor")), restart]);
+        return warn("AppArmor is on, but apparmor.service is not enabled: no profile is loaded at boot, so nothing is confined")
+            .with_details(vec![color::gray(WHAT), restart])
+            .with_fix(&sys::sudo("systemctl enable --now apparmor"));
     }
-    sys::warn("AppArmor is on, but no profile is loaded: nothing is confined")
-        .with_details(vec![color::gray("see why: sudo systemctl status apparmor")])
+    warn("AppArmor is on, but no profile is loaded: nothing is confined")
+        .with_details(vec![color::gray(&format!("see why: {}", sys::sudo("systemctl status apparmor")))])
 }
 
 #[cfg(test)]
@@ -216,9 +224,10 @@ mod tests {
         let f = review(&on(Some((34, 0))));
         assert_eq!((f[0].level, f[0].message.as_str()), (Level::Ok, "AppArmor is on: 34 profiles enforced"));
         assert_eq!(review(&on(Some((34, 2))))[0].message, "AppArmor is on: 34 profiles enforced, 2 only log (complain mode)");
-        // without root the profile list is closed: on is still good news
+        // without root the profile list is closed: "on" alone does not say that anything is confined
         let f = review(&on(None));
-        assert_eq!((f[0].level, f[0].message.as_str()), (Level::Ok, "AppArmor is on (the profile list needs root)"));
+        assert!(f[0].level == Level::Info && f[0].unchecked, "{:?}", f);
+        assert!(f[0].message.contains("was not checked (needs root)"), "{:?}", f);
         assert!(label(&on(Some((34, 0)))).contains("34 profiles enforced"));
         assert!(label(&on(None)).contains("the profile list needs root"));
     }
@@ -231,15 +240,16 @@ mod tests {
         let f = review(&a);
         assert_eq!(f[0].level, Level::Warn);
         assert!(f[0].message.contains("the apparmor package is missing"), "{:?}", f);
-        assert!(f[0].details.iter().any(|d| d.contains("install it:") && d.contains("apt-get install -y apparmor")), "{:?}", f);
-        assert!(f[0].details.iter().any(|d| d.contains("sudo systemctl restart docker")));
-        assert_eq!(f[0].fix, None, "not chained to sq linux sysctl update");
+        assert!(f[0].fix.as_deref().unwrap_or("").contains("apt-get install -y apparmor"), "{:?}", f);
+        assert!(f[0].details.iter().any(|d| d.contains(&sys::sudo("systemctl restart docker"))));
+        assert_eq!(f[0].key, "apparmor-no-profiles");
 
         let mut a = on(Some((0, 0)));
         a.service_enabled = false;
         let f = review(&a);
-        assert!(f[0].message.contains("apparmor.service is not enabled") && f[0].fix.is_none());
-        assert!(f[0].details.iter().any(|d| d.contains("enable it:") && d.contains("systemctl enable --now apparmor")));
+        assert!(f[0].message.contains("apparmor.service is not enabled"));
+        assert!(f[0].fix.as_deref().unwrap_or("").contains("systemctl enable --now apparmor"), "{:?}", f);
+        assert_eq!(f[0].key, "apparmor-no-profiles", "the same problem, whatever the reason is");
 
         let f = review(&on(Some((0, 0))));
         assert_eq!((f[0].level, f[0].fix.as_deref()), (Level::Warn, None));
@@ -248,6 +258,7 @@ mod tests {
 
         let f = review(&on(Some((0, 3))));
         assert!(f[0].level == Level::Warn && f[0].message.contains("all 3 profiles only log"), "{:?}", f);
+        assert_eq!(f[0].key, "apparmor-complain-only");
     }
 
     #[test]
@@ -259,14 +270,17 @@ mod tests {
         assert!(f[0].details.iter().any(|d| d.contains("remove apparmor=0 from the line that starts with GRUB_CMDLINE_LINUX")));
         assert!(f[0].details.iter().any(|d| d.contains("breaks:")));
         assert!(label(&off).contains("off (kernel command line: apparmor=0)"));
+        assert_eq!(f[0].key, "apparmor-off");
 
         let f = review(&AppArmor { in_kernel: true, ..Default::default() });
         assert!(f[0].level == Level::Warn && f[0].message.starts_with("AppArmor is off in this kernel"));
         assert!(f[0].details.iter().any(|d| d.contains("apparmor=1 security=apparmor")) && f[0].fix.is_none());
+        assert_eq!(f[0].key, "apparmor-off");
         let none = AppArmor::default();
         let f = review(&none);
         assert!(f[0].level == Level::Warn && f[0].message.starts_with("this kernel was built without AppArmor"));
         assert!(f[0].details.iter().any(|d| d.contains("boot the system's own kernel")) && f[0].fix.is_none());
+        assert_eq!(f[0].key, "apparmor-not-in-kernel");
         assert!(label(&none).contains("not in this kernel"));
 
         // another layer does the job

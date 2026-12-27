@@ -9,6 +9,7 @@
 
 mod cli;
 mod color;
+mod temp;
 mod util;
 
 const VERSION: &str = "2.1.35";
@@ -46,8 +47,34 @@ const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ),
 ];
 
+/// `sq … | head` closes the pipe early, which makes `println!` panic. Leave quietly instead, with the exit code a
+/// shell shows for SIGPIPE. (Restoring the signal's default action would also kill sq when a command it feeds, such
+/// as a root write, ends early.)
+fn exit_quietly_on_closed_pipe() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info.payload().downcast_ref::<String>().map(String::as_str).unwrap_or("");
+        if msg.starts_with("failed printing to std") && msg.contains("Broken pipe") {
+            std::process::exit(141);
+        }
+        default_hook(info);
+    }));
+}
+
+/// The arguments as text. A name that is not UTF-8 can't be handed on as it is: better an error than work on another file.
+fn read_args() -> Vec<String> {
+    let text = |(i, arg): (usize, std::ffi::OsString)| {
+        arg.into_string().unwrap_or_else(|raw| {
+            eprintln!("{} argument {} is not valid UTF-8: {:?}", color::bold_red("error:"), i + 1, raw);
+            std::process::exit(1);
+        })
+    };
+    std::env::args_os().skip(1).enumerate().map(text).collect()
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    exit_quietly_on_closed_pipe();
+    let args = read_args();
 
     if args.is_empty() {
         print_help();
@@ -86,8 +113,19 @@ fn dispatch_command(cmd: &str, args: &[String]) {
         "y-secret" => cli::y_secret::run(args),
         "version" | "--version" | "-v" => println!("{}", VERSION),
         "--help" | "-h" | "help" => print_help(),
-        _ => print_help(),
+        other => unknown_command(other),
     }
+}
+
+/// A typo in a script must not look like success.
+fn unknown_command(cmd: &str) -> ! {
+    eprintln!("{} unknown command: {}", color::bold_red("error:"), cmd);
+    let names = COMMAND_GROUPS.iter().flat_map(|(_, cmds)| cmds.iter()).map(|(name, _)| *name);
+    if let Some(name) = util::closest_word(cmd, names) {
+        eprintln!("  did you mean {}?", color::yellow(&format!("sq {}", name)));
+    }
+    eprintln!("  see {}", color::yellow("sq --help"));
+    std::process::exit(1);
 }
 
 fn run_interactive() {

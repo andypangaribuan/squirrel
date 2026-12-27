@@ -17,6 +17,7 @@ pub mod ls;
 pub mod menu;
 pub mod port;
 pub mod prereq;
+pub mod release_key;
 pub mod ssh;
 pub mod ssh_tunnel;
 pub mod taskfile;

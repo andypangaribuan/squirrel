@@ -788,12 +788,7 @@ fn find_port_processes_ss(port: u16) -> Vec<PortProcess> {
             continue;
         }
         let addr = cols[3].to_string();
-        let rest = cols[4..].join(" ");
-        for segment in rest.split("pid=").skip(1) {
-            let pid_str: String = segment.chars().take_while(|c| c.is_ascii_digit()).collect();
-            let Ok(pid) = pid_str.parse::<u32>() else {
-                continue;
-            };
+        for (_, pid) in util::ss_users(line) {
             if validate_killable_pid(pid).is_err() {
                 continue;
             }

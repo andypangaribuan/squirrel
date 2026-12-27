@@ -8,33 +8,67 @@
  */
 
 use std::io::IsTerminal;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Plain text from here on, e.g. for `--json`.
+pub fn disable() {
+    DISABLED.store(true, Ordering::Relaxed);
+}
+
+/// Colors are for a person at a terminal: a file, a pipe or a log gets plain text. `NO_COLOR` switches them off
+/// (no-color.org), `SQ_COLOR=always` (or `CLICOLOR_FORCE=1`) keeps them in a pipe, e.g. for `watch -c` or `less -R`.
+pub fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    !DISABLED.load(Ordering::Relaxed)
+        && *ENABLED.get_or_init(|| {
+            let var = |name: &str| std::env::var(name).unwrap_or_default();
+            cfg!(test) || wanted(&var("SQ_COLOR"), &var("NO_COLOR"), &var("CLICOLOR_FORCE"), std::io::stdout().is_terminal())
+        })
+}
+
+fn wanted(sq_color: &str, no_color: &str, force: &str, terminal: bool) -> bool {
+    match sq_color {
+        "always" => true,
+        "never" => false,
+        _ if !no_color.is_empty() => false,
+        _ if !matches!(force, "" | "0") => true,
+        _ => terminal,
+    }
+}
+
+fn paint(code: &str, text: &str) -> String {
+    if enabled() { format!("\x1b[{}m{}\x1b[0m", code, text) } else { text.to_string() }
+}
 
 pub fn bold_green(text: &str) -> String {
-    format!("\x1b[1;32m{}\x1b[0m", text)
+    paint("1;32", text)
 }
 
 pub fn bold_red(text: &str) -> String {
-    format!("\x1b[1;31m{}\x1b[0m", text)
+    paint("1;31", text)
 }
 
 pub fn yellow(text: &str) -> String {
-    format!("\x1b[33m{}\x1b[0m", text)
+    paint("33", text)
 }
 
 pub fn cyan(text: &str) -> String {
-    format!("\x1b[36m{}\x1b[0m", text)
+    paint("36", text)
 }
 
 pub fn green(text: &str) -> String {
-    format!("\x1b[32m{}\x1b[0m", text)
+    paint("32", text)
 }
 
 pub fn red(text: &str) -> String {
-    format!("\x1b[31m{}\x1b[0m", text)
+    paint("31", text)
 }
 
 pub fn gray(text: &str) -> String {
-    format!("\x1b[90m{}\x1b[0m", text)
+    paint("90", text)
 }
 
 fn is_yaml_scalar_number_or_bool(s: &str) -> bool {
@@ -70,7 +104,7 @@ fn split_yaml_key_val(rest: &str) -> Option<(&str, &str)> {
 }
 
 pub fn colorize_yaml(yaml_content: &str) -> String {
-    if !std::io::stdout().is_terminal() || std::env::var_os("NO_COLOR").is_some() {
+    if !enabled() {
         return yaml_content.to_string();
     }
     colorize_yaml_ansi(yaml_content)
@@ -146,6 +180,14 @@ pub fn colorize_yaml_ansi(yaml_content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_colors_only_where_a_person_reads() {
+        assert!(wanted("", "", "", true) && !wanted("", "", "", false), "a pipe or a file gets plain text");
+        assert!(!wanted("", "1", "", true) && !wanted("", "1", "1", true), "NO_COLOR wins over CLICOLOR_FORCE");
+        assert!(wanted("", "", "1", false) && !wanted("", "", "0", false));
+        assert!(wanted("always", "1", "", false) && !wanted("never", "", "1", true), "SQ_COLOR is the last word");
+    }
 
     #[test]
     fn test_colorize_yaml_preserves_urls_and_finite_numbers() {

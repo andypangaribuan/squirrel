@@ -5,6 +5,25 @@
 # This product is protected by copyright and distributed under
 # licenses restricting copying, distribution and decompilation.
 
+# This file runs with the bash 3.2 and the BSD tools of macOS, and with bash 5 and the GNU tools of Linux: no associative
+# arrays, no mapfile, no `sed -i`, no `stat`, no `case` inside $( ).
+
+# the folder of this repository, also when this file is started from another folder or through a link
+function __repo_root {
+  local file="${BASH_SOURCE[0]}" dir
+  while [[ -L "$file" ]]; do
+    dir=$(cd -P -- "$(dirname "$file")" >/dev/null && pwd) || return 1
+    file=$(readlink "$file")
+    [[ "$file" == /* ]] || file="$dir/$file"
+  done
+  cd -P -- "$(dirname "$file")" >/dev/null && pwd
+}
+
+REPO_ROOT=$(__repo_root)
+
+# the state of `cross` that builds the Linux binaries. They get signed, so it is a fixed one and not the newest of the day.
+# A newer one: the first commit on https://github.com/cross-rs/cross/commits/main
+CROSS_REV="17db83221de3a263e30ffadd82f8f87ba80fd25b" # 2026-12-15
 
 
 function main {
@@ -16,7 +35,7 @@ function main {
     "spell          run cspell to check the project words"
     "docs           rebuild docs/squirrel-guide.pdf from md/ (macOS and Linux)"
     "clean          clean the project"
-    "rmd            remove unused directories"
+    "rmd            delete .cargo, .devbox, .rustup, debug, target and test-debug in this repository"
     "udeps          show unused dependencies"
     "# build & install"
     "release        build the release version of sq cli"
@@ -24,10 +43,18 @@ function main {
     "debug          build the debug version of sq cli"
     "cp-release     copy the sq release version into local machine"
     "cp-debug       copy sq debug version into local machine"
-    "upload         publish a GitHub release: pick the version, docs, build, commit, push, upload   [opt]: --dry-run"
+    "upload         publish a GitHub release: test, version, docs, build, sign, commit, push, upload   [opt]: --dry-run"
     "# environment"
     "shell          open devbox shell        [opt]: --fresh (reset the global .cargo and .rustup first)"
   )
+
+  # every task works in the repository, wherever it is started
+  local started_in
+  started_in=$(pwd -P)
+  if [[ -z "$REPO_ROOT" ]] || ! cd "$REPO_ROOT"; then
+    echo "❌ the folder of this .taskfile was not found" >&2
+    return 1
+  fi
 
   local selected="$1"
   if [[ -z "$selected" ]]; then
@@ -41,7 +68,7 @@ function main {
     spell) spell-rs ;;
     docs)  devbox run --config docs/guide/devbox.json -- "$PWD/docs/guide/build.sh" ;;
     clean) __run_devbox cargo clean ;;
-    rmd)   rm -rf .cargo .devbox .rustup debug target test-debug ;;
+    rmd)   __remove_build_dirs "$started_in" ;;
     udeps)
       # cargo-udeps needs a nightly compiler: installed next to 1.100.0 on first use, the default toolchain stays 1.100.0
       __run_devbox sh -c 'rustup toolchain list | grep -q "^nightly" || rustup toolchain install nightly --profile minimal' || exit 1
@@ -49,17 +76,11 @@ function main {
       ;;
 
     release)
-      if [[ "$(uname -s)" != "Darwin" ]]; then
+      if ! __is_mac; then
         echo "❌ task release builds the macOS binary: run it on the Mac, or use release-linux here"
         exit 1
       fi
-      mkdir -p .releases
-      rm -rf .releases/sq-darwin-arm64
-      __build_macos_release || exit 1
-      mv target/release/sq .releases/sq-darwin-arm64
-      chmod +x .releases/sq-darwin-arm64
-      __verify_macos_portable .releases/sq-darwin-arm64 || exit 1
-      codesign -s - -f .releases/sq-darwin-arm64
+      __build_release sq-darwin-arm64 || exit 1
       rm -rf target
       ;;
 
@@ -71,21 +92,17 @@ function main {
         all)           archs=(x86_64 aarch64) ;;
         *) echo "unknown arch: $2 (use x86_64, aarch64 or all)"; exit 1 ;;
       esac
-      mkdir -p .releases
-      __run_devbox sh -c 'cargo install cross --git https://github.com/cross-rs/cross' || exit 1
+      __run_devbox cargo install cross --git https://github.com/cross-rs/cross --rev "$CROSS_REV" --locked || exit 1
       local arch
       for arch in "${archs[@]}"; do
-        rm -rf ".releases/sq-linux-${arch}"
-        __run_devbox sh -c "rustup target add ${arch}-unknown-linux-musl && cross build --target ${arch}-unknown-linux-musl --release" || exit 1
-        mv "target/${arch}-unknown-linux-musl/release/sq" ".releases/sq-linux-${arch}"
-        chmod +x ".releases/sq-linux-${arch}"
+        __build_release "sq-linux-${arch}" || exit 1
       done
       rm -rf target
       ;;
 
     debug)      __run_devbox cargo build ;;
     cp-release)
-      if [[ "$(uname -s)" == "Darwin" ]]; then
+      if __is_mac; then
         __install_local .releases/sq-darwin-arm64
       else
         __install_local ".releases/sq-linux-$(uname -m)"
@@ -97,18 +114,351 @@ function main {
 
     shell) __shell "$2" ;;
 
-    *) echo "unknown option: $selected" ;;
+    help|-h|--help) __list_tasks "${options[@]}" ;;
+
+    *)
+      echo "❌ unknown task: $selected" >&2
+      __list_tasks "${options[@]}" >&2
+      return 1
+      ;;
   esac
 }
 
 
+function __list_tasks {
+  local option
+  echo "usage: ./.taskfile <task>"
+  for option in "$@"; do
+    if [[ "$option" == "# "* ]]; then
+      echo
+      echo "${option:2}"
+    else
+      echo "  $option"
+    fi
+  done
+}
+
+
+# task rmd: delete what builds and devbox leave in this repository. Only here: ~/.devbox is the toolchain of every project
+function __remove_build_dirs {
+  local started_in="$1" home dir found=()
+  home=$(cd -P ~ 2>/dev/null && pwd)
+  if [[ "$REPO_ROOT" == "$home" || ! -e "$REPO_ROOT/.git" || ! -f "$REPO_ROOT/src/main.rs" ]] \
+    || ! grep -q '^name = "squirrel"$' "$REPO_ROOT/Cargo.toml" 2>/dev/null; then
+    echo "❌ $REPO_ROOT is not the squirrel repository: nothing deleted" >&2
+    return 1
+  fi
+  if [[ "$started_in/" != "$REPO_ROOT/"* ]]; then
+    echo "❌ you are in $started_in: run this task in $REPO_ROOT. Nothing deleted" >&2
+    return 1
+  fi
+  for dir in .cargo .devbox .rustup debug target test-debug; do
+    [[ -e "$REPO_ROOT/$dir" || -L "$REPO_ROOT/$dir" ]] && found+=("$REPO_ROOT/$dir")
+  done
+  if (( ${#found[@]} == 0 )); then
+    echo "nothing to delete in $REPO_ROOT"
+    return 0
+  fi
+  echo "deleting:"
+  printf '  %s\n' "${found[@]}"
+  rm -rf -- "${found[@]}"
+}
+
+
 # ---------------------------------------------------------------------------------------------------------------------
-# task upload: publish .releases/* as a GitHub release (bash 3.2 compatible: this runs with macOS's /bin/bash)
+# macOS and Linux have different tools for the same thing
+# ---------------------------------------------------------------------------------------------------------------------
+
+function __is_mac {
+  [[ "$(uname -s)" == "Darwin" ]]
+}
+
+# the `<sha256>  <file>` lines of files, or the one of stdin
+function __sha256 {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"; else shasum -a 256 "$@"; fi
+}
+
+# only the SHA-256 of one file
+function __sha256_of {
+  __sha256 "$1" | cut -d' ' -f1
+}
+
+# __edit SED_SCRIPT FILE...: sed -E on the files themselves
+function __edit {
+  local script="$1" file tmp
+  shift
+  tmp=$(mktemp) || return 1
+  for file in "$@"; do
+    # written back into the same file: it keeps its mode
+    if ! sed -E "$script" "$file" > "$tmp" || ! cat "$tmp" > "$file"; then
+      rm -f "$tmp"
+      return 1
+    fi
+  done
+  rm -f "$tmp"
+}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# release binaries: .releases/<asset>, and next to it <asset>.build, which says what it was built from
+# ---------------------------------------------------------------------------------------------------------------------
+
+function __code_version {
+  sed -nE 's/^const VERSION: &str = "([^"]+)";.*/\1/p' src/main.rs
+}
+
+# one checksum over all the code that ends up in sq. A changed, new, renamed or deleted file changes it; dates of files
+# don't, and it is the same on every machine.
+function __source_id {
+  (
+    set -o pipefail
+    tool=(sha256sum)
+    command -v sha256sum >/dev/null 2>&1 || tool=(shasum -a 256)
+    git ls-files -z --cached --others --exclude-standard -- src Cargo.toml Cargo.lock build.rs \
+      | while IFS= read -r -d '' file; do
+          if [[ -f "$file" ]]; then printf '%s\0' "$file"; fi
+        done \
+      | xargs -0 "${tool[@]}" | cut -c1-64,67- | LC_ALL=C sort | __sha256 | cut -d' ' -f1
+  )
+}
+
+# the system and CPU a program file is for, from its first bytes: darwin-arm64, linux-x86_64, …
+function __binary_kind {
+  local head
+  head=$(od -An -v -tx1 -N20 "$1" 2>/dev/null | tr -d ' \n')
+  case "$head" in
+    cffaedfe0c000001*) echo "darwin-arm64" ;;
+    cffaedfe07000001*) echo "darwin-x86_64" ;;
+    7f454c460201*3e00) echo "linux-x86_64" ;;
+    7f454c460201*b700) echo "linux-aarch64" ;;
+    *) echo "an unknown system" ;;
+  esac
+}
+
+# the release binary that runs on this machine
+function __native_asset {
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-*)      echo "sq-darwin-arm64" ;;
+    Linux-x86_64)  echo "sq-linux-x86_64" ;;
+    Linux-aarch64) echo "sq-linux-aarch64" ;;
+  esac
+}
+
+# __wrong_binary ASSET FILE VERSION: what is wrong with a built binary (empty: nothing)
+function __wrong_binary {
+  local asset="$1" file="$2" version="$3" kind reported
+  kind=$(__binary_kind "$file")
+  if [[ "sq-$kind" != "$asset" ]]; then
+    echo "$asset is a program for $kind"
+  elif [[ "$asset" == "$(__native_asset)" ]]; then
+    reported=$("$file" version 2>/dev/null)
+    if [[ -z "$reported" ]]; then
+      echo "$asset does not run on this machine"
+    elif [[ "$reported" != "$version" ]]; then
+      echo "$asset is version $reported, not $version"
+    fi
+  elif ! LC_ALL=C tr -c '[:print:]' '\n' < "$file" | grep -qF -- "$version"; then
+    # it can't run here, but the version it prints is in its text (not every grep can search a binary file)
+    echo "$asset was built for another version than $version"
+  fi
+}
+
+# a fresh build. It is checked first and only then moved to .releases: what is there can be published
+function __build_release {
+  local asset="$1" version source target built wrong
+  version=$(__code_version)
+  if ! source=$(__source_id) || [[ -z "$version" ]]; then
+    echo "❌ the source code was not found in $PWD"
+    return 1
+  fi
+  mkdir -p .releases || return 1
+  rm -f ".releases/$asset" ".releases/$asset.build"
+
+  if [[ "$asset" == sq-darwin-* ]]; then
+    built="target/release/sq"
+    rm -rf target/release # cargo goes by the dates of files: never take over what an earlier build left
+    __build_macos_release || return 1
+    __verify_macos_portable "$built" || return 1
+    codesign -s - -f "$built" || { echo "❌ codesign failed: macOS would not start $asset"; return 1; }
+  else
+    target="${asset#sq-linux-}-unknown-linux-musl"
+    built="target/$target/release/sq"
+    rm -rf "target/$target"
+    __run_devbox sh -c "rustup target add $target && cross build --target $target --release" || return 1
+  fi
+
+  wrong=$(__wrong_binary "$asset" "$built" "$version")
+  [[ -z "$wrong" && "$(__source_id)" != "$source" ]] && wrong="the source code changed while $asset was built: build it again"
+  if [[ -n "$wrong" ]]; then
+    echo "❌ $wrong"
+    return 1
+  fi
+  mv "$built" ".releases/$asset" && chmod +x ".releases/$asset" || return 1
+  printf 'source %s\nsha256 %s\n' "$source" "$(__sha256_of ".releases/$asset")" > ".releases/$asset.build" || return 1
+  echo "✅ .releases/$asset ($version)"
+}
+
+# why .releases/ASSET can't be published as VERSION, built from the code with this SOURCE id (empty: it can)
+function __stale_reason {
+  local asset="$1" version="$2" source="$3" file=".releases/$1"
+  if [[ ! -f "$file" ]]; then
+    echo "$asset is missing"
+  elif [[ ! -f "$file.build" ]]; then
+    echo "nothing says what $asset was built from"
+  elif ! grep -qxF "source $source" "$file.build"; then
+    echo "$asset was built from other code"
+  elif ! grep -qxF "sha256 $(__sha256_of "$file")" "$file.build"; then
+    echo "$asset was changed after it was built"
+  else
+    __wrong_binary "$asset" "$file" "$version"
+  fi
+}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# signed releases: SHA256SUMS holds the checksums of the binaries, SHA256SUMS.sig the signature over it. sq has the public
+# keys built in (src/release_key.pub), so `sq update` knows a release of ours from one somebody else put on GitHub.
+# ---------------------------------------------------------------------------------------------------------------------
+
+RELEASE_KEYS="src/release_key.pub"
+DEFAULT_SIGNING_KEY="$HOME/.config/squirrel/release-signing-key"
+
+# the private keys that sign a release, one path per line. SQ_RELEASE_KEY can name more than one (new:old): while a key is
+# being replaced, a release is signed with both
+function __signing_keys {
+  tr ':' '\n' <<< "${SQ_RELEASE_KEY:-$DEFAULT_SIGNING_KEY}" | grep .
+}
+
+# "ssh-ed25519 AAAA…" for every line of the public key file on stdin
+function __public_keys {
+  awk 'NF && $1 !~ /^#/ { print $1, $2 }'
+}
+
+# the same for a private key (ssh-keygen asks for its passphrase when there is no .pub file next to it)
+function __public_half {
+  if [[ -f "$1.pub" ]]; then __public_keys < "$1.pub"; else ssh-keygen -y -f "$1" | __public_keys; fi
+}
+
+# the fingerprints of the public keys on stdin, on one line
+function __fingerprints {
+  local key all=""
+  while IFS= read -r key; do
+    all="$all, $(ssh-keygen -l -f - <<< "$key" | awk '{ print $2 }')"
+  done
+  echo "${all:2}"
+}
+
+# can this machine sign a release? → __SIGN: "ready"; or, while there is no key in the code: "add" the one of this machine
+# to it, or "create" one first. Anything else is explained, with exit code 1
+function __signing_state {
+  local in_code key half known=""
+  in_code=$(__public_keys < "$RELEASE_KEYS")
+  __SIGN="ready"
+  while IFS= read -r key <&3; do
+    if [[ "$(cd -P -- "$(dirname "$key")" 2>/dev/null && pwd)/" == "$REPO_ROOT/"* ]]; then
+      echo "❌ the signing key $key is inside the repository: move it out, or it ends up on GitHub"
+      return 1
+    fi
+    if [[ ! -f "$key" ]]; then
+      if [[ -z "$in_code" && $(__signing_keys | wc -l) -eq 1 ]]; then __SIGN="create"; return 0; fi
+      echo "❌ $key not found: this machine can't sign a release"
+      [[ -n "$in_code" ]] && echo "   sq accepts releases signed with $(__fingerprints <<< "$in_code")"
+      echo "   copy the key, and the .pub file next to it, from the machine that has it. No machine has it: see"
+      echo "   \"Signed Releases\" in md/01-cli-overview-and-architecture.md"
+      return 1
+    fi
+    half=$(__public_half "$key")
+    if [[ "$half" != "ssh-ed25519 "* ]]; then
+      echo "❌ $key is not an ed25519 key: sq can't check a signature of another kind"
+      return 1
+    fi
+    grep -qxF "$half" <<< "$in_code" && known=1
+  done 3< <(__signing_keys)
+
+  if [[ -z "$in_code" ]]; then
+    __SIGN="add"
+  elif [[ -z "$known" ]]; then
+    echo "❌ sq only accepts releases signed with $(__fingerprints <<< "$in_code")"
+    echo "   (see $RELEASE_KEYS), and this machine has another key. To change the key: see \"Signed Releases\" in"
+    echo "   md/01-cli-overview-and-architecture.md"
+    return 1
+  fi
+}
+
+# An installed sq knows the keys that were in the code of its release. → the keys that release $1 (a tag) asks for when
+# none of them signs now: everybody who has it could not update any more. Empty: they can
+function __keys_left_behind {
+  local wanted key
+  wanted=$(git show "$1:$RELEASE_KEYS" 2>/dev/null | __public_keys)
+  [[ -z "$wanted" ]] && return 0
+  while IFS= read -r key <&3; do
+    [[ -f "$key" ]] && grep -qxF "$(__public_half "$key")" <<< "$wanted" && return 0
+  done 3< <(__signing_keys)
+  __fingerprints <<< "$wanted"
+}
+
+# the first key: made here when there is none, and its public half added to the code. Before the build, because sq holds it
+function __prepare_signing_key {
+  local key half
+  key=$(__signing_keys | head -1)
+  if [[ ! -f "$key" ]]; then
+    echo
+    echo "🔑 creating the key that signs releases: $key"
+    echo "   Whoever has this file and its passphrase can make a release that every sq installs. So it stays on the"
+    echo "   machines you publish from, never goes to GitHub, and gets a passphrase you don't use elsewhere."
+    echo
+    (umask 077 && mkdir -p "$(dirname "$key")") && ssh-keygen -t ed25519 -C squirrel-release -f "$key" || return 1
+    echo
+    echo "⚠️  save a copy of $key and its passphrase now, for example in your password manager:"
+    echo "   without them, every installed sq has to be replaced by hand one day"
+    echo
+  fi
+  half=$(__public_half "$key")
+  [[ "$half" == "ssh-ed25519 "* ]] || return 1
+  if [[ -n "$(tail -c 1 "$RELEASE_KEYS")" ]]; then echo >> "$RELEASE_KEYS"; fi # the last line has no line break
+  echo "$half squirrel-release $(date +%Y-%m-%d)" >> "$RELEASE_KEYS" || return 1
+  echo "✅ sq accepts releases signed with $(__fingerprints <<< "$half") ($RELEASE_KEYS)"
+}
+
+# write the checksums of the binaries in .releases, and sign them with every key
+function __sign_checksums {
+  local version="$1" key all tries
+  # the first line ties the checksums to this version: an old release can't be published again as a new one
+  (cd .releases && { echo "# sq $version" && __sha256 "${UPLOAD_ASSETS[@]}"; } > SHA256SUMS) || return 1
+  all=$(mktemp) || return 1
+  while IFS= read -r key <&3; do
+    if ssh-keygen -y -P "" -f "$key" >/dev/null 2>&1; then
+      echo "⚠️  $key has no passphrase: whoever can read it can sign releases (ssh-keygen -p -f $key)"
+    fi
+    rm -f .releases/SHA256SUMS.sig # ssh-keygen asks before it replaces a file
+    tries=1
+    until ssh-keygen -Y sign -n squirrel-release -f "$key" .releases/SHA256SUMS; do
+      # a typo in the passphrase must not cost the builds: with somebody at the terminal, three tries
+      if [[ ! -t 0 ]] || (( tries == 3 )); then
+        rm -f "$all" .releases/SHA256SUMS.sig
+        return 1
+      fi
+      tries=$((tries + 1))
+    done
+    cat .releases/SHA256SUMS.sig >> "$all" || return 1
+  done 3< <(__signing_keys)
+  cat "$all" > .releases/SHA256SUMS.sig && rm -f "$all"
+}
+
+# the same, and then the new sq checks it the way `sq update` does on every machine
+function __sign_release {
+  __sign_checksums "$1" && ".releases/$(__native_asset)" update --verify .releases
+}
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# task upload: publish .releases/* as a GitHub release, from the Mac or from Linux
 # ---------------------------------------------------------------------------------------------------------------------
 
 UPLOAD_REPO="andypangaribuan/squirrel"
 UPLOAD_ASSETS=(sq-darwin-arm64 sq-linux-x86_64 sq-linux-aarch64)
-UPLOAD_DOCS=(AGENTS.md README.md md docs/squirrel-guide.pdf)
+# everything a release changes and commits
+UPLOAD_CHANGES=(src/main.rs "$RELEASE_KEYS" AGENTS.md README.md md docs/squirrel-guide.pdf)
 
 # curl with the GitHub token. The token goes in on stdin (-K -), so it never appears in the process list.
 function __gh {
@@ -129,9 +479,15 @@ function __gh_call {
   __GH_BODY="${out%$'\n'*}"
 }
 
-# a value from the last response: __json tag_name
+# a value from the last response, nothing when it is not there: __json tag_name
 function __json {
-  plutil -extract "$1" raw -o - - 2>/dev/null <<< "$__GH_BODY"
+  local value
+  if __is_mac; then
+    # only on success: plutil writes its error text to stdout too
+    value=$(plutil -extract "$1" raw -o - - 2>/dev/null <<< "$__GH_BODY") && echo "$value"
+  else
+    jq -r --arg key "$1" '.[$key] // empty' 2>/dev/null <<< "$__GH_BODY"
+  fi
 }
 
 # 0 when version $1 > $2 (X.Y.Z, compared as numbers)
@@ -143,21 +499,6 @@ function __ver_gt {
     (( 10#${a[i]:-0} < 10#${b[i]:-0} )) && return 1
   done
   return 1
-}
-
-# why the binaries in .releases can't be published as version $1 (empty: they can)
-function __release_stale_reason {
-  local version="$1" newest asset file
-  newest=$(git ls-files -z src Cargo.toml Cargo.lock build.rs | xargs -0 stat -f %m | sort -n | tail -1)
-  for asset in "${UPLOAD_ASSETS[@]}"; do
-    file=".releases/$asset"
-    if [[ ! -f "$file" ]]; then echo "$asset is missing"; return; fi
-    if (( $(stat -f %m "$file") < newest )); then echo "$asset is older than the source"; return; fi
-    if ! LC_ALL=C grep -a -q -F "$version" "$file"; then echo "$asset was built for another version"; return; fi
-  done
-  if [[ "$(./.releases/sq-darwin-arm64 version 2>/dev/null)" != "$version" ]]; then
-    echo "sq-darwin-arm64 reports version $(./.releases/sq-darwin-arm64 version 2>/dev/null)"
-  fi
 }
 
 # the version the docs describe (AGENTS.md)
@@ -174,7 +515,8 @@ function __sync_docs {
     return 1
   fi
   if [[ "$old" != "$version" ]]; then
-    sed -i '' -E "s/(^|[^0-9.])${old//./\\.}(\$|[^0-9])/\\1${version}\\2/g" AGENTS.md README.md md/*.md || return 1
+    # "2.1.35 and older" tells what an old version did: that stays as it is
+    __edit "/${old//./\\.}\`? and older/!s/(^|[^0-9.])${old//./\\.}(\$|[^0-9])/\\1${version}\\2/g" AGENTS.md README.md md/*.md || return 1
     if [[ "$(__docs_version)" != "$version" ]]; then
       echo "❌ could not set the version in the docs"
       return 1
@@ -186,15 +528,16 @@ function __sync_docs {
 
 function __upload {
   local dry_run=""
-  [[ "$1" == "--dry-run" ]] && dry_run=1
+  case "$1" in
+    "") ;;
+    --dry-run) dry_run=1 ;;
+    *) echo "❌ unknown option: $1 (task upload only knows --dry-run)"; return 1 ;;
+  esac
   local api="${GITHUB_API_URL:-https://api.github.com}/repos/${UPLOAD_REPO}"
 
-  if [[ "$(uname -s)" != "Darwin" ]]; then
-    echo "❌ task upload builds the macOS binary too: run it on the Mac"
-    return 1
-  fi
-  local tool
-  for tool in git curl plutil shasum devbox; do
+  local tool json=jq
+  __is_mac && json=plutil
+  for tool in git curl devbox ssh-keygen "$json"; do
     command -v "$tool" >/dev/null 2>&1 || { echo "❌ $tool not found"; return 1; }
   done
 
@@ -233,15 +576,26 @@ function __upload {
     return 1
   fi
 
-  # 3. versions: the latest release, VERSION in src/main.rs, and the recommendation
-  local latest="" current recommended major minor patch version
+  # 3. the latest release, and the key: can this machine sign what it is going to publish?
+  local latest="" __SIGN=""
   __gh_call GET "$api/releases/latest"
   case "$__GH_STATUS" in
     200) latest=$(__json tag_name); latest="${latest#v}" ;;
     404) latest="" ;;
     *) echo "❌ cannot read the latest release (HTTP $__GH_STATUS): $(__json message)"; return 1 ;;
   esac
-  current=$(sed -nE 's/^const VERSION: &str = "([^"]+)";.*/\1/p' src/main.rs)
+  __signing_state || return 1
+
+  # 4. the code: no release without the checks and the tests, not even a planned one
+  echo "running check, clippy, fmt and the tests"
+  if ! ( main check ) || ! ( main test ); then
+    echo "❌ the code did not pass (see above): nothing was changed or released"
+    return 1
+  fi
+
+  # 5. the version: VERSION in src/main.rs, and the recommendation
+  local current recommended major minor patch version
+  current=$(__code_version)
   [[ -n "$current" ]] || { echo "❌ const VERSION not found in src/main.rs"; return 1; }
   if [[ -z "$latest" ]] || __ver_gt "$current" "$latest"; then
     recommended="$current"
@@ -271,59 +625,85 @@ function __upload {
     return 1
   fi
 
-  # 4. the plan, confirmed once
-  local bump="" build="" reason="" push="" n=1
-  [[ "$version" != "$current" ]] && bump=1
-  if [[ -n "$bump" ]]; then
-    build=1
-    reason="VERSION changes"
-  else
-    reason=$(__release_stale_reason "$version")
-    [[ -n "$reason" ]] && build=1
+  # 6. the plan, confirmed once
+  local docs_version source asset why all_new="" reason="" build=() elsewhere="" steps=() left_behind=""
+  docs_version=$(__docs_version)
+  [[ "$version" != "$current" ]] && all_new="VERSION changes"
+  [[ "$__SIGN" != "ready" ]] && all_new="the release key is built into sq"
+  source=$(__source_id) || { echo "❌ the source code can't be read"; return 1; }
+  for asset in "${UPLOAD_ASSETS[@]}"; do
+    why="${all_new:-$(__stale_reason "$asset" "$version" "$source")}"
+    [[ -z "$why" ]] && continue
+    if [[ "$asset" == sq-darwin-* ]] && ! __is_mac; then
+      elsewhere="$asset"
+    else
+      build+=("$asset")
+      reason="$why"
+    fi
+  done
+  if [[ -n "$latest" ]]; then
+    git fetch -q origin "refs/tags/v$latest:refs/tags/v$latest" 2>/dev/null
+    if ! git rev-parse -q --verify "v$latest^{commit}" >/dev/null; then
+      echo "❌ tag v$latest was not found: sq can't tell which release key its users have (git fetch --tags)"
+      return 1
+    fi
+    left_behind=$(__keys_left_behind "v$latest")
   fi
-  (( ahead > 0 )) && push=1
+
+  [[ "$__SIGN" == "create" ]] && steps+=("create the key that signs releases: $(__signing_keys)")
+  [[ "$__SIGN" != "ready" ]] && steps+=("add its public half to $RELEASE_KEYS")
+  [[ "$version" != "$current" ]] && steps+=("set VERSION in src/main.rs: $current → $version")
+  if [[ "$docs_version" != "$version" ]]; then
+    steps+=("set the version in AGENTS.md, README.md and md/ ($docs_version → $version), rebuild docs/squirrel-guide.pdf")
+  else
+    steps+=("rebuild docs/squirrel-guide.pdf")
+  fi
+  if (( ${#build[@]} > 0 )); then
+    steps+=("build ${build[*]} ($reason)")
+  elif [[ -z "$elsewhere" ]]; then
+    steps+=("use the binaries already in .releases (built for $version from this code)")
+  fi
+  if [[ -n "$elsewhere" ]]; then
+    steps+=("commit \"release v$version\", push $branch to ${upstream%%/*}")
+    steps+=("stop there: $elsewhere has to be built on the Mac from that commit. The next steps are shown then")
+  else
+    steps+=("sign the checksums of the binaries, and check the signature with the new sq")
+    steps+=("commit \"release v$version\" if anything changed, push $branch to ${upstream%%/*}")
+    steps+=("create the GitHub release v$version as a draft, upload the ${#UPLOAD_ASSETS[@]} binaries and the signed checksums, publish it")
+  fi
   echo
   echo "plan for v$version:"
-  [[ -n "$bump" ]] && { echo "  $n. set VERSION in src/main.rs: $current → $version"; n=$((n + 1)); }
-  local docs_version
-  docs_version=$(__docs_version)
-  if [[ "$docs_version" != "$version" ]]; then
-    echo "  $n. set the version in AGENTS.md, README.md and md/ ($docs_version → $version), rebuild docs/squirrel-guide.pdf"
-  else
-    echo "  $n. rebuild docs/squirrel-guide.pdf"
-  fi
-  n=$((n + 1))
-  if [[ -n "$build" ]]; then
-    echo "  $n. build ${UPLOAD_ASSETS[*]} ($reason)"
-  else
-    echo "  $n. use the binaries already in .releases (built for $version, newer than the source)"
-  fi
-  n=$((n + 1))
-  if [[ -n "$bump" || "$docs_version" != "$version" ]]; then
-    echo "  $n. commit \"release v$version\" (VERSION, docs and PDF), push $branch to ${upstream%%/*}"
-    n=$((n + 1))
-  elif [[ -n "$push" ]]; then
-    echo "  $n. commit the PDF if it changed, push $branch to ${upstream%%/*}"
-    n=$((n + 1))
-  else
-    echo "  $n. commit and push the PDF if it changed"
-    n=$((n + 1))
-  fi
-  echo "  $n. create the GitHub release v$version as a draft, upload the ${#UPLOAD_ASSETS[@]} binaries, check their sha256, publish it"
+  local i
+  for i in "${!steps[@]}"; do
+    echo "  $((i + 1)). ${steps[i]}"
+  done
   echo
+  local question="publish v$version? [y/N] "
+  if [[ -n "$left_behind" ]]; then
+    echo "⚠️  every installed sq v$latest only accepts a release signed with $left_behind,"
+    echo "   and that key does not sign this one: all of them will refuse it and have to be replaced by hand."
+    echo "   While you still have that key, sign with both: SQ_RELEASE_KEY=<new>:<old> ./.taskfile upload"
+    echo
+    question="publish v$version, although no installed sq can update to it? [y/N] "
+  fi
   if [[ -n "$dry_run" ]]; then
     echo "dry run: nothing changed"
     return 0
   fi
   local answer
-  read -r -p "publish v$version? [y/N] " answer
+  read -r -p "$question" answer
   [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "cancelled: nothing changed"; return 0; }
 
-  # 5. bump, docs & build (a failure leaves the changes uncommitted; nothing else was uncommitted, see step 1)
-  local undo="   to undo the changes: git checkout -- src/main.rs ${UPLOAD_DOCS[*]}"
-  if [[ -n "$bump" ]]; then
-    sed -i '' -E "s/^const VERSION: &str = \"[^\"]+\";/const VERSION: \\&str = \"$version\";/" src/main.rs
-    if [[ "$(sed -nE 's/^const VERSION: &str = "([^"]+)";.*/\1/p' src/main.rs)" != "$version" ]]; then
+  # 7. key, version, docs & build (a failure leaves the changes uncommitted; nothing else was uncommitted, see step 1)
+  local undo="   to undo the changes: git checkout -- ${UPLOAD_CHANGES[*]}"
+  if [[ "$__SIGN" != "ready" ]] && ! __prepare_signing_key; then
+    echo "❌ there is no key to sign the release with: nothing was committed, pushed or released"
+    echo "$undo"
+    return 1
+  fi
+  if [[ "$version" != "$current" ]]; then
+    __edit "s/^const VERSION: &str = \"[^\"]+\";/const VERSION: \\&str = \"$version\";/" src/main.rs
+    if [[ "$(__code_version)" != "$version" ]]; then
       echo "❌ could not set VERSION in src/main.rs"
       return 1
     fi
@@ -334,50 +714,97 @@ function __upload {
     echo "$undo"
     return 1
   fi
-  if [[ -n "$build" ]]; then
-    if ! ( main release ) || ! ( main release-linux ); then
-      echo "❌ build failed: nothing was committed, pushed or released"
-      echo "$undo"
-      return 1
-    fi
-    reason=$(__release_stale_reason "$version")
-    if [[ -n "$reason" ]]; then
-      echo "❌ after the build, $reason: nothing was committed, pushed or released"
-      echo "$undo"
-      return 1
-    fi
+  if ! __build_assets "${build[@]}"; then
+    echo "❌ build failed: nothing was committed, pushed or released"
+    echo "$undo"
+    return 1
+  fi
+  if [[ -z "$elsewhere" ]] && ! { __check_assets "$version" && __sign_release "$version"; }; then
+    echo "❌ the release can't be signed: nothing was committed, pushed or released"
+    echo "$undo"
+    return 1
   fi
 
-  # 6. commit & push
-  if [[ -n "$(git status --porcelain -- src/main.rs "${UPLOAD_DOCS[@]}")" ]]; then
-    git commit -q -m "release v$version" -- src/main.rs "${UPLOAD_DOCS[@]}" || { echo "❌ git commit failed"; return 1; }
-    echo "✅ committed \"release v$version\""
-    push=1
+  # 8. commit & push: exactly the code the binaries were built from
+  local other=() change
+  for change in "${UPLOAD_CHANGES[@]}"; do other+=(":(exclude)$change"); done
+  if [[ -n "$(git status --porcelain -- . "${other[@]}")" ]]; then
+    echo "❌ other files changed in the meantime: nothing was committed, pushed or released"
+    git status --short -- . "${other[@]}" | sed 's/^/   /'
+    return 1
   fi
-  if [[ -n "$push" ]]; then
+  if [[ -n "$(git status --porcelain -- "${UPLOAD_CHANGES[@]}")" ]]; then
+    git commit -q -m "release v$version" -- "${UPLOAD_CHANGES[@]}" || { echo "❌ git commit failed"; return 1; }
+    echo "✅ committed \"release v$version\""
+    ahead=1
+  fi
+  if (( ahead > 0 )); then
     git push -q || { echo "❌ git push failed: the release was not created (run task upload again after fixing it)"; return 1; }
     echo "✅ pushed $branch"
   fi
-  local sha
-  sha=$(git rev-parse HEAD)
+  if [[ -n "$elsewhere" ]]; then
+    echo
+    echo "⏸  v$version is pushed but not released: $elsewhere can only be built on a Mac. Either finish there"
+    echo "   (that Mac needs the signing key too: $(__signing_keys | head -1) and its .pub file):"
+    echo "     git pull && ./.taskfile upload"
+    echo "   or build it there and finish here:"
+    echo "     1. on the Mac:  git pull && ./.taskfile release"
+    echo "     2. copy .releases/$elsewhere and .releases/$elsewhere.build from there to $PWD/.releases/"
+    echo "     3. here:        ./.taskfile upload"
+    return 1
+  fi
 
-  # 7. draft release → upload & verify every binary → publish. Until it is published, `releases/latest` (and so
-  #    `sq update`) keeps pointing at the previous release; on any failure the draft is deleted.
+  # 9. publish
+  __check_assets "$version" && __publish "$api" "$version" "$(git rev-parse HEAD)"
+}
+
+# build the named binaries; the Linux ones need `cross` only once
+function __build_assets {
+  local asset archs=()
+  for asset in "$@"; do
+    if [[ "$asset" == sq-darwin-* ]]; then
+      ( main release ) || return 1
+    else
+      archs+=("${asset#sq-linux-}")
+    fi
+  done
+  case "${#archs[@]}" in
+    0) ;;
+    1) ( main release-linux "${archs[0]}" ) ;;
+    *) ( main release-linux ) ;;
+  esac
+}
+
+# the last look before something is signed or uploaded: every binary is there and was built from this code
+function __check_assets {
+  local version="$1" asset source why
+  source=$(__source_id) || return 1
+  for asset in "${UPLOAD_ASSETS[@]}"; do
+    why=$(__stale_reason "$asset" "$version" "$source")
+    [[ -n "$why" ]] && { echo "❌ $why"; return 1; }
+  done
+  return 0
+}
+
+# __publish API VERSION COMMIT: draft release → upload & verify every file → publish. Until it is published,
+# `releases/latest` (and so `sq update`) keeps pointing at the previous release; on any failure the draft is deleted.
+function __publish {
+  local api="$1" version="$2" sha="$3" release_id upload_url asset file want got
   __gh_call POST "$api/releases" -H 'Content-Type: application/json' \
     -d "{\"tag_name\":\"v$version\",\"target_commitish\":\"$sha\",\"name\":\"v$version\",\"draft\":true,\"generate_release_notes\":true}"
   if [[ "$__GH_STATUS" != 201 ]]; then
     echo "❌ could not create the release (HTTP $__GH_STATUS): $(__json message)"
     return 1
   fi
-  local release_id upload_url asset file want got
   release_id=$(__json id)
   upload_url=$(__json upload_url)
   upload_url="${upload_url%%\{*}"
-  for asset in "${UPLOAD_ASSETS[@]}"; do
+  for asset in "${UPLOAD_ASSETS[@]}" SHA256SUMS SHA256SUMS.sig; do
     file=".releases/$asset"
-    want="sha256:$(shasum -a 256 "$file" | cut -d' ' -f1)"
+    want="sha256:$(__sha256_of "$file")"
     __gh_call POST "${upload_url}?name=${asset}" -H 'Content-Type: application/octet-stream' --data-binary "@$file"
     got=$(__json digest)
+    [[ "$got" == sha256:* ]] || got="" # GitHub may not know one (null)
     if [[ "$__GH_STATUS" != 201 || ( -n "$got" && "$got" != "$want" ) ]]; then
       echo "❌ upload of $asset failed (HTTP $__GH_STATUS${got:+, $got}): $(__json message)"
       __gh_call DELETE "$api/releases/$release_id"
@@ -408,7 +835,7 @@ function __install_local {
   fi
   sudo rm -f /usr/local/bin/sq
   sudo cp "$bin" /usr/local/bin/sq || return 1
-  if [[ "$(uname -s)" == "Darwin" ]]; then
+  if __is_mac; then
     sudo codesign -s - -f /usr/local/bin/sq
   fi
 }
@@ -456,13 +883,10 @@ function __verify_macos_portable {
 
 
 function __run_devbox {
-  local root_dir
-  root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
   if [ "$DEVBOX_SHELL_ENABLED" = "1" ]; then
     "$@"
   else
-    DEVBOX_PROJECT_CWD="${root_dir}" devbox run --config ~/.devbox/global/rust-1.100/devbox.json -- "$@"
+    DEVBOX_PROJECT_CWD="$REPO_ROOT" devbox run --config ~/.devbox/global/rust-1.100/devbox.json -- "$@"
   fi
 }
 
@@ -580,4 +1004,5 @@ function __start_nix_daemon {
 }
 
 
-main "$@"
+# the tests only want the functions (tests/taskfile.rs, src/cli/update.rs)
+[[ -n "$TASKFILE_ONLY_FUNCTIONS" ]] || main "$@"

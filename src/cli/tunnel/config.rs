@@ -18,9 +18,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TunnelStatus {
+    #[default]
     Inactive,
     Connecting,
     Connected,
@@ -77,7 +78,7 @@ where
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TunnelItem {
     #[serde(default)]
     pub id: Option<String>,
@@ -134,6 +135,10 @@ pub struct TunnelItem {
 
     #[serde(default)]
     pub image: Option<String>,
+
+    /// Docker tunnels: `host` or `bridge`. Without it sq takes the host's network where Docker can share it.
+    #[serde(default)]
+    pub network: Option<String>,
 }
 
 fn default_local_bind() -> String {
@@ -176,10 +181,8 @@ impl TunnelItem {
         if self.remote_port > 0 { self.remote_port } else { self.local_port }
     }
 
-    #[allow(dead_code)]
     pub fn is_ssh(&self) -> bool {
-        let t = self.tunnel_type.to_lowercase();
-        t == "ssh" || t == "ssh-tunnel" || t.contains("ssh")
+        self.tunnel_type.to_lowercase().contains("ssh")
     }
 
     pub fn is_cloud_sql_proxy(&self) -> bool {
@@ -201,6 +204,68 @@ impl TunnelItem {
         self.is_cloud_sql_proxy() || self.is_gcloud()
     }
 
+    /// `127.0.0.1:5432`, as it is written in `items.json`.
+    pub fn local_address(&self) -> String {
+        format!("{}:{}", self.local_bind, self.local_port)
+    }
+
+    /// Where the tunnel leads to; the Cloud SQL proxy finds the address itself.
+    pub fn remote_address(&self) -> String {
+        if self.is_cloud_sql_proxy() { format!(":{}", self.remote_port()) } else { format!("{}:{}", self.remote_bind, self.remote_port()) }
+    }
+
+    pub fn target(&self) -> &str {
+        self.host.as_deref().or(self.instance.as_deref()).unwrap_or("-")
+    }
+
+    /// The local address for `ssh -L` and `docker -p`: a name Docker does not take is replaced, IPv6 gets its brackets.
+    pub fn bind_address(&self) -> String {
+        match self.local_bind.trim() {
+            "" | "*" => "0.0.0.0".to_string(),
+            b if b.eq_ignore_ascii_case("localhost") => "127.0.0.1".to_string(),
+            b => bracketed(b),
+        }
+    }
+
+    pub fn remote_host(&self) -> String {
+        bracketed(&self.remote_bind)
+    }
+
+    pub fn container_name(&self) -> String {
+        format!("sq-tunnel-{}", self.safe_name())
+    }
+
+    /// What in `items.json` keeps this tunnel from ever working, however often it is tried.
+    pub fn problem(&self) -> Option<String> {
+        if self.local_port == 0 {
+            return Some("local-port is 0".to_string());
+        }
+        if !self.is_docker() {
+            let host = self.host.as_deref().unwrap_or(&self.name);
+            if host.is_empty() || host.starts_with('-') {
+                return Some(format!("invalid SSH host '{}'", host));
+            }
+            return (self.host.is_none() && !self.is_ssh())
+                .then(|| format!("unknown type '{}': use ssh-tunnel, docker-gcloud-tunnel or cloud-sql-proxy", self.tunnel_type));
+        }
+        let image = self.docker_image();
+        if image.starts_with('-') {
+            return Some(format!("invalid docker image '{}'", image));
+        }
+        let instance = self.instance.as_deref().unwrap_or_default().trim();
+        let name = instance.split_once('@').map_or(instance, |(_, name)| name);
+        if name.is_empty() {
+            return Some("instance is missing".to_string());
+        }
+        if instance.starts_with('-') || name.starts_with('-') {
+            return Some(format!("invalid instance '{}'", instance));
+        }
+        self.network
+            .as_deref()
+            .filter(|n| !n.eq_ignore_ascii_case("host") && !n.eq_ignore_ascii_case("bridge"))
+            .map(|n| format!("network: '{}' is not host or bridge", n))
+    }
+
     pub fn docker_image(&self) -> String {
         if let Some(ref img) = self.image {
             let trimmed = img.trim();
@@ -217,6 +282,15 @@ impl TunnelItem {
 
     pub fn safe_name(&self) -> String {
         safe_name_for_id(self.item_id())
+    }
+
+    /// Would a restart change anything? The description is only text, and so is the name where it is not the host for ssh.
+    pub fn runs_like(&self, other: &TunnelItem) -> bool {
+        let settings = |i: &TunnelItem| {
+            let name = if i.is_docker() || i.host.is_some() { String::new() } else { i.name.clone() };
+            TunnelItem { id: Some(i.item_id().to_string()), name, description: String::new(), ..i.clone() }
+        };
+        settings(self) == settings(other)
     }
 
     pub fn matches_query(&self, query: &str) -> bool {
@@ -239,7 +313,15 @@ impl TunnelItem {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// An IPv6 address needs brackets in front of a port.
+pub fn bracketed(address: &str) -> String {
+    let address = address.trim();
+    if address.contains(':') && !address.starts_with('[') { format!("[{}]", address) } else { address.to_string() }
+}
+
+/// One running tunnel in `active.json`. Workers of older sq versions keep writing this file until their tunnel is
+/// restarted: they drop the fields they don't know, so everything new here is optional, and a new status is not possible.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ActiveRecord {
     #[serde(default)]
     pub id: String,
@@ -258,6 +340,15 @@ pub struct ActiveRecord {
     pub last_error: Option<String>,
     #[serde(default)]
     pub retry_count: u32,
+    /// The settings the worker started with: `items.json` may have changed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<Box<TunnelItem>>,
+    /// The sq version of the worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sq: Option<String>,
+    /// The systemd unit it runs in (`sq tunnel boot`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
 }
 
 pub fn format_duration(connected_at: Option<u64>, now: u64) -> String {
@@ -418,103 +509,182 @@ const WORKER_CMD_MARKER: &str = "tunnel _watch";
 
 /// `kill(pid, 0) == 0`: the PID exists and we may signal it.
 /// EPERM (another user's process, or init) is never treated as alive.
-fn signal_zero_ok(pid: u32) -> bool {
+pub fn signal_zero_ok(pid: u32) -> bool {
     let Some(raw) = validate_signal_pid(pid) else {
         return false;
     };
     unsafe { libc::kill(raw, 0) == 0 }
 }
 
-/// One `ps` call for several PIDs: `(pid, stat, command)` per process that still exists.
-/// Returns `None` when `ps` cannot be run, so callers can fall back to `kill(pid, 0)`.
-#[cfg(unix)]
-fn ps_snapshot(pids: &[u32]) -> Option<Vec<(u32, String, String)>> {
-    let list = pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
-    let out = std::process::Command::new("ps")
-        .args(["-ww", "-o", "pid=,stat=,command=", "-p", &list])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+/// A line of `ps`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Process {
+    pub pid: u32,
+    /// The process group. A worker leads its own, and the `ssh` or `docker run` it starts stays in it.
+    pub group: u32,
+    zombie: bool,
+    pub command: String,
+}
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut rows = Vec::new();
-    for line in stdout.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(pid_s), Some(stat)) = (parts.next(), parts.next()) else { continue };
-        let Ok(pid) = pid_s.parse::<u32>() else { continue };
-        rows.push((pid, stat.to_string(), parts.collect::<Vec<_>>().join(" ")));
+impl Process {
+    fn is_worker(&self) -> bool {
+        self.watches().is_some()
     }
 
-    // `ps -p` exits 1 when none of the PIDs exist: that is an empty snapshot, not a failure.
+    /// The id of the tunnel this worker looks after, as `ps` shows it.
+    fn watches(&self) -> Option<&str> {
+        let (_, id) = self.command.split_once(WORKER_CMD_MARKER).filter(|_| !self.zombie)?;
+        Some(id.trim())
+    }
+
+    /// After a crash or a reboot the PID in a record can belong to the worker of another tunnel: systemd starts them all at
+    /// once, so they get the numbers of last time in another order.
+    fn is_worker_of(&self, record: &ActiveRecord) -> bool {
+        let Some(id) = self.watches() else { return false };
+        [&record.id, &record.name].iter().any(|own| {
+            // `ps` shows other letters in a way that differs from system to system
+            let comparable = own.chars().all(|c| c == ' ' || c.is_ascii_graphic());
+            !own.trim().is_empty() && (!comparable || own.split_whitespace().eq(id.split_whitespace()))
+        })
+    }
+
+    /// `ssh …` or `docker run …`, by the name of the program.
+    fn is_tunnel_child(&self) -> bool {
+        let program = self.command.split_whitespace().next().unwrap_or("");
+        !self.zombie && matches!(program.rsplit('/').next().unwrap_or(program), "ssh" | "docker")
+    }
+}
+
+/// For tests of the other modules.
+#[cfg(test)]
+pub fn process(pid: u32, group: u32, command: &str) -> Process {
+    Process { pid, group, zombie: false, command: command.to_string() }
+}
+
+fn parse_ps(text: &str) -> Vec<Process> {
+    let line = |line: &str| {
+        let mut parts = line.split_whitespace();
+        let (pid, group, stat) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?);
+        Some(Process { pid, group, zombie: stat.starts_with('Z'), command: parts.collect::<Vec<_>>().join(" ") })
+    };
+    text.lines().filter_map(line).collect()
+}
+
+/// One `ps` call for several PIDs, or for every process there is. Returns `None` when `ps` cannot be run, so callers can
+/// fall back to `kill(pid, 0)`.
+fn processes(pids: Option<&[u32]>) -> Option<Vec<Process>> {
+    let mut ps = std::process::Command::new("ps");
+    // one -o for each column: with a list, some systems take the rest of it for a header text
+    ps.args(["-ww", "-o", "pid=", "-o", "pgid=", "-o", "stat=", "-o", "command="]);
+    match pids {
+        Some(pids) => ps.arg("-p").arg(pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",")),
+        None => ps.arg("-A"),
+    };
+    let out = ps.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    let rows = parse_ps(&String::from_utf8_lossy(&out.stdout));
+
+    // `ps -p` exits 1 when none of the PIDs exist: that is an empty answer, not a failure.
     if !out.status.success() && rows.is_empty() && out.status.code() != Some(1) {
         return None;
     }
     Some(rows)
 }
 
-/// Returns the subset of `pids` that are live (non-zombie) `sq tunnel _watch` worker processes.
-///
-/// PIDs in `active.json` can outlive their worker (reboot, crash, `kill -9`) and the OS may hand the
-/// same PID to an unrelated process, so a PID only counts as a worker when its command line says so.
-/// Uses a single `ps` call for all PIDs.
-pub fn live_worker_pids<I: IntoIterator<Item = u32>>(pids: I) -> HashSet<u32> {
-    let mut candidates: Vec<u32> = pids.into_iter().filter(|&p| signal_zero_ok(p)).collect();
-    candidates.sort_unstable();
-    candidates.dedup();
-    if candidates.is_empty() {
-        return HashSet::new();
+/// True while the worker of this record runs. A PID in `active.json` can outlive its worker (reboot, crash, `kill -9`), and
+/// the system may give it to another process, so it only counts when its command line is `sq tunnel _watch` with the id of
+/// this tunnel.
+pub fn is_worker_alive(record: &ActiveRecord) -> bool {
+    let pid = record.worker_pid;
+    // without `ps`: best effort with kill(pid, 0) only
+    signal_zero_ok(pid) && processes(Some(&[pid])).is_none_or(|rows| rows.iter().any(|p| p.pid == pid && p.is_worker_of(record)))
+}
+
+/// What of the active records really runs, found with one `ps` call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Running {
+    /// PID and tunnel: see `worker_key`.
+    workers: HashSet<(u32, String)>,
+    /// The `ssh` or `docker run` of workers that are gone (killed, out of memory): they go on without anybody who
+    /// starts them again, and they keep the local port.
+    left_over: HashSet<u32>,
+}
+
+fn worker_key(record: &ActiveRecord) -> (u32, String) {
+    (record.worker_pid, if record.id.is_empty() { record.name.clone() } else { record.id.clone() })
+}
+
+impl Running {
+    pub fn has(&self, record: &ActiveRecord) -> bool {
+        self.has_worker(record) || record.tunnel_pid.is_some_and(|pid| self.left_over.contains(&pid))
     }
 
-    #[cfg(unix)]
-    {
-        match ps_snapshot(&candidates) {
-            Some(rows) => rows
-                .into_iter()
-                .filter(|(pid, stat, cmd)| candidates.contains(pid) && !stat.starts_with('Z') && cmd.contains(WORKER_CMD_MARKER))
-                .map(|(pid, _, _)| pid)
-                .collect(),
-            // `ps` unavailable: best effort with kill(pid, 0) only
-            None => candidates.into_iter().collect(),
+    pub fn has_worker(&self, record: &ActiveRecord) -> bool {
+        self.workers.contains(&worker_key(record))
+    }
+
+    fn find(active: &BTreeMap<String, ActiveRecord>, rows: &[Process]) -> Running {
+        let process = |pid: u32| rows.iter().find(|p| p.pid == pid);
+        let mut running = Running::default();
+        for r in active.values() {
+            let worker = process(r.worker_pid);
+            if worker.is_some_and(|p| p.is_worker_of(r)) {
+                running.workers.insert(worker_key(r));
+            } else if !worker.is_some_and(Process::is_worker)
+                && let Some(child) = r.tunnel_pid.and_then(process).filter(|p| p.group == r.worker_pid && p.is_tunnel_child())
+            {
+                running.left_over.insert(child.pid);
+            }
+        }
+        running
+    }
+
+    /// For tests: these records run.
+    #[cfg(test)]
+    pub fn with(records: &[&ActiveRecord]) -> Running {
+        Running { workers: records.iter().map(|r| worker_key(r)).collect(), ..Default::default() }
+    }
+}
+
+pub fn running_in(active: &BTreeMap<String, ActiveRecord>) -> Running {
+    let mut pids: Vec<u32> =
+        active.values().flat_map(|r| [Some(r.worker_pid), r.tunnel_pid]).flatten().filter(|&p| signal_zero_ok(p)).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.is_empty() {
+        return Running::default();
+    }
+    match processes(Some(&pids)) {
+        Some(rows) => Running::find(active, &rows),
+        None => {
+            Running { workers: active.values().filter(|r| pids.contains(&r.worker_pid)).map(worker_key).collect(), ..Default::default() }
         }
     }
-    #[cfg(not(unix))]
-    {
-        candidates.into_iter().collect()
-    }
 }
 
-/// True when `pid` is a live tunnel worker process (see [`live_worker_pids`]).
-pub fn is_worker_alive(pid: u32) -> bool {
-    live_worker_pids([pid]).contains(&pid)
+/// True when `pid` is still the `ssh ...` or `docker run ...` that a worker started which is gone, and not an unrelated
+/// process that got the same PID: it has to be in the worker's process group (whose number is not given away while a member
+/// of it lives). When that PID is a worker again, its programs are not left over, whichever tunnel they belong to.
+pub fn is_left_over(pid: u32, worker_pid: u32) -> bool {
+    let left_over = |rows: Vec<Process>| {
+        rows.iter().any(|p| p.pid == pid && p.group == worker_pid && p.is_tunnel_child())
+            && !rows.iter().any(|p| p.pid == worker_pid && p.is_worker())
+    };
+    signal_zero_ok(pid) && processes(Some(&[pid, worker_pid])).is_none_or(left_over)
 }
 
-/// Live worker PIDs among the given active records (one `ps` call).
-pub fn live_workers_in(active: &BTreeMap<String, ActiveRecord>) -> HashSet<u32> {
-    live_worker_pids(active.values().map(|r| r.worker_pid))
+/// Every `ssh` that was started by a worker of this user which is gone.
+pub fn left_over_ssh() -> Vec<Process> {
+    left_over_in(processes(None).unwrap_or_default(), &format!(" -F {} -N ", ssh_config_path().display()))
 }
 
-/// True when `pid` is still a live tunnel child process (`ssh ...` or `docker run ...`) rather than an
-/// unrelated process that reused the PID.
-pub fn is_tunnel_child_alive(pid: u32) -> bool {
-    if !signal_zero_ok(pid) {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        match ps_snapshot(&[pid]) {
-            Some(rows) => rows.iter().any(|(p, stat, cmd)| {
-                let program = cmd.split_whitespace().next().unwrap_or("");
-                let base = program.rsplit('/').next().unwrap_or(program);
-                *p == pid && !stat.starts_with('Z') && matches!(base, "ssh" | "docker")
-            }),
-            None => true,
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+/// All workers, whoever started them, with the id of their tunnel: containers are shared by all users of a Docker.
+pub fn workers_of_everyone() -> Vec<(u32, String)> {
+    processes(None).unwrap_or_default().iter().filter_map(|p| Some((p.pid, p.watches()?.to_string()))).collect()
+}
+
+fn left_over_in(rows: Vec<Process>, mark: &str) -> Vec<Process> {
+    let workers: HashSet<u32> = rows.iter().filter(|p| p.is_worker()).map(|p| p.pid).collect();
+    rows.into_iter().filter(|p| p.is_tunnel_child() && p.command.contains(mark) && !workers.contains(&p.group)).collect()
 }
 
 /// HOME value for which [`ensure_dirs_and_templates`] already succeeded in this process.
@@ -647,6 +817,11 @@ pub fn load_items() -> Result<Vec<TunnelItem>, String> {
         Ok(ItemsFileFormat::Wrapped { items }) => Ok(items),
         Err(e) => Err(format!("Failed to parse {}: {}", path.display(), e)),
     }
+}
+
+/// By its id, or else by its name.
+pub fn find_item<'a>(items: &'a [TunnelItem], id_or_name: &str) -> Option<&'a TunnelItem> {
+    items.iter().find(|i| i.item_id() == id_or_name).or_else(|| items.iter().find(|i| i.name == id_or_name))
 }
 
 pub fn active_lock_path() -> PathBuf {
@@ -807,24 +982,6 @@ pub fn save_active(records: &BTreeMap<String, ActiveRecord>) -> Result<(), Strin
     })
 }
 
-/// Status of one tunnel item. `live` is the set of live worker PIDs (from [`live_workers_in`]), computed
-/// once by the caller so rendering a list never spawns a process per row.
-pub fn get_item_status(
-    id_or_name: &str,
-    active: &BTreeMap<String, ActiveRecord>,
-    live: &HashSet<u32>,
-) -> (TunnelStatus, Option<ActiveRecord>) {
-    let rec = active
-        .get(id_or_name)
-        .or_else(|| active.values().find(|r| r.id == id_or_name))
-        .or_else(|| active.values().find(|r| r.name == id_or_name));
-    if let Some(record) = rec {
-        if live.contains(&record.worker_pid) { (record.status, Some(record.clone())) } else { (TunnelStatus::Inactive, None) }
-    } else {
-        (TunnelStatus::Inactive, None)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -951,6 +1108,7 @@ mod tests {
                 connected_at: Some(1728891200),
                 last_error: None,
                 retry_count: 0,
+                ..Default::default()
             },
         );
 
@@ -982,6 +1140,7 @@ mod tests {
                 connected_at: Some(100),
                 last_error: None,
                 retry_count: 0,
+                ..Default::default()
             },
         );
         map.insert(
@@ -997,6 +1156,7 @@ mod tests {
                 connected_at: None,
                 last_error: None,
                 retry_count: 0,
+                ..Default::default()
             },
         );
 
@@ -1068,69 +1228,75 @@ mod tests {
         assert_eq!(item.docker_image(), "gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.25.0");
     }
 
-    #[test]
-    fn test_get_item_status_with_duplicate_name() {
-        let mut active = BTreeMap::new();
-        active.insert(
-            "db_v2_id_prod_01_bastion".to_string(),
-            ActiveRecord {
-                id: "db_v2_id_prod_01_bastion".to_string(),
-                name: "db2 prod main".to_string(),
-                worker_pid: std::process::id(),
-                tunnel_pid: None,
-                is_docker: true,
-                status: TunnelStatus::Connected,
-                updated_at: 1000,
-                connected_at: Some(1000),
-                last_error: None,
-                retry_count: 0,
-            },
-        );
-
-        let live: HashSet<u32> = [std::process::id()].into_iter().collect();
-
-        // Querying the inactive item that has the same name
-        let (status_direct, _) = get_item_status("db_v2_id_prod_01", &active, &live);
-        assert_eq!(status_direct, TunnelStatus::Inactive, "Item db_v2_id_prod_01 must be inactive");
-
-        // Querying the active bastion item
-        let (status_bastion, rec) = get_item_status("db_v2_id_prod_01_bastion", &active, &live);
-        assert_eq!(status_bastion, TunnelStatus::Connected, "Bastion item must be connected");
-        assert_eq!(rec.unwrap().id, "db_v2_id_prod_01_bastion");
-
-        // A record whose worker PID is not live is reported as inactive
-        let (status_dead, rec_dead) = get_item_status("db_v2_id_prod_01_bastion", &active, &HashSet::new());
-        assert_eq!(status_dead, TunnelStatus::Inactive);
-        assert!(rec_dead.is_none());
+    fn record(id: &str, worker_pid: u32, tunnel_pid: Option<u32>) -> ActiveRecord {
+        ActiveRecord { id: id.into(), name: format!("name of {}", id), worker_pid, tunnel_pid, ..Default::default() }
     }
 
     #[test]
-    fn test_live_worker_pids_requires_worker_command_line() {
-        // The test binary is alive but is not an `sq tunnel _watch` worker, so it must not count as one
-        // (this is what protects against killing an unrelated process that reused a stale PID).
+    fn test_only_settings_ask_for_a_restart() {
+        let item: TunnelItem =
+            serde_json::from_str(r#"{"id":"db","type":"ssh-tunnel","name":"db","host":"gate","local-port":5432}"#).unwrap();
+        let with = |change: &dyn Fn(&mut TunnelItem)| {
+            let mut other = item.clone();
+            change(&mut other);
+            item.runs_like(&other)
+        };
+        assert!(with(&|i| i.description = "the main database".into()) && with(&|i| i.name = "main db".into()));
+        assert!(!with(&|i| i.local_port = 5433) && !with(&|i| i.host = Some("gate2".into())) && !with(&|i| i.id = Some("db2".into())));
+        // without a host the name is what ssh connects to
+        let bare = TunnelItem { host: None, ..item.clone() };
+        assert!(!bare.runs_like(&TunnelItem { name: "gate2".into(), ..bare.clone() }));
+        // an id that says the same as the name did
+        assert!(TunnelItem { id: None, ..item.clone() }.runs_like(&item));
+    }
+
+    #[test]
+    fn test_worker_needs_the_command_line_of_its_tunnel() {
+        // this test program is alive but no worker: a stale PID that was given to it must never be signalled
         let me = std::process::id();
-        assert!(!live_worker_pids([me]).contains(&me));
-        assert!(!is_worker_alive(me));
-        assert!(!is_worker_alive(0));
-        assert!(!is_worker_alive(1));
-        assert!(!is_worker_alive(u32::MAX));
-        assert!(!is_tunnel_child_alive(me));
-    }
+        for pid in [me, 0, 1, u32::MAX] {
+            assert!(!is_worker_alive(&record("db", pid, None)));
+        }
+        assert!(!is_left_over(me, me));
 
-    #[cfg(unix)]
-    #[test]
-    fn test_live_worker_pids_accepts_worker_process() {
-        // A process whose command line carries the worker marker is recognised as a live worker.
-        // `; true` keeps sh from exec-ing sleep, so its argv (`sh -c ... sq tunnel _watch fake-id`) stays visible.
+        // `; true` keeps sh from exec-ing sleep, so its argv (`sh -c ... sq tunnel _watch db two`) stays visible
         let mut child =
-            std::process::Command::new("sh").args(["-c", "sleep 5; true", "sq", "tunnel", "_watch", "fake-id"]).spawn().expect("spawn sh");
-        let pid = child.id();
+            std::process::Command::new("sh").args(["-c", "sleep 5; true", "sq", "tunnel", "_watch", "db  two"]).spawn().expect("spawn sh");
         std::thread::sleep(std::time::Duration::from_millis(100));
-        let live = live_worker_pids([pid, std::process::id()]);
+        let alive = |id: &str| is_worker_alive(&record(id, child.id(), None));
+        let found = [alive("db  two"), alive("db"), alive("db two x"), alive("d\u{e4}tenbank")];
+        let everyone = workers_of_everyone();
+        let id = child.id();
         let _ = child.kill();
         let _ = child.wait();
-        assert!(live.contains(&pid), "process with worker command line must be live");
-        assert!(!live.contains(&std::process::id()));
+        // letters that are not ASCII look different in the `ps` of every system: there the PID has to do
+        assert_eq!(found, [true, false, false, true]);
+        assert!(everyone.contains(&(id, "db two".to_string())), "{:?}", everyone);
+    }
+
+    #[test]
+    fn test_pid_that_belongs_to_another_tunnel_now() {
+        // before the reboot: x had worker 1001 with ssh 1003, y had 1002 with 1004. Now it is the other way round
+        let rows = parse_ps(
+            " 1001  1001 Ss   /usr/local/bin/sq tunnel _watch y\n 1002  1002 Ss   /usr/local/bin/sq tunnel _watch x\n \
+             1003  1001 S    ssh -F c -N -L 127.0.0.1:5002:db:5432 -- y\n 1004  1002 S    ssh -F c -N -L 127.0.0.1:5001:db:5432 -- x\n",
+        );
+        let (x, y) = (record("x", 1001, Some(1003)), record("y", 1002, Some(1004)));
+        let active: BTreeMap<String, ActiveRecord> = [("x".to_string(), x.clone()), ("y".to_string(), y.clone())].into();
+        let running = Running::find(&active, &rows);
+        assert_eq!(running, Running::default(), "nothing of these records runs, and the ssh of the other tunnel is not left over");
+        assert!(!running.has(&x) && !running.has(&y));
+        // the new records
+        let (x, y) = (record("x", 1002, Some(1004)), record("y", 1001, Some(1003)));
+        let active: BTreeMap<String, ActiveRecord> = [("x".to_string(), x.clone()), ("y".to_string(), y.clone())].into();
+        let running = Running::find(&active, &rows);
+        assert!(running.has_worker(&x) && running.has_worker(&y) && running.left_over.is_empty());
+        // the worker of y was killed, its ssh goes on
+        let running = Running::find(&active, &rows[1..]);
+        assert!(running.has_worker(&x) && !running.has_worker(&y) && running.has(&y));
+        // started by hand with the name, and a zombie
+        let named = parse_ps("7 7 S sq tunnel _watch name of x\n8 8 Z sq tunnel _watch x\n");
+        assert!(named[0].is_worker_of(&record("x", 7, None)) && !named[1].is_worker());
     }
 
     #[test]

@@ -11,12 +11,15 @@
 //! the ones picked in a checklist (or named on the command line):
 //!
 //! - fzf and stern: the latest GitHub release for this OS / CPU; kubectl: the stable release from dl.k8s.io. The file
-//!   is downloaded with curl, checked against the SHA-256 the project publishes, and put in /usr/local/bin (`--dir`),
-//!   with sudo when that isn't writable. Skipped when the installed one is already the latest.
+//!   is downloaded with curl into a private temporary folder, checked against the SHA-256 the project publishes, and put
+//!   in /usr/local/bin (`--dir`), with sudo when that isn't writable. Skipped when the installed one is already the
+//!   latest.
 //! - watch, expect, tmux, docker, ssh: the package manager (apt-get on Debian / Ubuntu, Homebrew on macOS), only when
 //!   missing: upgrading them stays the package manager's job.
 
 use super::update::{self, Asset};
+use crate::temp::TempDir;
+use crate::util::fail;
 use crate::{color, util};
 use std::cmp::Ordering;
 use std::env;
@@ -450,20 +453,6 @@ fn find_asset<'a>(assets: &'a [Asset], os: &str, arch: &str) -> Option<&'a Asset
     assets.iter().find(|a| a.name.strip_suffix(&suffix).is_some_and(|p| p.ends_with('-') || p.ends_with('_')))
 }
 
-/// The SHA-256 of `name` in a `checksums.txt` (`<sha256>  <file>` lines).
-fn parse_checksums(text: &str, name: &str) -> Option<String> {
-    text.lines().find_map(|l| {
-        let mut words = l.split_whitespace();
-        let hash = words.next()?;
-        let file = words.next()?.trim_start_matches('*');
-        (file == name && is_sha256(hash)).then(|| hash.to_ascii_lowercase())
-    })
-}
-
-fn is_sha256(s: &str) -> bool {
-    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
-}
-
 /// `v1.37.4` from dl.k8s.io's stable.txt.
 fn is_k8s_tag(tag: &str) -> bool {
     tag.starts_with('v')
@@ -499,16 +488,8 @@ fn removal_hint(path: &Path, bin: &str) -> Option<String> {
 
 // ---------- --install ----------
 
-struct TempDir(PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn fetch_text(url: &str) -> Result<String, String> {
-    let (is_err, out) = util::exec(&format!("curl -fsSL --max-time 30 {}", util::shell_single_quote(url)), false, false);
+    let (is_err, out) = util::exec(&format!("curl -fsSL --proto '=https' --max-time 30 {}", util::shell_single_quote(url)), false, false);
     if is_err { Err(format!("cannot read {}: {}", url, out.trim())) } else { Ok(out) }
 }
 
@@ -555,7 +536,7 @@ fn install_download(ctx: &Ctx, s: &Status, tmp: &Path) -> Result<(), String> {
                         .iter()
                         .find(|a| a.name == "checksums.txt" || a.name.ends_with("_checksums.txt"))
                         .ok_or_else(|| format!("{} {} publishes no SHA-256 for {}: not installed", repo, release.tag, asset.name))?;
-                    parse_checksums(&fetch_text(&list.url)?, &asset.name)
+                    update::parse_checksums(&fetch_text(&list.url)?, &asset.name)
                         .ok_or_else(|| format!("{} has no SHA-256 for {}: not installed", list.name, asset.name))?
                 }
             };
@@ -572,7 +553,7 @@ fn install_download(ctx: &Ctx, s: &Status, tmp: &Path) -> Result<(), String> {
         }
         Source::Package { .. } => return Err(format!("{} comes from the package manager", dep.key)),
     };
-    if !is_sha256(&sha256) {
+    if !update::is_sha256(&sha256) {
         return Err(format!("no usable SHA-256 published for {}: not installed", url));
     }
 
@@ -590,11 +571,7 @@ fn install_download(ctx: &Ctx, s: &Status, tmp: &Path) -> Result<(), String> {
     let work = tmp.join(dep.key);
     std::fs::create_dir_all(&work).map_err(|e| format!("cannot create {}: {}", work.display(), e))?;
     let file = work.join(file_name);
-    let q = |p: &Path| util::shell_single_quote(&p.to_string_lossy());
-    let (is_err, out) = util::exec(&format!("curl -fsSL --max-time 300 -o {} {}", q(&file), util::shell_single_quote(&url)), false, false);
-    if is_err {
-        return Err(format!("download failed: {}", out.trim()));
-    }
+    update::download(&url, &file)?;
     let bytes = std::fs::read(&file).map_err(|e| format!("cannot read the download: {}", e))?;
     let got = update::sha256_hex(&bytes);
     if got != sha256 {
@@ -605,6 +582,7 @@ fn install_download(ctx: &Ctx, s: &Status, tmp: &Path) -> Result<(), String> {
     let bin = if archive {
         let out_dir = work.join("x");
         std::fs::create_dir_all(&out_dir).map_err(|e| format!("cannot create {}: {}", out_dir.display(), e))?;
+        let q = |p: &Path| util::shell_single_quote(&p.to_string_lossy());
         let (is_err, out) = util::exec(&format!("tar -xzf {} -C {}", q(&file), q(&out_dir)), false, false);
         if is_err {
             return Err(format!("cannot unpack {}: {}", file_name, out.trim()));
@@ -616,7 +594,11 @@ fn install_download(ctx: &Ctx, s: &Status, tmp: &Path) -> Result<(), String> {
 
     ensure_dir(ctx, &ctx.dir)?;
     let target = ctx.dir.join(dep.bin);
-    update::place_binary(&bin, &target)?;
+    // tried out before it replaces anything: a tool that works is never swapped for one that doesn't
+    update::place_binary(&bin, &target, &|new| {
+        let error = || format!("the downloaded {} does not run on this machine (it shows no version): not installed", dep.bin);
+        read_version(dep, new).map(|_| ()).ok_or_else(error)
+    })?;
     let version = read_version(dep, &target).ok_or_else(|| format!("{} was installed but does not run", target.display()))?;
     println!("  {} {} {} → {}", color::green("✓"), dep.key, version, tilde(&target));
     report_path(dep, &target, &s.paths);
@@ -702,13 +684,13 @@ fn install(ctx: &Ctx, picked: &[Status]) -> bool {
 
     if !binaries.is_empty() {
         let curl = !which_all("curl").is_empty();
-        let tmp = TempDir(env::temp_dir().join(format!("sq-prereq-{}", std::process::id())));
+        let tmp = TempDir::new();
         for s in &binaries {
             println!("{} {}", color::bold_green(s.dep.key), color::gray(&source_label(ctx, s.dep)));
-            let result = if curl {
-                install_download(ctx, s, &tmp.0)
-            } else {
-                Err("curl is required to download it (Debian / Ubuntu: sudo apt-get install -y curl)".to_string())
+            let result = match &tmp {
+                Ok(tmp) if curl => install_download(ctx, s, tmp.path()),
+                Ok(_) => Err("curl is required to download it (Debian / Ubuntu: sudo apt-get install -y curl)".to_string()),
+                Err(e) => Err(e.clone()),
             };
             match result {
                 Ok(()) => ok += 1,
@@ -962,11 +944,6 @@ fn parse_args(args: &[String]) -> Result<Mode, String> {
     }
 }
 
-fn fail(msg: &str) -> ! {
-    eprintln!("{} {}", color::bold_red("error:"), msg);
-    std::process::exit(1);
-}
-
 fn is_tty() -> bool {
     // SAFETY: isatty() only inspects the descriptors.
     unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 }
@@ -1058,8 +1035,9 @@ usage: sq prereq [--check]
 {list}
 
 fzf and stern come from their latest GitHub release and kubectl from dl.k8s.io, each checked
-against its published SHA-256; one that's already the latest is skipped. The others come from
-apt-get (Debian / Ubuntu) or Homebrew (macOS), only when missing.
+against its published SHA-256 and tried out before it replaces an older one; one that's already
+the latest is skipped. The others come from apt-get (Debian / Ubuntu) or Homebrew (macOS), only
+when missing.
 
 checklist: ↑↓ move · space select · a all missing · enter install · esc cancel
 "#,
@@ -1215,13 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn test_checksums_and_tags() {
-        let h = "a".repeat(64);
-        let text = format!("{}  stern_1.35.0_linux_amd64.tar.gz\n{} *other.tar.gz\nbad line\n", h, "B".repeat(64));
-        assert_eq!(parse_checksums(&text, "stern_1.35.0_linux_amd64.tar.gz"), Some(h.clone()));
-        assert_eq!(parse_checksums(&text, "other.tar.gz"), Some("b".repeat(64)));
-        assert_eq!(parse_checksums(&text, "missing.tar.gz"), None);
-        assert!(is_sha256(&h) && !is_sha256("abc") && !is_sha256(&"g".repeat(64)));
+    fn test_is_k8s_tag() {
         assert!(is_k8s_tag("v1.37.4"));
         assert!(!is_k8s_tag("1.37.4") && !is_k8s_tag("v1.37.4/../x") && !is_k8s_tag("<html>"));
     }

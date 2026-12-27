@@ -7,7 +7,7 @@
  * All Rights Reserved.
  */
 
-use super::config::{ActiveRecord, TunnelItem, TunnelStatus, current_timestamp, format_duration, get_item_status, load_items};
+use super::config::{ActiveRecord, Running, TunnelItem, TunnelStatus, current_timestamp, format_duration, load_items};
 use super::manager;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
@@ -23,7 +23,7 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Clear, Paragraph, Row, Table, TableState},
 };
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     io::{self, Stdout},
     time::Duration,
 };
@@ -34,17 +34,54 @@ enum ModalAction {
     Cancel,
 }
 
+/// What the question in the middle of the screen is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Job {
+    /// Start one that is inactive, stop any other one.
+    Toggle {
+        item_id: String,
+        name: String,
+        status: TunnelStatus,
+    },
+    /// With the number of tunnels that run.
+    StopAll(usize),
+    RestartAll(usize),
+}
+
+impl Job {
+    /// Its name, and what it says while it runs: stopping a container takes a moment.
+    fn words(&self) -> (String, String) {
+        match self {
+            Job::Toggle { name, status: TunnelStatus::Inactive, .. } => ("Start Tunnel".into(), format!("Starting tunnel '{}'...", name)),
+            Job::Toggle { name, .. } => ("Stop Tunnel".into(), format!("Stopping tunnel '{}'...", name)),
+            Job::StopAll(n) => (format!("Stop {}", tunnels(*n)), format!("Stopping {}...", tunnels(*n))),
+            Job::RestartAll(n) => (format!("Restart {}", tunnels(*n)), format!("Restarting {}...", tunnels(*n))),
+        }
+    }
+
+    fn color(&self) -> Color {
+        match self {
+            Job::Toggle { status: TunnelStatus::Inactive, .. } => Color::Green,
+            Job::RestartAll(_) => Color::Yellow,
+            _ => Color::Red,
+        }
+    }
+}
+
+fn tunnels(n: usize) -> String {
+    format!("{} tunnel{}", n, if n == 1 { "" } else { "s" })
+}
+
 struct ModalState {
-    item_id: String,
-    status: TunnelStatus,
+    job: Job,
     selected: ModalAction,
 }
 
 pub struct App {
     items: Vec<TunnelItem>,
     active_records: BTreeMap<String, ActiveRecord>,
-    /// Live worker PIDs, refreshed once per tick so drawing a frame never spawns processes.
-    live_workers: HashSet<u32>,
+    /// What really runs, refreshed once per tick so drawing a frame never spawns processes.
+    running: Running,
     table_state: TableState,
     modal: Option<ModalState>,
     status_message: Option<(String, Color)>,
@@ -55,11 +92,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(is_min: bool) -> Self {
-        let mut app = Self {
+    /// Without any tunnel, and without a look at this user's files.
+    fn empty(is_min: bool) -> Self {
+        Self {
             items: Vec::new(),
             active_records: BTreeMap::new(),
-            live_workers: HashSet::new(),
+            running: Running::default(),
             table_state: TableState::default(),
             modal: None,
             status_message: None,
@@ -67,7 +105,11 @@ impl App {
             search_query: String::new(),
             search_active: false,
             is_min,
-        };
+        }
+    }
+
+    pub fn new(is_min: bool) -> Self {
+        let mut app = Self::empty(is_min);
         app.reload_items();
         app.refresh_active();
         if !app.items.is_empty() {
@@ -111,9 +153,7 @@ impl App {
     }
 
     pub fn refresh_active(&mut self) {
-        let (records, live) = manager::sync_active_records();
-        self.active_records = records;
-        self.live_workers = live;
+        (self.active_records, self.running) = manager::sync_active_records();
     }
 
     pub fn next_item(&mut self) {
@@ -160,8 +200,17 @@ impl App {
             && let Some(&item_idx) = indices.get(selected)
             && let Some(item) = self.items.get(item_idx)
         {
-            let (status, _) = get_item_status(item.item_id(), &self.active_records, &self.live_workers);
-            self.modal = Some(ModalState { item_id: item.item_id().to_string(), status, selected: ModalAction::Execute });
+            let (status, _) = manager::status_of(item, &self.items, &self.active_records, &self.running);
+            let job = Job::Toggle { item_id: item.item_id().to_string(), name: item.name.clone(), status };
+            self.modal = Some(ModalState { job, selected: ModalAction::Execute });
+        }
+    }
+
+    /// Ask before every running tunnel is stopped or restarted; Enter alone does nothing here.
+    fn ask_about_all(&mut self, job: fn(usize) -> Job) {
+        match self.active_records.len() {
+            0 => self.status_message = Some(("No tunnel is running".to_string(), Color::DarkGray)),
+            n => self.modal = Some(ModalState { job: job(n), selected: ModalAction::Cancel }),
         }
     }
 
@@ -169,34 +218,28 @@ impl App {
         self.modal = None;
     }
 
-    pub fn confirm_modal_action(&mut self) {
-        if let Some(modal) = self.modal.take()
-            && modal.selected == ModalAction::Execute
-            && let Some(item) = self.items.iter().find(|i| i.item_id() == modal.item_id)
-        {
-            if modal.status == TunnelStatus::Inactive {
-                // Start tunnel
-                match manager::start_tunnel(item) {
-                    Ok(_) => {
-                        self.status_message = Some((format!("Starting tunnel '{}'...", item.name), Color::Green));
-                    }
-                    Err(e) => {
-                        self.status_message = Some((format!("Failed to start: {}", e), Color::Red));
-                    }
-                }
-            } else {
-                // Stop tunnel
-                match manager::stop_tunnel(item.item_id()) {
-                    Ok(_) => {
-                        self.status_message = Some((format!("Stopped tunnel '{}'", item.name), Color::Yellow));
-                    }
-                    Err(e) => {
-                        self.status_message = Some((format!("Failed to stop: {}", e), Color::Red));
-                    }
-                }
+    /// Close the question; returns what to do when the answer was yes.
+    fn answered(&mut self) -> Option<Job> {
+        self.modal.take().filter(|m| m.selected == ModalAction::Execute).map(|m| m.job)
+    }
+
+    fn perform(&mut self, job: Job) {
+        let done = match &job {
+            Job::Toggle { item_id, name, status: TunnelStatus::Inactive } => match self.items.iter().find(|i| i.item_id() == item_id) {
+                Some(item) => manager::start_tunnel(item).map(|_| (format!("Starting tunnel '{}'...", name), Color::Green)),
+                None => Err(format!("'{}' is not in items.json any more", name)),
+            },
+            Job::Toggle { item_id, name, .. } => {
+                manager::stop_tunnel(item_id).map(|_| (format!("Stopped tunnel '{}'", name), Color::Yellow))
             }
-            self.refresh_active();
-        }
+            Job::StopAll(_) => manager::stop_all_tunnels().map(|n| (format!("Stopped {}", tunnels(n)), Color::Yellow)),
+            Job::RestartAll(_) => manager::restart_all_tunnels().map(|(n, left)| {
+                let rest = if left.is_empty() { String::new() } else { format!("; not in items.json, left alone: {}", left.join(", ")) };
+                (format!("Restarted {}{}", tunnels(n), rest), Color::Green)
+            }),
+        };
+        self.status_message = Some(done.unwrap_or_else(|e| (format!("{} failed: {}", job.words().0, e), Color::Red)));
+        self.refresh_active();
     }
 }
 
@@ -239,7 +282,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, is_min: bool) -> R
             if app.modal.is_some() {
                 // Modal navigation
                 match key.code {
-                    KeyCode::Esc => {
+                    KeyCode::Esc | KeyCode::Char('n') => {
                         app.close_modal();
                     }
                     KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
@@ -247,8 +290,17 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, is_min: bool) -> R
                             m.selected = if m.selected == ModalAction::Execute { ModalAction::Cancel } else { ModalAction::Execute };
                         }
                     }
-                    KeyCode::Enter => {
-                        app.confirm_modal_action();
+                    KeyCode::Enter | KeyCode::Char('y') => {
+                        if key.code == KeyCode::Char('y')
+                            && let Some(ref mut m) = app.modal
+                        {
+                            m.selected = ModalAction::Execute;
+                        }
+                        if let Some(job) = app.answered() {
+                            app.status_message = Some((job.words().1, job.color()));
+                            terminal.draw(|f| ui(f, &mut app)).map_err(|e| format!("Failed to draw UI: {}", e))?;
+                            app.perform(job);
+                        }
                     }
                     _ => {}
                 }
@@ -329,34 +381,8 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<Stdout>>, is_min: bool) -> R
                             app.table_state.select(Some(count - 1));
                         }
                     }
-                    KeyCode::Char('o') => {
-                        match manager::stop_all_tunnels() {
-                            Ok(0) => {
-                                app.status_message = Some(("No active tunnels to stop".to_string(), Color::DarkGray));
-                            }
-                            Ok(count) => {
-                                app.status_message = Some((format!("Stopped {} active tunnel(s)", count), Color::Yellow));
-                            }
-                            Err(e) => {
-                                app.status_message = Some((format!("Failed to stop all tunnels: {}", e), Color::Red));
-                            }
-                        }
-                        app.refresh_active();
-                    }
-                    KeyCode::Char('p') => {
-                        match manager::restart_all_tunnels() {
-                            Ok(0) => {
-                                app.status_message = Some(("No active tunnels to restart".to_string(), Color::DarkGray));
-                            }
-                            Ok(count) => {
-                                app.status_message = Some((format!("Restarting {} tunnel(s)...", count), Color::Green));
-                            }
-                            Err(e) => {
-                                app.status_message = Some((format!("Failed to restart tunnels: {}", e), Color::Red));
-                            }
-                        }
-                        app.refresh_active();
-                    }
+                    KeyCode::Char('o') => app.ask_about_all(Job::StopAll),
+                    KeyCode::Char('p') => app.ask_about_all(Job::RestartAll),
                     KeyCode::Char('r') => {
                         app.reload_items();
                         app.refresh_active();
@@ -505,14 +531,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
 
         let max_name_len = filtered_indices.iter().map(|&i| app.items[i].name.len()).max().unwrap_or(4).max(4);
         let max_type_len = filtered_indices.iter().map(|&i| app.items[i].tunnel_type.len()).max().unwrap_or(4).max(4);
-        let max_local_len = filtered_indices
-            .iter()
-            .map(|&i| {
-                let item = &app.items[i];
-                format!("{}:{}", item.local_bind, item.local_port).len()
-            })
-            .max()
-            .unwrap_or(0);
+        let max_local_len = filtered_indices.iter().map(|&i| app.items[i].local_address().len()).max().unwrap_or(0);
         let max_forward_len = if app.is_min {
             max_local_len.max(10)
         } else {
@@ -520,34 +539,20 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 .iter()
                 .map(|&i| {
                     let item = &app.items[i];
-                    let local_str = format!("{}:{}", item.local_bind, item.local_port);
-                    let remote_target = if item.is_cloud_sql_proxy() {
-                        format!(":{}", item.remote_port())
-                    } else {
-                        format!("{}:{}", item.remote_bind, item.remote_port())
-                    };
-                    format!("{:<max_local_len$} -> {}", local_str, remote_target).len()
+                    format!("{:<max_local_len$} -> {}", item.local_address(), item.remote_address()).len()
                 })
                 .max()
                 .unwrap_or(10)
                 .max(10)
         };
-        let max_target_len = filtered_indices
-            .iter()
-            .map(|&i| {
-                let item = &app.items[i];
-                item.host.as_deref().or(item.instance.as_deref()).unwrap_or("-").len()
-            })
-            .max()
-            .unwrap_or(6)
-            .max(6);
+        let max_target_len = filtered_indices.iter().map(|&i| app.items[i].target().len()).max().unwrap_or(6).max(6);
 
         let now = current_timestamp();
         let max_duration_len = filtered_indices
             .iter()
             .map(|&i| {
                 let item = &app.items[i];
-                let (status, maybe_record) = get_item_status(item.item_id(), &app.active_records, &app.live_workers);
+                let (status, maybe_record) = manager::status_of(item, &app.items, &app.active_records, &app.running);
                 if status == TunnelStatus::Connected {
                     format_duration(maybe_record.as_ref().and_then(|r| r.connected_at), now).len()
                 } else {
@@ -562,7 +567,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             .iter()
             .map(|&i| {
                 let item = &app.items[i];
-                let (status, maybe_record) = get_item_status(item.item_id(), &app.active_records, &app.live_workers);
+                let (status, maybe_record) = manager::status_of(item, &app.items, &app.active_records, &app.running);
 
                 // Bullet color based on status:
                 // inactive = gray, connecting = yellow, disconnected = red, connected = green
@@ -582,7 +587,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                     if duration_str == "-" { Style::default().fg(Color::DarkGray) } else { Style::default().fg(Color::White) };
 
                 if app.is_min {
-                    let forward_str = format!("{}:{}", item.local_bind, item.local_port);
+                    let forward_str = item.local_address();
                     Row::new(vec![
                         Span::styled(bullet_char, Style::default().fg(bullet_color)),
                         Span::styled(item.name.clone(), Style::default()),
@@ -598,28 +603,14 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                         Span::styled(item.tunnel_type.clone(), Style::default().fg(Color::Cyan))
                     };
 
-                    let local_str = format!("{}:{}", item.local_bind, item.local_port);
-                    let remote_target = if item.is_cloud_sql_proxy() {
-                        format!(":{}", item.remote_port())
-                    } else {
-                        format!("{}:{}", item.remote_bind, item.remote_port())
-                    };
-                    let forward_str = format!("{:<max_local_len$} -> {}", local_str, remote_target);
-
-                    let target_str = if let Some(ref h) = item.host {
-                        h.clone()
-                    } else if let Some(ref inst) = item.instance {
-                        inst.clone()
-                    } else {
-                        "-".to_string()
-                    };
+                    let forward_str = format!("{:<max_local_len$} -> {}", item.local_address(), item.remote_address());
 
                     Row::new(vec![
                         Span::styled(bullet_char, Style::default().fg(bullet_color)),
                         Span::styled(item.name.clone(), Style::default()),
                         type_span,
                         Span::styled(forward_str, Style::default().fg(Color::White)),
-                        Span::styled(target_str, Style::default().fg(Color::DarkGray)),
+                        Span::styled(item.target().to_string(), Style::default().fg(Color::DarkGray)),
                         Span::styled(duration_str, duration_style),
                         Span::styled(item.description.clone(), Style::default().fg(Color::Gray)),
                     ])
@@ -674,7 +665,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
     let selected_item = selected_index.and_then(|sel| filtered_indices.get(sel)).and_then(|&idx| app.items.get(idx));
 
     let detail_lines = if let Some(item) = selected_item {
-        let (status, record) = get_item_status(item.item_id(), &app.active_records, &app.live_workers);
+        let (status, record) = manager::status_of(item, &app.items, &app.active_records, &app.running);
 
         let (status_text, status_color) = match status {
             TunnelStatus::Inactive => ("Inactive", Color::Rgb(128, 128, 128)),
@@ -706,6 +697,9 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             if rec.retry_count > 0 {
                 line1.push(Span::styled(format!(" [retries: {}]", rec.retry_count), Style::default().fg(Color::Yellow)));
             }
+            if rec.item.as_deref().is_some_and(|started_with| !started_with.runs_like(item)) {
+                line1.push(Span::styled(" [items.json changed: restart it]", Style::default().fg(Color::Yellow)));
+            }
             if let Some(err) = rec.last_error {
                 lines.push(Line::from(line1));
                 lines.push(Line::from(vec![
@@ -719,18 +713,14 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
             lines.push(Line::from(line1));
         }
 
-        let binding_str = if item.is_cloud_sql_proxy() {
-            format!("{}:{} -> :{}", item.local_bind, item.local_port, item.remote_port())
-        } else {
-            format!("{}:{} -> {}:{}", item.local_bind, item.local_port, item.remote_bind, item.remote_port())
-        };
+        let binding_str = format!("{} -> {}", item.local_address(), item.remote_address());
 
         let mut line2 = vec![
             Span::styled("Binding: ", Style::default().fg(Color::DarkGray)),
             Span::styled(binding_str, Style::default().fg(Color::White)),
             Span::raw(" | "),
             Span::styled("Target: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(item.host.as_deref().or(item.instance.as_deref()).unwrap_or("-"), Style::default().fg(Color::White)),
+            Span::styled(item.target(), Style::default().fg(Color::White)),
         ];
         if status == TunnelStatus::Connected {
             let dur = format_duration(connected_at, current_timestamp());
@@ -805,28 +795,31 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
     f.render_widget(bottom_para, bottom_chunk);
 
     // 5. Action Modal
-    if let Some(ref modal) = app.modal
-        && let Some(item) = app.items.iter().find(|i| i.item_id() == modal.item_id)
-    {
-        let modal_area = centered_rect(54, 9, size);
+    if let Some(ref modal) = app.modal {
+        let modal_area = centered_rect(60, 9, size);
         f.render_widget(Clear, modal_area);
 
-        let is_inactive = modal.status == TunnelStatus::Inactive;
-        let action_label = if is_inactive { "Start Tunnel" } else { "Stop Tunnel" };
-        let action_color = if is_inactive { Color::Green } else { Color::Red };
+        let action_label = modal.job.words().0;
+        let action_color = modal.job.color();
+        let (title, about) = match &modal.job {
+            Job::Toggle { name, status, .. } => {
+                let status_badge = match status {
+                    TunnelStatus::Inactive => Span::styled("Inactive", Style::default().fg(Color::Rgb(128, 128, 128))),
+                    TunnelStatus::Connecting => Span::styled("Connecting", Style::default().fg(Color::Yellow)),
+                    TunnelStatus::Connected => Span::styled("Connected", Style::default().fg(Color::Green)),
+                    TunnelStatus::Disconnected => Span::styled("Disconnected", Style::default().fg(Color::Red)),
+                };
+                (format!(" Action: {} ", name), Line::from(vec![Span::raw("Current Status: "), status_badge]))
+            }
+            Job::StopAll(_) => (" Stop all tunnels ".to_string(), Line::from("Every running tunnel, also one the filter hides")),
+            Job::RestartAll(_) => (" Restart all tunnels ".to_string(), Line::from("Connections through them are cut")),
+        };
 
         let modal_block = Block::default()
-            .title(format!(" Action: {} ", item.name))
+            .title(title)
             .borders(Borders::ALL)
             .border_type(BorderType::Double)
             .border_style(Style::default().fg(action_color));
-
-        let status_badge = match modal.status {
-            TunnelStatus::Inactive => Span::styled("Inactive", Style::default().fg(Color::Rgb(128, 128, 128))),
-            TunnelStatus::Connecting => Span::styled("Connecting", Style::default().fg(Color::Yellow)),
-            TunnelStatus::Connected => Span::styled("Connected", Style::default().fg(Color::Green)),
-            TunnelStatus::Disconnected => Span::styled("Disconnected", Style::default().fg(Color::Red)),
-        };
 
         let btn_action_style = if modal.selected == ModalAction::Execute {
             Style::default().bg(action_color).fg(Color::Black).add_modifier(Modifier::BOLD)
@@ -841,7 +834,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
         };
 
         let modal_content = vec![
-            Line::from(vec![Span::raw("Current Status: "), status_badge]),
+            about,
             Line::from(""),
             Line::from(vec![
                 Span::raw("    "),
@@ -850,7 +843,7 @@ fn ui(f: &mut ratatui::Frame, app: &mut App) {
                 Span::styled(" [ Cancel ] ", btn_cancel_style),
             ]),
             Line::from(""),
-            Line::from(Span::styled("[Enter] Confirm   [←/→/Tab] Select   [Esc] Cancel", Style::default().fg(Color::DarkGray))),
+            Line::from(Span::styled("[Enter] Confirm  [←/→] Select  [y] Yes  [n/Esc] No", Style::default().fg(Color::DarkGray))),
         ];
 
         let modal_para = Paragraph::new(modal_content).block(modal_block).alignment(Alignment::Center);
@@ -881,7 +874,7 @@ mod tests {
     fn test_ui_renders_correctly() {
         let backend = TestBackend::new(120, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = App::new(false);
+        let mut app = App::empty(false);
 
         terminal.draw(|f| ui(f, &mut app)).unwrap();
         let buffer = terminal.backend().buffer();
@@ -908,8 +901,12 @@ mod tests {
     fn test_modal_rendering() {
         let backend = TestBackend::new(120, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = App::new(false);
+        let mut app = App::empty(false);
 
+        app.open_modal();
+        assert!(app.modal.is_none(), "no tunnel, no question");
+        app.items = vec![TunnelItem { name: "db".to_string(), tunnel_type: "ssh".to_string(), local_port: 5432, ..Default::default() }];
+        app.clamp_selection();
         app.open_modal();
         assert!(app.modal.is_some());
 
@@ -921,13 +918,54 @@ mod tests {
         assert!(rendered.contains("Cancel"));
     }
 
+    fn screen(app: &mut App, width: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+        terminal.draw(|f| ui(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let line = |y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        (0..buffer.area.height).map(line).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn test_stop_all_and_restart_all_ask_first() {
+        let mut app = App::empty(false);
+        app.active_records.clear();
+        app.ask_about_all(Job::StopAll);
+        assert!(app.modal.is_none(), "nothing runs: there is nothing to ask");
+        assert_eq!(app.status_message.as_ref().map(|(m, _)| m.as_str()), Some("No tunnel is running"));
+
+        for id in ["a", "b"] {
+            app.active_records.insert(id.to_string(), ActiveRecord { id: id.to_string(), ..Default::default() });
+        }
+        for (job, title, button) in [
+            (Job::StopAll as fn(usize) -> Job, "Stop all tunnels", "[ Stop 2 tunnels ]"),
+            (Job::RestartAll, "Restart all tunnels", "[ Restart 2 tunnels ]"),
+        ] {
+            app.ask_about_all(job);
+            for width in [120, 60] {
+                let text = screen(&mut app, width);
+                assert!(text.contains(title) && text.contains(button) && text.contains("[ Cancel ]"), "{}", text);
+                assert!(text.contains("[n/Esc] No"), "{}", text);
+            }
+            // Enter right after the key: nothing happens
+            assert_eq!(app.answered(), None);
+            assert!(app.modal.is_none());
+            app.ask_about_all(job);
+            app.modal.as_mut().unwrap().selected = ModalAction::Execute;
+            assert_eq!(app.answered(), Some(job(2)));
+        }
+    }
+
     #[test]
     fn test_search_mode_and_filtering() {
         let backend = TestBackend::new(120, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = App::new(false);
+        let mut app = App::empty(false);
 
         // Enable search mode
+        app.items = vec![TunnelItem { name: "db".to_string(), tunnel_type: "ssh".to_string(), local_port: 5432, ..Default::default() }];
+        app.clamp_selection();
+        assert_eq!(app.table_state.selected(), Some(0));
         app.search_active = true;
         app.search_query.push_str("nonexistent_item_xyz");
         app.clamp_selection();
@@ -955,7 +993,7 @@ mod tests {
         for width in [112, 95, 80] {
             let backend = TestBackend::new(width, 30);
             let mut terminal = Terminal::new(backend).unwrap();
-            let mut app = App::new(false);
+            let mut app = App::empty(false);
 
             app.items = vec![crate::cli::tunnel::config::TunnelItem {
                 id: Some("1".to_string()),
@@ -974,6 +1012,7 @@ mod tests {
                 ssh_key: None,
                 service_account_key: None,
                 image: None,
+                ..Default::default()
             }];
 
             terminal.draw(|f| ui(f, &mut app)).unwrap();
@@ -1003,7 +1042,7 @@ mod tests {
         for width in [60, 50, 45] {
             let backend = TestBackend::new(width, 25);
             let mut terminal = Terminal::new(backend).unwrap();
-            let mut app = App::new(true);
+            let mut app = App::empty(true);
 
             app.items = vec![crate::cli::tunnel::config::TunnelItem {
                 id: Some("1".to_string()),
@@ -1022,6 +1061,7 @@ mod tests {
                 ssh_key: None,
                 service_account_key: None,
                 image: None,
+                ..Default::default()
             }];
 
             terminal.draw(|f| ui(f, &mut app)).unwrap();
@@ -1062,7 +1102,7 @@ mod tests {
         for width in [150, 180, 220] {
             let backend = TestBackend::new(width, 30);
             let mut terminal = Terminal::new(backend).unwrap();
-            let mut app = App::new(false);
+            let mut app = App::empty(false);
 
             app.items = vec![crate::cli::tunnel::config::TunnelItem {
                 id: Some("1".to_string()),
@@ -1081,6 +1121,7 @@ mod tests {
                 ssh_key: None,
                 service_account_key: None,
                 image: None,
+                ..Default::default()
             }];
 
             terminal.draw(|f| ui(f, &mut app)).unwrap();
@@ -1109,7 +1150,7 @@ mod tests {
     fn test_duration_to_description_two_spaces() {
         let backend = TestBackend::new(160, 30);
         let mut terminal = Terminal::new(backend).unwrap();
-        let mut app = App::new(false);
+        let mut app = App::empty(false);
 
         let item = crate::cli::tunnel::config::TunnelItem {
             id: Some("1".to_string()),
@@ -1128,6 +1169,7 @@ mod tests {
             ssh_key: None,
             service_account_key: None,
             image: None,
+            ..Default::default()
         };
         let now = current_timestamp();
         app.active_records.insert(
@@ -1143,9 +1185,10 @@ mod tests {
                 last_error: None,
                 retry_count: 0,
                 is_docker: false,
+                ..Default::default()
             },
         );
-        app.live_workers.insert(std::process::id());
+        app.running = Running::with(&app.active_records.values().collect::<Vec<_>>());
         app.items = vec![item];
 
         terminal.draw(|f| ui(f, &mut app)).unwrap();

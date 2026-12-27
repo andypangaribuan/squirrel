@@ -29,6 +29,12 @@ struct TmuxSession {
 }
 
 pub fn run(args: &[String]) {
+    if may_be_a_session(args)
+        && let Ok(sessions) = list_sessions("tmux")
+        && sessions.iter().any(|s| s.name == args[0][1..])
+    {
+        return exec_tmux(&["kill-session".to_string(), "-t".to_string(), format!("={}", &args[0][1..])]);
+    }
     match resolve_tmux_action(args) {
         TmuxAction::Help => print_help(),
         TmuxAction::Shortcuts => print_shortcuts(),
@@ -48,6 +54,12 @@ pub fn run(args: &[String]) {
 
 fn is_inside_tmux() -> bool {
     std::env::var("TMUX").is_ok_and(|v| !v.is_empty())
+}
+
+/// `-frontend` is `-<session>`, and for tmux also the option `-f` with the file `rontend`, which would open a new session.
+/// Whether it is a session only the list of sessions can tell.
+fn may_be_a_session(args: &[String]) -> bool {
+    matches!(args, [only] if only.len() > 2 && ["-L", "-S", "-f", "-T"].iter().any(|flag| only.starts_with(flag)))
 }
 
 fn is_known_tmux_flag(arg: &str) -> bool {
@@ -243,35 +255,43 @@ fn format_sessions_for_fzf(sessions: &[TmuxSession]) -> String {
     out
 }
 
-fn run_interactive_ls(control_mode: bool) {
-    let output = match Command::new("tmux")
-        .args(["list-sessions", "-F", "#{session_id}\t#{session_windows}\t#{session_attached}\t#{session_name}"])
+/// The sessions of the running tmux server; none when there is no server.
+fn list_sessions(tmux: &str) -> Result<Vec<TmuxSession>, String> {
+    // -u: sq reads UTF-8. Without it tmux goes by LANG / LC_ALL, and where those are not set (a bare ssh command, cron, a
+    // container) it prints a "_" for every tab and for every letter that isn't ASCII.
+    let output = Command::new(tmux)
+        .args(["-u", "list-sessions", "-F", "#{session_id}\t#{session_windows}\t#{session_attached}\t#{session_name}"])
         .output()
-    {
-        Ok(o) => o,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("{}", color::bold_red("Error: tmux is not installed. Install it with: sq prereq --install tmux"));
-            std::process::exit(1);
-        }
-        Err(e) => {
-            eprintln!("{}", color::bold_red(&format!("Error running tmux: {}", e)));
-            std::process::exit(1);
-        }
-    };
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => "Error: tmux is not installed. Install it with: sq prereq --install tmux".to_string(),
+            _ => format!("Error running tmux: {}", e),
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let lower = stderr.to_lowercase();
-        if lower.contains("no server running") || lower.contains("failed to connect to server") || lower.contains("no sessions") {
-            println!("{}", color::yellow("no active tmux sessions"));
-            return;
+        // where tmux was never started since the last boot, its socket isn't there yet
+        let no_socket = lower.contains("error connecting to") && lower.contains("no such file");
+        if no_socket || ["no server running", "failed to connect to server", "no sessions"].iter().any(|s| lower.contains(s)) {
+            return Ok(Vec::new());
         }
-        eprintln!("{}", color::bold_red(stderr.trim()));
-        std::process::exit(1);
+        return Err(stderr.trim().to_string());
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let sessions = parse_sessions(&stdout);
+    if sessions.is_empty() && !stdout.trim().is_empty() {
+        // never "no sessions" when tmux did answer
+        return Err(format!("Error: can't read the list of sessions from tmux: {}", sanitize_display(stdout.trim())));
+    }
+    Ok(sessions)
+}
+
+fn run_interactive_ls(control_mode: bool) {
+    let sessions = list_sessions("tmux").unwrap_or_else(|e| {
+        eprintln!("{}", color::bold_red(&e));
+        std::process::exit(1);
+    });
     if sessions.is_empty() {
         println!("{}", color::yellow("no active tmux sessions"));
         return;
@@ -493,6 +513,11 @@ mod tests {
             resolve_tmux_action(&s(&["-dev"])),
             TmuxAction::Exec { tmux_args: s(&["kill-session", "-t", "=dev"]), require_inside_tmux: false }
         );
+        // a session can also be called like a flag with its value, but only when nothing follows
+        assert!(may_be_a_session(&s(&["-frontend"])) && may_be_a_session(&s(&["-Staging"])));
+        for other in [&["-dev"][..], &["-f"], &["-CC"], &["-Lmysock", "new", "-s", "x"], &["ls"], &[]] {
+            assert!(!may_be_a_session(&s(other)), "{:?}", other);
+        }
         // Standard tmux flags like -CC / -Lmysock must NOT be hijacked as kill-session
         assert_eq!(resolve_tmux_action(&s(&["-CC"])), TmuxAction::Exec { tmux_args: s(&["-CC"]), require_inside_tmux: false });
         assert_eq!(resolve_tmux_action(&s(&["-Lmysock"])), TmuxAction::Exec { tmux_args: s(&["-Lmysock"]), require_inside_tmux: false });
@@ -543,5 +568,27 @@ mod tests {
                 TmuxSession { id: "$1".to_string(), name: "dev".to_string(), windows: 1, attached: false },
             ]
         );
+    }
+
+    #[test]
+    fn test_list_sessions_without_a_locale() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::temp::TempDir::new().unwrap();
+        let tmux = dir.path().join("tmux");
+        let list = |script: &str| {
+            std::fs::write(&tmux, format!("#!/bin/sh\n{}\n", script)).unwrap();
+            std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+            list_sessions(&tmux.to_string_lossy())
+        };
+        // what tmux prints where LANG is not set: tabs and accents only with -u
+        let real = r"if [ $1 = -u ]; then printf '$0\t3\t1\tcafé\n'; else printf '$0_3_1_caf_\n'; fi";
+        assert_eq!(list(real), Ok(vec![TmuxSession { id: "$0".to_string(), name: "café".to_string(), windows: 3, attached: true }]));
+        assert_eq!(list("echo 'no server running on /tmp/tmux-0/default' >&2; exit 1"), Ok(vec![]));
+        assert_eq!(list("echo 'error connecting to /tmp/tmux-0/default (No such file or directory)' >&2; exit 1"), Ok(vec![]));
+        assert!(list("echo 'error connecting to /tmp/tmux-0/default (Permission denied)' >&2; exit 1").unwrap_err().contains("denied"));
+        assert_eq!(list("echo 'lost server' >&2; exit 1"), Err("lost server".to_string()));
+        // an answer sq can't read is an error, not "no sessions"
+        assert!(list("echo '$0_3_1_work'").unwrap_err().contains("$0_3_1_work"));
+        assert!(list_sessions("/nonexistent/tmux").unwrap_err().contains("not installed"));
     }
 }

@@ -12,21 +12,41 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 #[cfg(unix)]
 use signal_hook::iterator::Signals;
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
+    mpsc,
 };
 use std::thread;
 use std::time::{Duration, Instant};
 
 const KUBE_MAX_RETRIES: usize = 2;
 
+/// Where the kubectl / stern calls of one run go. Looked up once and handed to every call: when another terminal switches
+/// the active context halfway, the rest of the run still goes to the same cluster.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KubeTarget {
+    /// Container whose kubectl / stern is used. Empty: the ones on this machine.
+    pub container: String,
+    /// `KUBECONFIG` inside that container. Empty: the container's own. On this machine the environment carries it.
+    pub container_kubeconfig: String,
+    /// Named in every call with `--context`. Empty: no context is set at all (inside a cluster, kubectl then uses the pod's
+    /// service account).
+    pub context: String,
+}
+
 pub fn print<T: AsRef<str>>(text: T) {
     println!("{}", text.as_ref().trim_matches('\n'));
+}
+
+/// Print an error and end sq with exit code 1.
+pub fn fail(message: &str) -> ! {
+    eprintln!("{} {}", crate::color::bold_red("error:"), message);
+    std::process::exit(1);
 }
 
 /// Extra environment for the children of `exec` / `exec_stdin`, set once by a command group (`sq linux`).
@@ -55,14 +75,119 @@ pub fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// A shell reads this character as itself, whatever is next to it.
+pub fn is_plain(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "-_./:=,@+%".contains(c)
+}
+
+/// One word of a command line that people read or paste: quoted only when it has to be.
+pub fn shell_word(text: &str) -> String {
+    let plain = !text.is_empty() && text.chars().all(is_plain);
+    if plain { text.to_string() } else { shell_single_quote(text) }
+}
+
 /// Shell-quoted path of the running `sq` binary, for commands that re-invoke sq (e.g. under `watch`),
 /// so they never pick up a different `sq` version from PATH. Falls back to plain `sq`.
 pub fn current_sq_bin() -> String {
     std::env::current_exe().ok().map(|p| shell_single_quote(&p.to_string_lossy())).unwrap_or_else(|| "sq".to_string())
 }
 
+/// Number of typing mistakes between two words: a letter missing, extra, wrong, or swapped with the next one.
+pub fn typing_mistakes(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut rows = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for i in 0..=a.len() {
+        for j in 0..=b.len() {
+            if i == 0 || j == 0 {
+                rows[i][j] = i + j;
+                continue;
+            }
+            let wrong = usize::from(a[i - 1] != b[j - 1]);
+            let mut fewest = (rows[i - 1][j] + 1).min(rows[i][j - 1] + 1).min(rows[i - 1][j - 1] + wrong);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                fewest = fewest.min(rows[i - 2][j - 2] + 1);
+            }
+            rows[i][j] = fewest;
+        }
+    }
+    rows[a.len()][b.len()]
+}
+
+/// The word that a mistyped one most likely means: one mistake in a short word, two in a longer one.
+pub fn closest_word<'a>(typed: &str, words: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let typed = typed.to_lowercase();
+    let allowed = match typed.chars().count() {
+        0..=2 => 0,
+        3..=7 => 1,
+        _ => 2,
+    };
+    words.into_iter().map(|w| (typing_mistakes(&typed, w), w)).filter(|(mistakes, _)| *mistakes <= allowed).min().map(|(_, w)| w)
+}
+
+/// `, did you mean 'review'?` when one of the words is close to the mistyped one, else nothing.
+pub fn did_you_mean<'a>(typed: &str, words: impl IntoIterator<Item = &'a str>) -> String {
+    closest_word(typed, words).map(|word| format!(", did you mean '{}'?", word)).unwrap_or_default()
+}
+
 pub fn is_valid_container_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('-') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+/// Characters without a shape of their own that hide text or turn its direction around.
+fn is_unseen(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+/// Text from a log or a unit file, safe to print: terminal escape sequences and control characters are dropped, a
+/// long line is cut.
+pub fn printable(text: &str, max: usize) -> String {
+    printable_line(text.trim(), max)
+}
+
+/// The same with the spaces at the start: they mean something in a file.
+pub fn printable_line(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // ESC [ … letter: a colour or cursor sequence
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for x in chars.by_ref() {
+                    if ('@'..='~').contains(&x) {
+                        break;
+                    }
+                }
+            }
+        } else if c == '\t' {
+            out.push(' ');
+        } else if !c.is_control() && !is_unseen(c) {
+            out.push(c);
+        }
+    }
+    let out = out.trim_end();
+    if out.chars().count() > max { format!("{}…", out.chars().take(max.saturating_sub(1)).collect::<String>()) } else { out.to_string() }
+}
+
+/// The programs behind a line of `ss -p`: `users:(("sshd",pid=600,fd=3),("systemd",pid=1,fd=95))`. Any account can call its
+/// program `sshd",pid=600,`, and `ss` prints that as it is: an entry ends with a pid and an fd before `)`, and is followed by
+/// the next one or by the end of the list. (A name has 15 characters at most, too few to imitate all of that.)
+pub fn ss_users(line: &str) -> Vec<(&str, u32)> {
+    let number = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    let mut out = Vec::new();
+    let mut rest = line.split_once("users:((").map_or("", |(_, r)| r);
+    while let Some(entry) = rest.strip_prefix('"') {
+        let end = entry.match_indices(')').find_map(|(i, _)| {
+            let (head, fd) = entry[..i].rsplit_once(",fd=")?;
+            let (name, pid) = head.rsplit_once("\",pid=")?;
+            let after = &entry[i + 1..];
+            (number(fd) && number(pid) && (after.starts_with(')') || after.starts_with(",(\""))).then_some((name, pid, after))
+        });
+        let Some((name, pid, after)) = end else { break };
+        out.extend(pid.parse().ok().map(|pid| (name, pid)));
+        rest = after.strip_prefix(",(").unwrap_or("");
+    }
+    out
 }
 
 pub fn visible_width(s: &str) -> usize {
@@ -206,14 +331,30 @@ fn resolve_host_kubectl_bin() -> &'static str {
     })
 }
 
-fn prepare_kube_command(cmd: &str, use_host_kubectl: bool) -> (String, Duration) {
+/// Names the context right after the program: `kubectl get pod` → `kubectl --context='x' get pod` (the same for stern).
+fn pin_context(cmd: &str, context: &str) -> String {
+    let trimmed = cmd.trim();
+    if !context.is_empty() {
+        for program in ["kubectl ", "stern "] {
+            if let Some(rest) = trimmed.strip_prefix(program) {
+                return format!("{}--context={} {}", program, shell_single_quote(context), rest.trim_start());
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn prepare_kube_command(cmd: &str, target: &KubeTarget) -> (String, Duration) {
     let trimmed = cmd.trim();
     let Some(rest) = trimmed.strip_prefix("kubectl ") else {
         let secs = custom_kube_timeout_secs().unwrap_or(15);
-        return (trimmed.to_string(), Duration::from_secs(secs.saturating_add(4)));
+        return (pin_context(trimmed, &target.context), Duration::from_secs(secs.saturating_add(4)));
     };
 
-    let kube_bin = if use_host_kubectl { quote_bin_if_needed(resolve_host_kubectl_bin()) } else { "kubectl".to_string() };
+    let mut kube_bin = if target.container.is_empty() { quote_bin_if_needed(resolve_host_kubectl_bin()) } else { "kubectl".to_string() };
+    if !target.context.is_empty() {
+        kube_bin.push_str(&format!(" --context={}", shell_single_quote(&target.context)));
+    }
     let sub = rest.trim_start();
 
     if sub.starts_with("config ") {
@@ -221,6 +362,7 @@ fn prepare_kube_command(cmd: &str, use_host_kubectl: bool) -> (String, Duration)
     }
 
     let is_mutating = sub.starts_with("apply ")
+        || sub.starts_with("create ")
         || sub.starts_with("diff ")
         || sub.starts_with("delete ")
         || sub.starts_with("rollout ")
@@ -243,37 +385,38 @@ fn format_docker_container_arg(cloud_sdk_container: &str) -> Result<String, Stri
     Ok(shell_single_quote(cloud_sdk_container))
 }
 
-pub fn wrap_kube_tty_cmd(cmd: &str, cloud_sdk_container: &str) -> String {
-    if cloud_sdk_container.is_empty() {
+/// `docker exec <flags> [-e KUBECONFIG=...] <container>`: `docker exec` hands nothing of this environment over by itself.
+fn docker_exec_prefix(flags: &str, target: &KubeTarget) -> String {
+    let container_arg = match format_docker_container_arg(&target.container) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+    };
+    if target.container_kubeconfig.is_empty() {
+        return format!("docker exec {} {}", flags, container_arg);
+    }
+    let kubeconfig = shell_single_quote(&format!("KUBECONFIG={}", target.container_kubeconfig));
+    format!("docker exec {} -e {} {}", flags, kubeconfig, container_arg)
+}
+
+pub fn wrap_kube_tty_cmd(cmd: &str, target: &KubeTarget) -> String {
+    if target.container.is_empty() {
         if let Some(rest) = cmd.trim().strip_prefix("kubectl ") {
             return format!("{} {}", quote_bin_if_needed(resolve_host_kubectl_bin()), rest.trim_start());
         }
         return cmd.to_string();
     }
 
-    let container_arg = match format_docker_container_arg(cloud_sdk_container) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        }
-    };
     let exec_inner = format!("exec {}", cmd.trim());
-    format!("docker exec -it {} sh -c {}", container_arg, shell_single_quote(&exec_inner))
+    format!("{} sh -c {}", docker_exec_prefix("-it", target), shell_single_quote(&exec_inner))
 }
 
-pub fn wrap_kube_watched_cmd(cmd: &str, cloud_sdk_container: &str) -> String {
-    if cloud_sdk_container.is_empty() {
+pub fn wrap_kube_watched_cmd(cmd: &str, target: &KubeTarget) -> String {
+    if target.container.is_empty() {
         return cmd.to_string();
     }
-
-    let container_arg = match format_docker_container_arg(cloud_sdk_container) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        }
-    };
 
     let (first_part, rest_pipe) = match split_shell_pipe_outside_quotes(cmd) {
         (first, Some(rest)) => (first, format!(" | {}", rest)),
@@ -290,21 +433,13 @@ pub fn wrap_kube_watched_cmd(cmd: &str, cloud_sdk_container: &str) -> String {
         first_part
     );
 
-    format!("docker exec -i {} sh -c {}{}", container_arg, shell_single_quote(&inner), rest_pipe)
+    format!("{} sh -c {}{}", docker_exec_prefix("-i", target), shell_single_quote(&inner), rest_pipe)
 }
 
-fn wrap_kube_stdin_cmd(cmd: &str, cloud_sdk_container: &str, hard_timeout_secs: u64) -> String {
-    if cloud_sdk_container.is_empty() {
+fn wrap_kube_stdin_cmd(cmd: &str, target: &KubeTarget, hard_timeout_secs: u64) -> String {
+    if target.container.is_empty() {
         return cmd.to_string();
     }
-
-    let container_arg = match format_docker_container_arg(cloud_sdk_container) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        }
-    };
 
     let (first_part, rest_pipe) = match split_shell_pipe_outside_quotes(cmd) {
         (first, Some(rest)) => (first, format!(" | {}", rest)),
@@ -316,7 +451,7 @@ fn wrap_kube_stdin_cmd(cmd: &str, cloud_sdk_container: &str, hard_timeout_secs: 
         hard_timeout_secs, first_part, first_part
     );
 
-    format!("docker exec -i {} sh -c {}{}", container_arg, shell_single_quote(&inner), rest_pipe)
+    format!("{} sh -c {}{}", docker_exec_prefix("-i", target), shell_single_quote(&inner), rest_pipe)
 }
 
 fn kill_child_group(child: &mut Child, use_process_group: bool) {
@@ -402,6 +537,13 @@ fn combine_cmd_output(is_err: bool, stdout_str: String, stderr_str: String) -> S
         (true, false) => stderr_str,
         (false, false) => format!("{}\n{}", stdout_str.trim_end_matches('\n'), stderr_str),
     }
+}
+
+/// What a command had printed when the timeout ended it, and that it did. Without the reason the last line can be
+/// `service/x configured`, which reads like a success.
+fn with_timeout_reason(printed: &str, hard_timeout: Duration, cmd: &str) -> String {
+    let reason = format!("Error: command timed out after {}s: {}", hard_timeout.as_secs(), cmd);
+    if printed.trim().is_empty() { reason } else { format!("{}\n{}", printed.trim_end_matches('\n'), reason) }
 }
 
 fn run_captured_once(
@@ -501,13 +643,13 @@ fn run_captured_once(
     (is_err, exit_code, timed_out, stdout_str, stderr_str)
 }
 
-pub fn exec_kube_tty(cmd: &str, cloud_sdk_container: &str, check: bool) -> (bool, String) {
-    let wrapped = wrap_kube_tty_cmd(cmd, cloud_sdk_container);
+pub fn exec_kube_tty(cmd: &str, target: &KubeTarget, check: bool) -> (bool, String) {
+    let wrapped = wrap_kube_tty_cmd(&pin_context(cmd, &target.context), target);
     exec(&wrapped, check, true)
 }
 
-pub fn exec_kube_stream(cmd: &str, cloud_sdk_container: &str, check: bool) -> (bool, String) {
-    let wrapped = wrap_kube_watched_cmd(cmd, cloud_sdk_container);
+pub fn exec_kube_stream(cmd: &str, target: &KubeTarget, check: bool) -> (bool, String) {
+    let wrapped = wrap_kube_watched_cmd(&pin_context(cmd, &target.context), target);
 
     let interrupted = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
@@ -524,7 +666,7 @@ pub fn exec_kube_stream(cmd: &str, cloud_sdk_container: &str, check: bool) -> (b
 
     let mut command = Command::new("sh");
     command.arg("-c").arg(&wrapped);
-    if cloud_sdk_container.is_empty() {
+    if target.container.is_empty() {
         command.stdin(Stdio::null());
     } else {
         command.stdin(Stdio::piped());
@@ -558,7 +700,7 @@ pub fn exec_kube_stream(cmd: &str, cloud_sdk_container: &str, check: bool) -> (b
         if interrupted.load(Ordering::SeqCst) {
             drop(stdin_guard.take());
             #[cfg(unix)]
-            if cloud_sdk_container.is_empty()
+            if target.container.is_empty()
                 && let Ok(pid) = i32::try_from(child.id())
                 && pid > 1
             {
@@ -616,56 +758,63 @@ pub fn exec_kube_stream(cmd: &str, cloud_sdk_container: &str, check: bool) -> (b
     (is_err, String::new())
 }
 
-pub fn exec_kube(cmd: &str, cloud_sdk_container: &str, check: bool, show_output: bool) -> (bool, String) {
+/// What a call of kubectl printed.
+pub struct KubeAnswer {
+    pub is_err: bool,
+    /// The output of a call that worked, or everything that one that failed has said
+    pub text: String,
+    /// What a call that worked said besides its output: warnings of kubectl and of the cluster
+    pub warnings: String,
+}
+
+/// Runs the prepared command, again after an error of the network.
+fn run_kube(cmd: &str, wrapped: &str, stdin_data: Option<&str>, keep_stdin_open: bool, hard_timeout: Duration) -> KubeAnswer {
+    let mut attempt = 0;
+    loop {
+        let (is_err, exit_code, timed_out, stdout_str, stderr_str) = run_captured_once(wrapped, stdin_data, keep_stdin_open, hard_timeout);
+        if !is_err {
+            let warnings = if stdout_str.is_empty() { String::new() } else { stderr_str.clone() };
+            return KubeAnswer { is_err, text: combine_cmd_output(is_err, stdout_str, stderr_str), warnings };
+        }
+
+        let stderr_lower = stderr_str.to_lowercase();
+        let mut text = combine_cmd_output(is_err, stdout_str, stderr_str);
+        if timed_out {
+            text = with_timeout_reason(&text, hard_timeout, cmd);
+        }
+        if attempt == KUBE_MAX_RETRIES || !is_retryable_kube_cmd(cmd, exit_code, timed_out, &stderr_lower, &text.to_lowercase()) {
+            return KubeAnswer { is_err, text, warnings: String::new() };
+        }
+        attempt += 1;
+        thread::sleep(Duration::from_millis(150 * attempt as u64));
+    }
+}
+
+pub fn exec_kube(cmd: &str, target: &KubeTarget, check: bool, show_output: bool) -> (bool, String) {
     if show_output {
         if split_shell_pipe_outside_quotes(cmd).1.is_some() {
-            return exec_kube_stream(cmd, cloud_sdk_container, check);
+            return exec_kube_stream(cmd, target, check);
         }
-        return exec_kube_tty(cmd, cloud_sdk_container, check);
+        return exec_kube_tty(cmd, target, check);
     }
 
-    let (prepared_cmd, hard_timeout) = prepare_kube_command(cmd, cloud_sdk_container.is_empty());
-    let wrapped = wrap_kube_watched_cmd(&prepared_cmd, cloud_sdk_container);
-    let keep_stdin_open = !cloud_sdk_container.is_empty();
-
-    let mut last_err = false;
-    let mut last_output = String::new();
-
-    for attempt in 0..=KUBE_MAX_RETRIES {
-        let (is_err, exit_code, timed_out, stdout_str, stderr_str) = run_captured_once(&wrapped, None, keep_stdin_open, hard_timeout);
-        let stderr_lower = stderr_str.to_lowercase();
-        let mut combined_output = combine_cmd_output(is_err, stdout_str, stderr_str);
-        if timed_out && combined_output.trim().is_empty() {
-            combined_output = format!("Error: command timed out after {}s: {}", hard_timeout.as_secs(), cmd);
-        }
-
-        last_err = is_err;
-        last_output = combined_output;
-
-        if !is_err {
-            return (false, last_output);
-        }
-
-        let combined_lower = last_output.to_lowercase();
-        if attempt < KUBE_MAX_RETRIES && is_retryable_kube_cmd(cmd, exit_code, timed_out, &stderr_lower, &combined_lower) {
-            thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1)));
-            continue;
-        }
-
-        break;
-    }
-
-    if last_err && check {
-        if !last_output.is_empty() {
-            eprint!("{}", last_output);
-            if !last_output.ends_with('\n') {
-                eprintln!();
-            }
+    let (prepared_cmd, hard_timeout) = prepare_kube_command(cmd, target);
+    let wrapped = wrap_kube_watched_cmd(&prepared_cmd, target);
+    let answer = run_kube(cmd, &wrapped, None, !target.container.is_empty(), hard_timeout);
+    if answer.is_err && check {
+        if !answer.text.is_empty() {
+            eprintln!("{}", answer.text.trim_end_matches('\n'));
         }
         std::process::exit(1);
     }
+    (answer.is_err, answer.text)
+}
 
-    (last_err, last_output)
+/// The same with something to read for kubectl, usually a manifest.
+pub fn exec_kube_stdin(cmd: &str, stdin_data: &str, target: &KubeTarget) -> KubeAnswer {
+    let (prepared_cmd, hard_timeout) = prepare_kube_command(cmd, target);
+    let wrapped = wrap_kube_stdin_cmd(&prepared_cmd, target, hard_timeout.as_secs());
+    run_kube(cmd, &wrapped, Some(stdin_data), false, hard_timeout)
 }
 
 pub fn exec_stdin(cmd: &str, stdin_data: &str, check: bool, show_output: bool) -> (bool, String) {
@@ -761,60 +910,201 @@ pub fn exec_stdin(cmd: &str, stdin_data: &str, check: bool, show_output: bool) -
     }
 }
 
-pub fn exec_kube_stdin(cmd: &str, stdin_data: &str, cloud_sdk_container: &str, check: bool, show_output: bool) -> (bool, String) {
-    let (prepared_cmd, hard_timeout) = prepare_kube_command(cmd, cloud_sdk_container.is_empty());
-    let wrapped = wrap_kube_stdin_cmd(&prepared_cmd, cloud_sdk_container, hard_timeout.as_secs());
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
-    if show_output {
-        return exec_stdin(&wrapped, stdin_data, check, true);
+extern "C" fn note_interrupt(_: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+/// Run a command with the terminal attached and wait for it to end, also when the user presses Ctrl-C: the terminal
+/// sends the signal to the command as well, and it decides how to stop. Returns `(is_err, interrupted)`.
+pub fn exec_attached(cmd: &str) -> (bool, bool) {
+    INTERRUPTED.store(false, Ordering::SeqCst);
+    // A handler, not SIG_IGN: an ignored signal would stay ignored in the command as well.
+    // SAFETY: the handler only stores to an atomic; both structs live on this stack frame.
+    let previous = unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = note_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = libc::SA_RESTART;
+        let mut previous: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGINT, &action, &mut previous);
+        previous
+    };
+    let (is_err, _) = exec(cmd, false, true);
+    // SAFETY: puts back the action read above
+    unsafe {
+        libc::sigaction(libc::SIGINT, &previous, std::ptr::null_mut());
     }
+    (is_err, INTERRUPTED.swap(false, Ordering::SeqCst))
+}
 
-    let mut last_err = false;
-    let mut last_output = String::new();
-
-    for attempt in 0..=KUBE_MAX_RETRIES {
-        let (is_err, exit_code, timed_out, stdout_str, stderr_str) = run_captured_once(&wrapped, Some(stdin_data), false, hard_timeout);
-        let stderr_lower = stderr_str.to_lowercase();
-        let mut combined_output = combine_cmd_output(is_err, stdout_str, stderr_str);
-        if timed_out && combined_output.trim().is_empty() {
-            combined_output = format!("Error: command timed out after {}s: {}", hard_timeout.as_secs(), cmd);
-        }
-
-        last_err = is_err;
-        last_output = combined_output;
-
-        if !is_err {
-            return (false, last_output);
-        }
-
-        let combined_lower = last_output.to_lowercase();
-        if attempt < KUBE_MAX_RETRIES && is_retryable_kube_cmd(cmd, exit_code, timed_out, &stderr_lower, &combined_lower) {
-            thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1)));
-            continue;
-        }
-
-        break;
+/// Do something that must not stop half-way: Ctrl-C, a closed terminal and `kill` are ignored meanwhile, by sq and by the
+/// commands it starts.
+pub fn uninterrupted<T>(work: impl FnOnce() -> T) -> T {
+    let signals = [libc::SIGINT, libc::SIGHUP, libc::SIGTERM];
+    // SAFETY: the structs live on this stack frame; SIG_IGN needs no handler
+    let previous = signals.map(|signal| unsafe {
+        let mut ignore: libc::sigaction = std::mem::zeroed();
+        ignore.sa_sigaction = libc::SIG_IGN;
+        libc::sigemptyset(&mut ignore.sa_mask);
+        let mut previous: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, &ignore, &mut previous);
+        previous
+    });
+    let result = work();
+    for (signal, action) in signals.iter().zip(&previous) {
+        // SAFETY: puts back the action read above
+        unsafe { libc::sigaction(*signal, action, std::ptr::null_mut()) };
     }
+    result
+}
 
-    if last_err && check {
-        if !last_output.is_empty() {
-            eprint!("{}", last_output);
-            if !last_output.ends_with('\n') {
-                eprintln!();
-            }
-        }
-        std::process::exit(1);
+/// Text from bytes that need not be UTF-8 (an old name in Latin-1): what is odd becomes `\u{fffd}`, the rest stays.
+pub fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// The most of a command's output that is kept, far above what any command of sq has to say. A program that never stops
+/// printing (a log, or `/dev/zero` in the place of a file) must not take the memory of the machine.
+pub const MAX_OUTPUT: usize = 256 << 20;
+
+/// What a command printed, and how it ended (a signal: `128 + n`, as in a shell).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Captured {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Run a command in a shell, with nothing to read, and keep what it prints. An error when it can't be started, or when
+/// it prints more than `MAX_OUTPUT` (`FileTooLarge`): the command ends then, because nobody reads it any more.
+pub fn capture(cmd: &str) -> io::Result<Captured> {
+    capture_up_to(cmd, MAX_OUTPUT)
+}
+
+/// Run a command in a shell that reads `input`, for what must not be on a command line: every account can read those. What
+/// it says on stderr is dropped.
+///
+/// It has `patience` to end. Then it is left behind, and what it printed so far comes back with the exit code 124, as from
+/// `timeout`: a program that waits for a disk which doesn't answer (a network mount) can't be ended by anybody, and what
+/// waits for that program would wait as long.
+pub fn capture_with(cmd: &str, input: &str, patience: Duration) -> io::Result<Captured> {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(cmd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    apply_child_env(&mut command, false);
+    let mut child = command.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // next to reading: a command that prints before it has read everything must not wait for sq forever
+        let input = input.to_string();
+        thread::spawn(move || stdin.write_all(input.as_bytes()));
     }
+    let printed = Arc::new(Mutex::new(Vec::new()));
+    let (done, ended) = mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        let printed = Arc::clone(&printed);
+        thread::spawn(move || done.send(read_into(stdout, &printed, MAX_OUTPUT)));
+    }
+    let end = ended.recv_timeout(patience);
+    let stdout = text(std::mem::take(&mut *printed.lock().unwrap_or_else(|e| e.into_inner())));
+    let code = match end {
+        Err(mpsc::RecvTimeoutError::Timeout) => 124,
+        end => {
+            let status = child.wait()?;
+            end.unwrap_or(Ok(()))?;
+            exit_code(status)
+        }
+    };
+    Ok(Captured { code, stdout, stderr: String::new() })
+}
 
-    (last_err, last_output)
+/// Read to the end, so that somebody else can see at any time what came. An error when that is more than `most`.
+fn read_into(mut from: impl Read, out: &Mutex<Vec<u8>>, most: usize) -> io::Result<()> {
+    let mut piece = [0; 1 << 16];
+    loop {
+        let n = match from.read(&mut piece) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+        if out.len() + n > most {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        out.extend_from_slice(&piece[..n]);
+    }
+}
+
+fn read_up_to(from: impl Read, most: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    from.take(most as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > most { Err(io::ErrorKind::FileTooLarge.into()) } else { Ok(out) }
+}
+
+fn exit_code(status: ExitStatus) -> i32 {
+    let code = status.code().unwrap_or(1);
+    #[cfg(unix)]
+    let code = std::os::unix::process::ExitStatusExt::signal(&status).map_or(code, |signal| 128 + signal);
+    code
+}
+
+/// Run a program with nothing to read, and keep what it prints. It is ended, with an error, when it prints more than `most`
+/// bytes (`FileTooLarge`) or takes longer than `patience` (`TimedOut`): for what depends on somebody else, another server.
+pub fn capture_within(command: &mut Command, most: usize, patience: Duration) -> io::Result<Captured> {
+    fn reader(from: Option<impl Read + Send + 'static>, most: usize) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || tx.send(from.map_or(Ok(Vec::new()), |from| read_up_to(from, most))));
+        rx
+    }
+    let end = Instant::now() + patience;
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (stdout, stderr) = (reader(child.stdout.take(), most), reader(child.stderr.take(), most));
+    let mut printed = None;
+    let done = loop {
+        if printed.is_none() {
+            printed = stdout.try_recv().ok();
+        }
+        match child.try_wait() {
+            Err(e) => break Err(e),
+            _ if matches!(printed, Some(Err(_))) => break Err(io::ErrorKind::FileTooLarge.into()),
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() >= end => break Err(io::ErrorKind::TimedOut.into()),
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let status = match done {
+        Ok(status) => status,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
+    // something that it left behind (the shared connection of ssh) can hold these open for good
+    let rest = |from: mpsc::Receiver<_>| from.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| Ok(Vec::new()));
+    let printed = printed.unwrap_or_else(|| rest(stdout))?;
+    Ok(Captured { code: exit_code(status), stdout: text(printed), stderr: text(rest(stderr).unwrap_or_default()) })
+}
+
+fn capture_up_to(cmd: &str, most: usize) -> io::Result<Captured> {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    apply_child_env(&mut command, false);
+    let mut child = command.spawn()?;
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let errors = thread::spawn(move || stderr.map_or(Ok(Vec::new()), |from| read_up_to(from, most)));
+    let printed = stdout.map_or(Ok(Vec::new()), |from| read_up_to(from, most));
+    let errors = errors.join().unwrap_or_else(|_| Ok(Vec::new()));
+    let status = child.wait()?;
+    Ok(Captured { code: exit_code(status), stdout: text(printed?), stderr: text(errors?) })
 }
 
 pub fn exec(cmd: &str, check: bool, show_output: bool) -> (bool, String) {
-    let mut command = Command::new("sh");
-    command.arg("-c").arg(cmd);
-    apply_child_env(&mut command, show_output);
-
     if show_output {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(cmd);
+        apply_child_env(&mut command, show_output);
         command.stdout(Stdio::inherit());
         command.stderr(Stdio::inherit());
 
@@ -833,14 +1123,10 @@ pub fn exec(cmd: &str, check: bool, show_output: bool) -> (bool, String) {
 
         (is_err, String::new())
     } else {
-        let output = command.output();
-        match output {
+        match capture(cmd) {
             Ok(out) => {
-                let is_err = !out.status.success();
-                let stdout_str = String::from_utf8_lossy(&out.stdout).to_string();
-                let stderr_str = String::from_utf8_lossy(&out.stderr).to_string();
-
-                let combined_output = combine_cmd_output(is_err, stdout_str, stderr_str);
+                let is_err = out.code != 0;
+                let combined_output = combine_cmd_output(is_err, out.stdout, out.stderr);
 
                 if is_err && check {
                     if !combined_output.is_empty() {
@@ -852,7 +1138,12 @@ pub fn exec(cmd: &str, check: bool, show_output: bool) -> (bool, String) {
                 (is_err, combined_output)
             }
             Err(e) => {
-                let err_msg = format!("Error executing command '{}': {}", cmd, e);
+                let why = if e.kind() == io::ErrorKind::FileTooLarge {
+                    format!("it printed more than {} MB", MAX_OUTPUT >> 20)
+                } else {
+                    e.to_string()
+                };
+                let err_msg = format!("Error executing command '{}': {}", cmd, why);
                 if check {
                     eprintln!("{}", err_msg);
                     std::process::exit(1);
@@ -1027,22 +1318,75 @@ pub fn table_to_items<S: AsRef<str>>(loaded: &[HashMap<String, String>], headers
 mod tests {
     use super::*;
 
+    fn in_container(container: &str) -> KubeTarget {
+        KubeTarget { container: container.to_string(), ..KubeTarget::default() }
+    }
+
     #[test]
     fn test_prepare_kube_command() {
-        let (cmd, timeout) = prepare_kube_command("kubectl get pod -n partner", false);
+        let sdk = in_container("sdk");
+        let (cmd, timeout) = prepare_kube_command("kubectl get pod -n partner", &sdk);
         assert_eq!(cmd, "kubectl --request-timeout=6s get pod -n partner");
         assert_eq!(timeout, Duration::from_secs(10));
 
-        let (cmd_apply, timeout_apply) = prepare_kube_command("kubectl apply -f -", false);
+        let (cmd_apply, timeout_apply) = prepare_kube_command("kubectl apply -f -", &sdk);
         assert_eq!(cmd_apply, "kubectl --request-timeout=15s apply -f -");
         assert_eq!(timeout_apply, Duration::from_secs(19));
 
-        let (cmd_cfg, timeout_cfg) = prepare_kube_command("kubectl config current-context", false);
+        let (cmd_cfg, timeout_cfg) = prepare_kube_command("kubectl config current-context", &sdk);
         assert_eq!(cmd_cfg, "kubectl config current-context");
         assert_eq!(timeout_cfg, Duration::from_secs(5));
 
-        let (cmd_existing, _) = prepare_kube_command("kubectl get pod --request-timeout=3s", false);
+        let (cmd_existing, _) = prepare_kube_command("kubectl get pod --request-timeout=3s", &sdk);
         assert_eq!(cmd_existing, "kubectl get pod --request-timeout=3s");
+    }
+
+    #[test]
+    fn test_printable() {
+        assert_eq!(printable("  \u{1b}[31mred\u{1b}[0m\u{1b}[2K\tand\r\n plain\u{7}  ", 80), "red and plain");
+        // `gpj.exe` that reads like a picture, and a space nobody sees
+        assert_eq!(printable("photo\u{202e}gpj.exe\u{200b}", 80), "photogpj.exe");
+        assert_eq!(printable_line("    kept: é ✓", 80), "    kept: é ✓");
+        assert_eq!(printable("0123456789", 5), "0123…");
+    }
+
+    #[test]
+    fn test_kube_calls_name_the_context() {
+        let pinned = KubeTarget { context: "arn:aws:eks:x:1:cluster/demo".to_string(), ..in_container("sdk") };
+
+        // The timeout still follows the subcommand, not the option in front of it
+        let (apply, timeout) = prepare_kube_command("kubectl apply -n rc -f -", &pinned);
+        assert_eq!(apply, "kubectl --context='arn:aws:eks:x:1:cluster/demo' --request-timeout=15s apply -n rc -f -");
+        assert_eq!(timeout, Duration::from_secs(19));
+
+        // A context name with a space or a quote stays one word
+        let odd = KubeTarget { context: "my 'own' ctx".to_string(), ..in_container("sdk") };
+        let (get, timeout) = prepare_kube_command("kubectl get pod", &odd);
+        assert_eq!(get, "kubectl --context='my '\\''own'\\'' ctx' --request-timeout=6s get pod");
+        assert_eq!(timeout, Duration::from_secs(10));
+
+        assert_eq!(pin_context("kubectl exec -it p -- sh", "a"), "kubectl --context='a' exec -it p -- sh");
+        assert_eq!(pin_context("stern --color always app 2>&1 | sed x", "a"), "stern --context='a' --color always app 2>&1 | sed x");
+        assert_eq!(pin_context("kubectl get pod", ""), "kubectl get pod", "no context is set: nothing to name");
+        assert_eq!(pin_context("test -r /x", "a"), "test -r /x");
+    }
+
+    #[test]
+    fn test_a_timeout_is_always_named() {
+        let reason = "Error: command timed out after 19s: kubectl apply -f -";
+        let of = |printed: &str| with_timeout_reason(printed, Duration::from_secs(19), "kubectl apply -f -");
+        assert_eq!(of(""), reason);
+        assert_eq!(of("\n"), reason);
+        assert_eq!(of("service/x configured\n"), format!("service/x configured\n{}", reason));
+    }
+
+    #[test]
+    fn test_container_gets_the_given_kubeconfig() {
+        let target = KubeTarget { container_kubeconfig: "/work/my kube.yml".to_string(), ..in_container("sdk") };
+        let expected = "-e 'KUBECONFIG=/work/my kube.yml' 'sdk' sh -c ";
+        assert!(wrap_kube_watched_cmd("kubectl get pod", &target).starts_with(&format!("docker exec -i {}", expected)));
+        assert!(wrap_kube_stdin_cmd("kubectl apply -f -", &target, 19).starts_with(&format!("docker exec -i {}", expected)));
+        assert!(wrap_kube_tty_cmd("kubectl exec -it p", &target).starts_with(&format!("docker exec -it {}", expected)));
     }
 
     #[test]
@@ -1062,14 +1406,17 @@ mod tests {
 
     #[test]
     fn test_wrap_kube_commands_and_pipe_splitting() {
-        let watched = wrap_kube_watched_cmd("stern --color always -e 'health|ready' app 2>&1 | sed -E -u \"s/a/b/g\"", "cloud-sdk-prod-id");
+        let watched = wrap_kube_watched_cmd(
+            "stern --color always -e 'health|ready' app 2>&1 | sed -E -u \"s/a/b/g\"",
+            &in_container("cloud-sdk-prod-id"),
+        );
         assert!(watched.starts_with("docker exec -i 'cloud-sdk-prod-id' sh -c 'exec 3<&0;"));
         assert!(watched.ends_with("' | sed -E -u \"s/a/b/g\""));
 
-        let tty = wrap_kube_tty_cmd("kubectl exec -it pod-1 -- bash", "cloud-sdk-prod-id");
+        let tty = wrap_kube_tty_cmd("kubectl exec -it pod-1 -- bash", &in_container("cloud-sdk-prod-id"));
         assert_eq!(tty, "docker exec -it 'cloud-sdk-prod-id' sh -c 'exec kubectl exec -it pod-1 -- bash'");
 
-        let local = wrap_kube_watched_cmd("kubectl get pod", "");
+        let local = wrap_kube_watched_cmd("kubectl get pod", &KubeTarget::default());
         assert_eq!(local, "kubectl get pod");
 
         // Quoted pipe or `||` must NOT split
@@ -1090,6 +1437,61 @@ mod tests {
         assert!(!is_retryable_kube_cmd("kubectl -n prod delete pods p1", None, true, "context deadline exceeded", ""));
         assert!(!is_retryable_kube_cmd("kubectl rollout restart deploy/api", None, true, "context deadline exceeded", ""));
         assert!(!is_retryable_kube_cmd("kubectl diff -f -", Some(1), false, "i/o timeout", "i/o timeout"));
+    }
+
+    #[test]
+    fn test_a_program_that_never_ends_or_never_stops_talking() {
+        let sh = |script: &str, most: usize, patience: u64| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            let start = Instant::now();
+            let out = capture_within(&mut command, most, Duration::from_millis(patience));
+            assert!(start.elapsed() < Duration::from_secs(20), "{}: {:?}", script, start.elapsed());
+            out.map(|c| (c.code, c.stdout, c.stderr)).map_err(|e| e.kind())
+        };
+        assert_eq!(sh("echo one; echo two >&2; exit 3", 100, 20_000), Ok((3, "one\n".into(), "two\n".into())));
+        assert_eq!(sh("cat; kill -9 $$", 100, 20_000), Ok((137, String::new(), String::new())), "there is nothing to read");
+        assert_eq!(sh("echo one; exec sleep 60", 100, 200), Err(io::ErrorKind::TimedOut));
+        assert_eq!(sh("while :; do echo endless; done", 10_000, 20_000), Err(io::ErrorKind::FileTooLarge));
+        assert_eq!(sh("echo 0123456789; exec sleep 60", 10, 20_000), Err(io::ErrorKind::FileTooLarge), "it need not end for that");
+        // something it left behind keeps its output open
+        assert_eq!(sh("sleep 60 >/dev/null & echo one", 100, 20_000), Ok((0, "one\n".into(), String::new())));
+    }
+
+    /// What a program that waits for a dead disk looks like from outside: it doesn't end, whatever is done.
+    #[test]
+    fn test_a_program_that_nothing_ends_is_left_behind() {
+        let start = Instant::now();
+        let ask = |cmd: &str, input: &str, patience: u64| capture_with(cmd, input, Duration::from_millis(patience)).unwrap();
+        let captured = |code: i32, stdout: &str| Captured { code, stdout: stdout.into(), stderr: String::new() };
+        assert_eq!(ask("sh", "echo \"$0\"; exit 3\n", 20_000), captured(3, "sh\n"), "it reads its input");
+        assert_eq!(ask("echo part; echo why >&2; exec sleep 30", "x", 300), captured(124, "part\n"));
+        assert_eq!(ask("exec sleep 30", "", 100), captured(124, ""));
+        // more than a pipe holds, in both directions
+        let long = "0123456789\n".repeat(100_000);
+        assert_eq!(ask("cat", &long, 20_000).stdout, long);
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+        let out = Mutex::new(Vec::new());
+        assert_eq!(read_into(&b"0123456789"[..], &out, 9).unwrap_err().kind(), io::ErrorKind::FileTooLarge);
+        assert!(read_into(&b"0123456789"[..], &out, 10).is_ok() && out.lock().unwrap().len() == 10);
+    }
+
+    #[test]
+    fn test_typing_mistakes() {
+        for (a, b, n) in [("", "", 0), ("abc", "", 3), ("config", "confg", 1), ("docs", "dosc", 1), ("abc", "xbz", 2), ("é", "e", 1)] {
+            assert_eq!(typing_mistakes(a, b), n, "{} / {}", a, b);
+        }
+    }
+
+    #[test]
+    fn test_closest_word() {
+        let words = ["kube", "docker", "y-secret", "tunnel", "ls", "tmux"];
+        let near = |typed: &str| closest_word(typed, words);
+        assert_eq!(
+            (near("y-secrets"), near("dokcer"), near("Kube"), near("tmxu")),
+            (Some("y-secret"), Some("docker"), Some("kube"), Some("tmux"))
+        );
+        assert_eq!((near("sl"), near("deploy"), near("")), (None, None, None));
     }
 
     #[test]

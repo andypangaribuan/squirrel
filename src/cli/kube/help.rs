@@ -7,10 +7,11 @@
  * All Rights Reserved.
  */
 
-use super::{secret_crypto, var};
+use super::var;
+use crate::cli::update::sha256_hex;
 use crate::{color, util};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
 pub(super) fn print_help() {
@@ -52,7 +53,7 @@ usage: sq kube action
                    values: {ymls}
 
 {options}
-  --namespace      [+value] application namespace, when value start with {kyml} then get from .env file
+  -n, --namespace  [+value] application namespace, when value start with {kyml} then get from .env file
   --yml-template   [+value|{csv}] last yml file used when --yml not found
                    e.q. {yml_template}={sa1},{svc1}
                    try-1: search from current directory up to 4 level above
@@ -64,8 +65,12 @@ usage: sq kube action
   --hide-app-datetime hide application log datetime body
   --cloud-sdk-container [+value] container name of cloud-sdk for executing kubectl
   --cluster-name   [+value] expected cluster name of active context
+  --context        [+value] use this context instead of the active one, when value start with {kyml} then get from .env file
   --kubeconfig-path [+value] path to kubeconfig file (e.g. /path/to/config.yml)
-  --verbose        show full message on action"#
+  -y, --yes        do not ask before delete, pods delete, pods rollout and pods scale 0
+  --verbose        show full message on action
+
+an option given twice: the last one counts. --app and --namespace also win over {kyml} values of .env inside the yml files"#
     ));
 }
 
@@ -75,6 +80,17 @@ pub(super) fn print_two_center(items: &[(&str, String)], max_cmd_len: usize) -> 
         lines.push(format!("  {:<max_cmd_len$}   {}", cmd, desc, max_cmd_len = max_cmd_len));
     }
     lines.join("\n")
+}
+
+/// Ends the run: nothing after it is done.
+pub(super) fn fail(message: &str) -> ! {
+    eprintln!("{} {}", color::bold_red("Error:"), message);
+    std::process::exit(1);
+}
+
+/// ` -n '<namespace>'`, or nothing when none was named.
+pub(super) fn namespace_flag(namespace: &str) -> String {
+    if namespace.is_empty() { String::new() } else { format!(" -n {}", util::shell_single_quote(namespace)) }
 }
 
 pub(super) fn is_valid_kube_ident(s: &str) -> bool {
@@ -105,35 +121,7 @@ pub(super) fn get_working_directory() -> String {
     }
 }
 
-fn find_file_in_dir(dir: &str, file_name: &str) -> Option<String> {
-    let path = std::path::Path::new(dir).join(file_name);
-    if let Ok(content) = std::fs::read_to_string(&path) {
-        return Some(content);
-    }
-    let alt_file_name =
-        if file_name.ends_with(".yml") { format!("{}yaml", &file_name[..file_name.len() - 3]) } else { file_name.to_string() };
-    let alt_path = std::path::Path::new(dir).join(&alt_file_name);
-    if let Ok(content) = std::fs::read_to_string(&alt_path) {
-        return Some(content);
-    }
-    None
-}
-
-fn format_kyml_data(content: &str) -> String {
-    let mut formatted = String::from("\n");
-    for line in content.lines() {
-        if line.is_empty() {
-            formatted.push('\n');
-        } else {
-            formatted.push_str("  ");
-            formatted.push_str(line);
-            formatted.push('\n');
-        }
-    }
-    formatted
-}
-
-fn unquote_env_value(raw: &str) -> String {
+pub(super) fn unquote_env_value(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.len() >= 2
         && ((trimmed.starts_with('"') && trimmed.ends_with('"')) || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
@@ -141,72 +129,6 @@ fn unquote_env_value(raw: &str) -> String {
         return trimmed[1..trimmed.len() - 1].to_string();
     }
     trimmed.to_string()
-}
-
-pub(super) fn get_envs(working_dir: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let env_file = format!("{}/.env", working_dir);
-    if let Ok(content) = std::fs::read_to_string(env_file) {
-        for line in content.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some((k, v)) = trimmed.split_once('=') {
-                let key = k.trim().to_string();
-                if key.is_empty() {
-                    continue;
-                }
-                let val = unquote_env_value(v);
-                map.insert(key, val);
-            }
-        }
-    }
-
-    for (k, v) in std::env::vars() {
-        if k.starts_with("KYML_") {
-            map.insert(k, v);
-        }
-    }
-
-    if !map.contains_key("KYML_CM_DATA")
-        && let Some(content) = find_file_in_dir(working_dir, ".cm.yml")
-    {
-        map.insert("KYML_CM_DATA".to_string(), format_kyml_data(&content));
-    }
-
-    if !map.contains_key("KYML_SECRET_DATA")
-        && let Some(content) = find_file_in_dir(working_dir, ".secret.yml")
-    {
-        map.insert("KYML_SECRET_DATA".to_string(), content);
-    }
-
-    map
-}
-
-fn get_kyml_os_envs() -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for (k, v) in std::env::vars() {
-        if k.starts_with("KYML_") {
-            map.insert(k, v);
-        }
-    }
-
-    let working_dir = get_working_directory();
-
-    if !map.contains_key("KYML_CM_DATA")
-        && let Some(content) = find_file_in_dir(&working_dir, ".cm.yml")
-    {
-        map.insert("KYML_CM_DATA".to_string(), format_kyml_data(&content));
-    }
-
-    if !map.contains_key("KYML_SECRET_DATA")
-        && let Some(content) = find_file_in_dir(&working_dir, ".secret.yml")
-    {
-        map.insert("KYML_SECRET_DATA".to_string(), content);
-    }
-
-    map
 }
 
 fn resolve_template_fallback(yml_templates: &[String], yml_version: &str, opt_val: &str) -> (String, String) {
@@ -269,7 +191,8 @@ pub(super) fn get_yml_file_path(
     opt_val: &str,
     level: usize,
 ) -> (String, String) {
-    if level > var::SEARCH_FILE_MAX_LEVEL_ABOVE {
+    // The current folder is level 1
+    if level > var::SEARCH_FILE_MAX_LEVEL_ABOVE + 1 {
         return resolve_template_fallback(yml_templates, yml_version, opt_val);
     }
 
@@ -298,15 +221,13 @@ pub(super) fn get_yml_file_path(
     get_yml_file_path(yml_templates, yml_version, &parent_dir, opt_val, level + 1)
 }
 
-fn replace_env_vars_in_text(lines: String, envs: &HashMap<String, String>) -> String {
-    if envs.is_empty() || !lines.contains('$') {
-        return lines;
-    }
+/// Gives the value of a `$NAME`: `None` when there is no such value, an error when there should be one but it is unusable.
+pub(super) type Lookup<'a> = &'a mut dyn FnMut(&str) -> Result<Option<String>, String>;
 
+pub(super) fn replace_env_vars_in_text(lines: &str, value_of: Lookup) -> Result<String, String> {
     let bytes = lines.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
-    let mut cached_secret: Option<String> = None;
     let mut i = 0;
 
     while i < len {
@@ -317,21 +238,9 @@ fn replace_env_vars_in_text(lines: String, envs: &HashMap<String, String>) -> St
                     let key = &lines[i + 2..i + 2 + rel_end];
                     if !key.is_empty()
                         && !key.contains('\n')
-                        && let Some(val) = envs.get(key)
+                        && let Some(val) = value_of(key)?
                     {
-                        if key == "KYML_SECRET_DATA" {
-                            let resolved = cached_secret.get_or_insert_with(|| {
-                                if secret_crypto::is_encrypted(val) {
-                                    let decrypted = secret_crypto::prompt_and_decrypt(val, ".secret.yml");
-                                    format_kyml_data(&decrypted)
-                                } else {
-                                    format_kyml_data(val)
-                                }
-                            });
-                            out.push_str(resolved);
-                        } else {
-                            out.push_str(val);
-                        }
+                        out.push_str(&val);
                         i = i + 2 + rel_end + 1;
                         continue;
                     }
@@ -343,21 +252,8 @@ fn replace_env_vars_in_text(lines: String, envs: &HashMap<String, String>) -> St
                 while end < len && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
                     end += 1;
                 }
-                let key = &lines[i + 1..end];
-                if let Some(val) = envs.get(key) {
-                    if key == "KYML_SECRET_DATA" {
-                        let resolved = cached_secret.get_or_insert_with(|| {
-                            if secret_crypto::is_encrypted(val) {
-                                let decrypted = secret_crypto::prompt_and_decrypt(val, ".secret.yml");
-                                format_kyml_data(&decrypted)
-                            } else {
-                                format_kyml_data(val)
-                            }
-                        });
-                        out.push_str(resolved);
-                    } else {
-                        out.push_str(val);
-                    }
+                if let Some(val) = value_of(&lines[i + 1..end])? {
+                    out.push_str(&val);
                     i = end;
                     continue;
                 }
@@ -369,37 +265,48 @@ fn replace_env_vars_in_text(lines: String, envs: &HashMap<String, String>) -> St
         i += ch.len_utf8();
     }
 
-    out
+    Ok(out)
 }
 
-pub(super) fn replace_with_env(lines: String) -> String {
-    let envs = get_envs(&get_working_directory());
-    replace_env_vars_in_text(lines, &envs)
-}
-
-pub(super) fn replace_with_kyml_os_envs(lines: String) -> String {
-    let kyml_envs = get_kyml_os_envs();
-    replace_env_vars_in_text(lines, &kyml_envs)
-}
-
-pub(super) fn parse_secret_data(json: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
-        return map;
-    };
-    if let Some(obj) = val.get("data").and_then(|d| d.as_object()) {
-        for (k, v) in obj {
-            if let Some(s) = v.as_str() {
-                map.insert(k.clone(), s.to_string());
-            }
-        }
+/// The decoded values of a Secret that kubectl printed with `-o json`: one from the cluster, or a manifest. There
+/// `stringData` wins over `data`, as it does in the cluster.
+pub(super) fn secret_values(json: &str) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let secret = serde_json::from_str::<serde_json::Value>(json).map_err(|_| {
+        let first: String = json.trim().lines().next().unwrap_or_default().chars().take(200).collect();
+        format!("kubectl did not answer with a Secret but with: {}", if first.is_empty() { "nothing" } else { &first })
+    })?;
+    let entries = |field: &str| secret.get(field).and_then(|v| v.as_object()).into_iter().flatten();
+    let mut values = BTreeMap::new();
+    for (key, value) in entries("data") {
+        let compact: String = text_of(key, value)?.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = BASE64.decode(&compact).map_err(|_| format!("the value of '{}' is not valid base64", key))?;
+        values.insert(key.clone(), bytes);
     }
-    map
+    for (key, value) in entries("stringData") {
+        values.insert(key.clone(), text_of(key, value)?.as_bytes().to_vec());
+    }
+    Ok(values)
 }
 
-pub(super) fn base64_decode(input: &str) -> Vec<u8> {
-    let compact: String = input.chars().filter(|c| !c.is_whitespace()).collect();
-    BASE64.decode(&compact).unwrap_or_default()
+/// A value without quotes can be something else than a text for YAML (`PORT: 5432`), and the cluster takes no such Secret.
+fn text_of<'a>(key: &str, value: &'a serde_json::Value) -> Result<&'a str, String> {
+    use serde_json::Value;
+    let what = match value {
+        Value::String(text) => return Ok(text),
+        Value::Null => return Ok(""),
+        Value::Number(_) => "a number",
+        Value::Bool(_) => "true or false",
+        Value::Array(_) | Value::Object(_) => "a list or a map",
+    };
+    Err(format!("the value of '{}' is {}, not a text: put it in quotes, or the cluster refuses the whole Secret", key, what))
+}
+
+/// A value of a Secret as lines to print. A file that is no text is told by its size and checksum.
+pub(super) fn value_lines(value: &[u8]) -> Vec<String> {
+    match std::str::from_utf8(value) {
+        Ok(text) => text.lines().map(str::to_string).collect(),
+        Err(_) => vec![format!("(no text: {} bytes, sha256 {})", value.len(), &sha256_hex(value)[..16])],
+    }
 }
 
 struct Directive {
@@ -408,116 +315,99 @@ struct Directive {
     action: Option<String>,
 }
 
-pub(super) fn process_block_directives(content: &str, envs: &HashMap<String, String>) -> String {
-    let raw_lines: Vec<&str> = content.lines().collect();
-    let mut result_lines: Vec<String> = Vec::new();
-
-    let mut i = 0;
-    while i < raw_lines.len() {
-        let line = raw_lines[i];
-
-        if let Some((start_idx, end_idx)) = find_directive_bounds(line) {
-            let directive_str = &line[start_idx..end_idx];
-            if let Some(dir) = parse_directive(directive_str) {
-                let env_val = envs.get(&dir.var_name).cloned();
-                let effective_val = env_val.or(dir.default_val);
-
-                match dir.action.as_deref() {
-                    Some("DELETE_LINE") => {
-                        if let Some(val) = effective_val
-                            && !val.trim().is_empty()
-                        {
-                            let clean_line = format!("{}{}{}", &line[..start_idx], val, &line[end_idx..]);
-                            result_lines.push(clean_line);
-                        }
-                        i += 1;
-                        continue;
-                    }
-
-                    Some("DELETE_BLOCK") => {
-                        let is_true = if let Some(val) = effective_val {
-                            let v = val.trim().to_lowercase();
-                            v == "true" || v == "1" || v == "yes"
-                        } else {
-                            false
-                        };
-
-                        if is_true {
-                            let prefix = line[..start_idx].trim_end();
-                            if !prefix.trim().is_empty() {
-                                result_lines.push(prefix.to_string());
-                            }
-                            i += 1;
-                        } else {
-                            let base_indent = get_indent(line);
-                            i += 1;
-
-                            while i < raw_lines.len() {
-                                let next_line = raw_lines[i];
-                                if next_line.trim().is_empty() || get_indent(next_line) > base_indent {
-                                    i += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    _ => {
-                        if let Some(val) = effective_val {
-                            let clean_line = format!("{}{}{}", &line[..start_idx], val, &line[end_idx..]);
-                            result_lines.push(clean_line);
-                        } else {
-                            let clean_line = format!("{}{}", &line[..start_idx], &line[end_idx..]);
-                            result_lines.push(clean_line);
-                        }
-                        i += 1;
-                        continue;
-                    }
-                }
+pub(super) fn process_block_directives(content: &str, value_of: Lookup) -> Result<String, String> {
+    let mut result: Vec<String> = Vec::new();
+    let mut lines = content.lines().peekable();
+    while let Some(line) = lines.next() {
+        match fill_in_directives(line, value_of)? {
+            Filled::Line(line) => result.push(line),
+            Filled::NoLine => {}
+            Filled::NoBlock => {
+                let indent = get_indent(line);
+                while lines.next_if(|next| next.trim().is_empty() || get_indent(next) > indent).is_some() {}
             }
         }
-
-        result_lines.push(line.to_string());
-        i += 1;
     }
 
-    let mut output = result_lines.join("\n");
+    let mut output = result.join("\n");
     if content.ends_with('\n') {
         output.push('\n');
     }
-    output
+    Ok(output)
 }
 
+/// What is left of a line when its directives are filled in.
+enum Filled {
+    Line(String),
+    NoLine,
+    /// The line goes, and everything below it that is indented further
+    NoBlock,
+}
+
+fn fill_in_directives(line: &str, value_of: Lookup) -> Result<Filled, String> {
+    let mut text = String::new();
+    let mut rest = line;
+    while let Some((start, end)) = find_directive_bounds(rest) {
+        let Some(directive) = parse_directive(&rest[start..end]) else { break };
+        text.push_str(&rest[..start]);
+        rest = &rest[end..];
+        let value = value_of(&directive.var_name)?.or(directive.default_val);
+        match directive.action.as_deref() {
+            Some("DELETE_LINE") => match value.filter(|value| !value.trim().is_empty()) {
+                Some(value) => text.push_str(&value),
+                None => return Ok(Filled::NoLine),
+            },
+            Some("DELETE_BLOCK") => {
+                let is_wanted = value.is_some_and(|value| matches!(value.trim().to_lowercase().as_str(), "true" | "1" | "yes"));
+                let before = text.trim_end();
+                return Ok(match (is_wanted, before.is_empty()) {
+                    (false, _) => Filled::NoBlock,
+                    (true, true) => Filled::NoLine,
+                    (true, false) => Filled::Line(before.to_string()),
+                });
+            }
+            _ => match value {
+                Some(value) => text.push_str(&value),
+                // Leaving it blank, as for any other variable, would apply an empty Secret
+                None if directive.var_name == "KYML_SECRET_DATA" => {
+                    return Err("KYML_SECRET_DATA has no value: there is no .secret.yml in the current directory".to_string());
+                }
+                None => {}
+            },
+        }
+    }
+    text.push_str(rest);
+    Ok(Filled::Line(text))
+}
+
+/// The first `{$...}` of a line. A `#` right before it belongs to it: that way an editor takes it for a comment.
 fn find_directive_bounds(line: &str) -> Option<(usize, usize)> {
-    let start = line.find("#{$").or_else(|| line.find("{$"))?;
-    let end_rel = line[start..].find('}')?;
-    Some((start, start + end_rel + 1))
+    let start = line.find("{$")?;
+    let end = start + line[start..].find('}')? + 1;
+    Some((if line[..start].ends_with('#') { start - 1 } else { start }, end))
 }
 
 fn parse_directive(directive_str: &str) -> Option<Directive> {
     let inner = directive_str.strip_prefix("#{$").or_else(|| directive_str.strip_prefix("{$"))?.strip_suffix('}')?;
 
-    let parts: Vec<&str> = inner.split(',').collect();
-    if parts.is_empty() {
-        return None;
-    }
-
-    let var_name = parts[0].trim().trim_start_matches('$').to_string();
-    let mut default_val = None;
+    let mut parts = inner.split(',');
+    let var_name = parts.next()?.trim().trim_start_matches('$').to_string();
+    let mut default_val: Option<String> = None;
     let mut action = None;
-
-    for part in &parts[1..] {
-        let p = part.trim();
-        if let Some(d) = p.strip_prefix("DEFAULT:") {
-            default_val = Some(d.trim().to_string());
-        } else if p == "DELETE_LINE" || p == "DELETE_BLOCK" {
-            action = Some(p.to_string());
+    for part in parts {
+        let word = part.trim();
+        if word == "DELETE_LINE" || word == "DELETE_BLOCK" {
+            action = Some(word.to_string());
+        } else if let (None, Some(value)) = (&default_val, part.trim_start().strip_prefix("DEFAULT:")) {
+            default_val = Some(value.to_string());
+        } else if let (Some(value), None) = (&mut default_val, &action) {
+            // A comma that belongs to the value
+            value.push(',');
+            value.push_str(part);
         }
     }
 
-    Some(Directive { var_name, default_val, action })
+    Some(Directive { var_name, default_val: default_val.map(|value| value.trim().to_string()), action })
 }
 
 fn get_indent(line: &str) -> usize {
@@ -534,286 +424,114 @@ fn get_indent(line: &str) -> usize {
     count
 }
 
-fn strip_indent_cols(line: &str, target_cols: usize) -> &str {
-    let mut cols = 0usize;
-    for (byte_idx, ch) in line.char_indices() {
-        if cols >= target_cols {
-            return &line[byte_idx..];
-        }
-        match ch {
-            ' ' => cols += 1,
-            '\t' => cols += 4,
-            _ => return &line[byte_idx..],
-        }
-    }
-    ""
+/// True only when the cluster says that exactly this Secret does not exist. Every other "not found" (the context, the
+/// namespace, the resource type, kubectl itself) is an error: taken for "no Secret yet", it would show every value as new.
+fn is_secret_missing(out: &str, name: &str) -> bool {
+    out.contains("(NotFound)") && out.contains(&format!("secrets \"{}\" not found", name))
 }
 
-pub(super) fn exec_kube_secret_diff(local_yaml: &str, cli_app_name: &str, cli_namespace: &str, cloud_sdk_container: &str) {
-    let local_map = parse_yaml_secret_map(local_yaml);
-
-    let mut app_name = cli_app_name.to_string();
-    let mut namespace = cli_namespace.to_string();
-
-    if app_name.is_empty() || namespace.is_empty() {
-        let envs = get_envs(&get_working_directory());
-        if app_name.is_empty()
-            && let Some(app) = envs.get("KYML_APP_NAME")
-        {
-            app_name = app.clone();
-        }
-        if namespace.is_empty()
-            && let Some(ns) = envs.get("KYML_NAMESPACE")
-        {
-            namespace = ns.clone();
-        }
+/// Compares the decoded values of one Secret manifest with the live Secret. Returns the text to show.
+pub(super) fn secret_diff(local_yaml: &str, name: &str, namespace: &str, target: &util::KubeTarget) -> Result<String, String> {
+    // kubectl reads the manifest, as it does for `apply`: YAML has many ways to write the same value. Nothing is created.
+    let command = format!("kubectl create --dry-run=client -o json{} -f -", namespace_flag(namespace));
+    let manifest = util::exec_kube_stdin(&command, local_yaml, target);
+    if manifest.is_err {
+        return Err(without_secret_values(manifest.text.trim()));
     }
+    let local = secret_values(&manifest.text)?;
 
-    if app_name.is_empty() || namespace.is_empty() {
-        let mut in_metadata = false;
-        for line in local_yaml.lines() {
-            let t = line.trim();
-            if t == "metadata:" {
-                in_metadata = true;
-                continue;
-            }
-            if in_metadata && !t.is_empty() && !line.starts_with(' ') && !line.starts_with('\t') {
-                in_metadata = false;
-            }
-            if in_metadata {
-                if t.starts_with("name:") && app_name.is_empty() {
-                    app_name = t.split_once(':').map(|(_, v)| unquote_env_value(v)).unwrap_or_default();
-                } else if t.starts_with("namespace:") && namespace.is_empty() {
-                    namespace = t.split_once(':').map(|(_, v)| unquote_env_value(v)).unwrap_or_default();
-                }
-            }
-        }
-    }
-
-    validate_kube_ident("secret name", &app_name);
-    if !namespace.is_empty() {
-        validate_kube_ident("namespace", &namespace);
-    }
-
-    let script = if namespace.is_empty() {
-        format!("kubectl get secret {} -o json", util::shell_single_quote(&app_name))
+    let script = format!("kubectl get secret {} -o json{}", util::shell_single_quote(name), namespace_flag(namespace));
+    let (err, out) = util::exec_kube(&script, target, false, false);
+    let cluster = if !err {
+        secret_values(&out)?
+    } else if is_secret_missing(&out, name) {
+        BTreeMap::new()
     } else {
-        format!("kubectl get secret {} -n {} -o json", util::shell_single_quote(&app_name), util::shell_single_quote(&namespace))
+        return Err(out.trim().to_string());
     };
+    Ok(compare_values(&cluster, &local))
+}
 
-    let (err, out) = util::exec_kube(&script, cloud_sdk_container, false, false);
-    if err && !out.contains("(NotFound)") && !out.to_lowercase().contains("not found") {
-        if !out.trim().is_empty() {
-            eprintln!("{}", color::red(out.trim()));
+fn compare_values(cluster: &BTreeMap<String, Vec<u8>>, local: &BTreeMap<String, Vec<u8>>) -> String {
+    let removed = |line: &String| color::red(&format!("-  {}", line));
+    let added = |line: &String| color::green(&format!("+  {}", line));
+    let mut blocks = Vec::new();
+    for key in cluster.keys().chain(local.keys()).collect::<BTreeSet<_>>() {
+        let mut lines = Vec::new();
+        match (cluster.get(key), local.get(key)) {
+            (Some(old), Some(new)) if old == new => continue,
+            (Some(old), Some(new)) => {
+                let (old_lines, new_lines) = (value_lines(old), value_lines(new));
+                lines.push(color::bold_red(key));
+                if old_lines == new_lines {
+                    lines.push(color::yellow(&format!("!  {}", line_break_difference(old, new))));
+                } else {
+                    let old_lines: Vec<&str> = old_lines.iter().map(String::as_str).collect();
+                    let new_lines: Vec<&str> = new_lines.iter().map(String::as_str).collect();
+                    lines.extend(compute_line_diff(&old_lines, &new_lines).into_iter().map(|op| match op {
+                        DiffOp::Equal(line) => format!("   {}", line),
+                        DiffOp::Delete(line) => removed(&line.to_string()),
+                        DiffOp::Insert(line) => added(&line.to_string()),
+                    }));
+                }
+            }
+            (Some(old), None) => {
+                lines.push(color::bold_red(key));
+                lines.extend(value_lines(old).iter().map(removed));
+            }
+            (None, new) => {
+                lines.push(color::bold_green(key));
+                lines.extend(new.map(|new| value_lines(new)).unwrap_or_default().iter().map(added));
+            }
         }
-        std::process::exit(1);
+        blocks.push(lines.join("\n"));
     }
-    let cluster_raw_map = if !err && !out.contains("(NotFound)") && !out.is_empty() { parse_secret_data(&out) } else { HashMap::new() };
+    if blocks.is_empty() { color::green("no changes in secret") } else { blocks.join("\n\n") }
+}
 
-    let mut cluster_map = HashMap::new();
-    for (k, v) in cluster_raw_map {
-        let decoded_bytes = base64_decode(&v);
-        let decoded_text = String::from_utf8_lossy(&decoded_bytes).to_string();
-        cluster_map.insert(k, decoded_text);
-    }
+/// Two values with the same lines that are not the same all the same: a program can stumble over that.
+fn line_break_difference(cluster: &[u8], local: &[u8]) -> String {
+    let has_crlf = |value: &[u8]| value.windows(2).any(|pair| pair == b"\r\n");
+    let what = match (has_crlf(cluster), has_crlf(local), cluster.ends_with(b"\n"), local.ends_with(b"\n")) {
+        (true, false, ..) => "Windows line breaks (CRLF) in the cluster, not in the manifest",
+        (false, true, ..) => "Windows line breaks (CRLF) in the manifest, not in the cluster",
+        (.., true, false) => "a line break at the end in the cluster, not in the manifest",
+        (.., false, true) => "a line break at the end in the manifest, not in the cluster",
+        _ => "their number or kind",
+    };
+    format!("only line breaks differ: {}", what)
+}
 
-    let mut all_keys: Vec<String> = local_map.keys().chain(cluster_map.keys()).cloned().collect();
-    all_keys.sort();
-    all_keys.dedup();
-
-    let mut diff_blocks = Vec::new();
-
-    for key in all_keys {
-        let in_cluster = cluster_map.contains_key(&key);
-        let in_local = local_map.contains_key(&key);
-
-        if in_cluster && !in_local {
-            let cluster_text = &cluster_map[&key];
-            let mut lines = vec![color::bold_red(&key)];
-            for line in cluster_text.lines() {
-                lines.push(color::red(&format!("-  {}", line)));
-            }
-            diff_blocks.push(lines.join("\n"));
-        } else if !in_cluster && in_local {
-            let local_text = &local_map[&key];
-            let mut lines = vec![color::bold_green(&key)];
-            for line in local_text.lines() {
-                lines.push(color::green(&format!("+  {}", line)));
-            }
-            diff_blocks.push(lines.join("\n"));
+/// kubectl puts the whole patch into its message when the cluster refuses a change, and old clusters answer with a piece
+/// of what they could not read. For a Secret that is its content, and messages end up in logs.
+pub(super) fn without_secret_values(message: &str) -> String {
+    const PATCH: &str = "applying patch:";
+    const PIECE: &str = "error found in #";
+    let mut text = String::new();
+    let mut rest = message;
+    while let Some(at) = rest.find(PATCH) {
+        let (before, after) = rest.split_at(at + PATCH.len());
+        // Behind `to:` stands which object it was for
+        let (patch, next) = after.split_at(after.find("\nto:\n").unwrap_or(after.len()));
+        let object = next.split("\nfor:").next().unwrap_or_default();
+        text.push_str(before);
+        text.push_str(if object.contains("Kind=") && !object.contains("Kind=Secret\"") {
+            patch
         } else {
-            let cluster_text = &cluster_map[&key];
-            let local_text = &local_map[&key];
+            "\n(left out: values of the Secret)"
+        });
+        rest = next;
+    }
+    text.push_str(rest);
 
-            if cluster_text != local_text {
-                let c_lines: Vec<&str> = cluster_text.lines().collect();
-                let l_lines: Vec<&str> = local_text.lines().collect();
-                let ops = compute_line_diff(&c_lines, &l_lines);
-                let has_diff = ops.iter().any(|op| !matches!(op, DiffOp::Equal(_)));
-                if !has_diff {
-                    continue;
-                }
-
-                let mut lines = vec![color::bold_red(&key)];
-                for op in ops {
-                    match op {
-                        DiffOp::Equal(l) => lines.push(format!("   {}", l)),
-                        DiffOp::Delete(l) => lines.push(color::red(&format!("-  {}", l))),
-                        DiffOp::Insert(l) => lines.push(color::green(&format!("+  {}", l))),
-                    }
-                }
-                diff_blocks.push(lines.join("\n"));
-            }
+    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    for line in lines.iter_mut().filter(|line| line.contains("as a Secret:")) {
+        if let Some(at) = line.find(PIECE) {
+            line.truncate(at);
+            line.push_str("(left out: values of the Secret)");
         }
     }
-
-    if diff_blocks.is_empty() {
-        util::print(color::green("no changes in secret"));
-    } else {
-        util::print(diff_blocks.join("\n\n"));
-    }
-}
-
-/// Joins the (indent-stripped) lines of a YAML folded block scalar (`>` / `>-`): line breaks between
-/// ordinary lines become spaces, a blank line becomes a newline, and more-indented lines keep their breaks.
-fn fold_yaml_block(lines: &[&str]) -> String {
-    let mut out = String::new();
-    let mut prev_text = false;
-    for line in lines {
-        if line.is_empty() {
-            out.push('\n');
-            prev_text = false;
-            continue;
-        }
-        let more_indented = line.starts_with(' ') || line.starts_with('\t');
-        if prev_text && !more_indented {
-            out.push(' ');
-        } else if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(line);
-        prev_text = !more_indented;
-    }
-    out
-}
-
-pub(super) fn parse_yaml_secret_map(yaml_content: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let lines: Vec<&str> = yaml_content.lines().collect();
-
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim();
-
-        if trimmed == "stringData:" || trimmed.starts_with("stringData:") {
-            let base_indent = get_indent(line);
-            i += 1;
-
-            while i < lines.len() {
-                let curr_line = lines[i];
-                let curr_trim = curr_line.trim();
-
-                if curr_trim.is_empty() || curr_trim.starts_with('#') {
-                    i += 1;
-                    continue;
-                }
-
-                let curr_indent = get_indent(curr_line);
-                if curr_indent <= base_indent {
-                    break;
-                }
-
-                if let Some((k, v)) = curr_trim.split_once(':') {
-                    let key = unquote_env_value(k);
-                    let val_str = v.trim();
-
-                    if val_str == "|" || val_str == "|-" || val_str == ">" || val_str == ">-" {
-                        let key_indent = curr_indent;
-                        let strip_trailing_nl = val_str.ends_with('-');
-                        let is_folded = val_str.starts_with('>');
-                        i += 1;
-                        let mut block_lines = Vec::new();
-                        let mut block_indent = None;
-
-                        while i < lines.len() {
-                            let b_line = lines[i];
-                            if b_line.trim().is_empty() {
-                                block_lines.push("");
-                                i += 1;
-                                continue;
-                            }
-                            let b_indent = get_indent(b_line);
-                            if b_indent <= key_indent {
-                                break;
-                            }
-                            if block_indent.is_none() {
-                                block_indent = Some(b_indent);
-                            }
-                            let b_indent_val = block_indent.unwrap();
-                            let content_line = strip_indent_cols(b_line, b_indent_val);
-                            block_lines.push(content_line);
-                            i += 1;
-                        }
-
-                        // Trim trailing blank lines for standard YAML clip/strip chomping
-                        while block_lines.last().is_some_and(|l| l.is_empty()) {
-                            block_lines.pop();
-                        }
-                        let mut text = if is_folded { fold_yaml_block(&block_lines) } else { block_lines.join("\n") };
-                        if !strip_trailing_nl && !text.is_empty() {
-                            text.push('\n');
-                        }
-                        map.insert(key, text);
-                        continue;
-                    } else {
-                        let clean_val = unquote_env_value(val_str);
-                        map.insert(key, clean_val);
-                        i += 1;
-                        continue;
-                    }
-                }
-
-                i += 1;
-            }
-            continue;
-        }
-
-        if trimmed == "data:" || trimmed.starts_with("data:") {
-            let base_indent = get_indent(line);
-            i += 1;
-
-            while i < lines.len() {
-                let curr_line = lines[i];
-                let curr_trim = curr_line.trim();
-
-                if curr_trim.is_empty() || curr_trim.starts_with('#') {
-                    i += 1;
-                    continue;
-                }
-
-                let curr_indent = get_indent(curr_line);
-                if curr_indent <= base_indent {
-                    break;
-                }
-
-                if let Some((k, v)) = curr_trim.split_once(':') {
-                    let key = k.trim().trim_matches('"').trim_matches('\'').to_string();
-                    let val_str = v.trim().trim_matches('"').trim_matches('\'');
-                    let decoded_bytes = base64_decode(val_str);
-                    let text = String::from_utf8_lossy(&decoded_bytes).to_string();
-                    map.insert(key, text);
-                }
-
-                i += 1;
-            }
-            continue;
-        }
-
-        i += 1;
-    }
-
-    map
+    lines.join("\n")
 }
 
 enum DiffOp<'a> {
@@ -822,7 +540,25 @@ enum DiffOp<'a> {
     Insert(&'a str),
 }
 
+/// More than this many comparisons (a megabyte of short lines on both sides) would need too much memory
+const MAX_COMPARISONS: usize = 4_000_000;
+
 fn compute_line_diff<'a>(before: &[&'a str], after: &[&'a str]) -> Vec<DiffOp<'a>> {
+    let start = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+    let end = before[start..].iter().rev().zip(after[start..].iter().rev()).take_while(|(a, b)| a == b).count();
+    let (head, tail) = (&before[..start], &before[before.len() - end..]);
+    let (before, after) = (&before[start..before.len() - end], &after[start..after.len() - end]);
+
+    let changed = if before.len() * after.len() > MAX_COMPARISONS {
+        before.iter().map(|line| DiffOp::Delete(line)).chain(after.iter().map(|line| DiffOp::Insert(line))).collect()
+    } else {
+        compare_lines(before, after)
+    };
+    let equal = |lines: &[&'a str]| lines.iter().map(|line| DiffOp::Equal(line)).collect::<Vec<_>>();
+    equal(head).into_iter().chain(changed).chain(equal(tail)).collect()
+}
+
+fn compare_lines<'a>(before: &[&'a str], after: &[&'a str]) -> Vec<DiffOp<'a>> {
     let m = before.len();
     let n = after.len();
     let mut dp = vec![vec![0usize; n + 1]; m + 1];
@@ -862,6 +598,11 @@ fn compute_line_diff<'a>(before: &[&'a str], after: &[&'a str]) -> Vec<DiffOp<'a
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    fn values(list: &[(&str, &str)]) -> BTreeMap<String, Vec<u8>> {
+        list.iter().map(|(key, value)| (key.to_string(), value.as_bytes().to_vec())).collect()
+    }
 
     #[test]
     fn test_replace_env_vars_single_pass_no_secret_corruption() {
@@ -871,12 +612,12 @@ mod tests {
         envs.insert("KYML_NAMESPACE".to_string(), "prod".to_string());
 
         let template = "name: ${APP}\nns: $KYML_NAMESPACE\nkeep_bare: APP\nkeep_longer: $APP_PORT\nval: $SECRET\nutf8: café\n";
-        let rendered = replace_env_vars_in_text(template.to_string(), &envs);
+        let rendered = replace_env_vars_in_text(template, &mut |key| Ok(envs.get(key).cloned())).unwrap();
         assert_eq!(rendered, "name: billing\nns: prod\nkeep_bare: APP\nkeep_longer: $APP_PORT\nval: p@ss$APP/123\nutf8: café\n");
     }
 
     #[test]
-    fn test_parse_secret_data_ignores_last_applied_annotation() {
+    fn test_secret_values() {
         let json = r#"{
             "apiVersion": "v1",
             "kind": "Secret",
@@ -891,29 +632,134 @@ mod tests {
                 "API_KEY": "a2V5MTIz"
             }
         }"#;
-        let data = parse_secret_data(json);
-        assert_eq!(data.len(), 2);
-        assert_eq!(data.get("DB_PASS").map(String::as_str), Some("c2VjcmV0"));
-        assert_eq!(data.get("API_KEY").map(String::as_str), Some("a2V5MTIz"));
-        assert!(!data.contains_key("STALE"));
+        assert_eq!(secret_values(json).unwrap(), values(&[("API_KEY", "key123"), ("DB_PASS", "secret")]));
+
+        // A manifest: what is in `stringData` wins, and an empty value stays a value
+        let json = r#"{"data": {"A": "b2xk", "B": "bGl\n2ZQ==", "C": null}, "stringData": {"A": "new\n"}}"#;
+        assert_eq!(secret_values(json).unwrap(), values(&[("A", "new\n"), ("B", "live"), ("C", "")]));
     }
 
     #[test]
-    fn test_parse_yaml_secret_map_utf8_tabs_and_chomping() {
-        let yaml = "apiVersion: v1\nkind: Secret\nstringData:\n\tUTF8_KEY: \"café-🔑\"\n  BLOCK_KEEP: |\n\t\tline1-é\n\t\tline2\n  BLOCK_STRIP: |-\n    exact-no-nl\n";
-        let map = parse_yaml_secret_map(yaml);
-        assert_eq!(map.get("UTF8_KEY").map(String::as_str), Some("café-🔑"));
-        assert_eq!(map.get("BLOCK_KEEP").map(String::as_str), Some("line1-é\nline2\n"));
-        assert_eq!(map.get("BLOCK_STRIP").map(String::as_str), Some("exact-no-nl"));
+    fn test_an_answer_that_is_not_a_secret_is_an_error() {
+        assert!(secret_values("<html>sign in</html>\n").unwrap_err().contains("<html>sign in</html>"));
+        assert!(secret_values("").unwrap_err().contains("nothing"));
+        assert!(secret_values(r#"{"data":{"KEY":"%%%"}}"#).unwrap_err().contains("'KEY'"));
+        // `PORT: 5432` without quotes: `apply` would not empty it, but fail. The value is not in the message.
+        for (value, what) in [("5432", "a number"), ("true", "true or false"), ("[1]", "a list"), (r#"{"a": "b"}"#, "a list or a map")] {
+            for field in ["data", "stringData"] {
+                let error = secret_values(&format!(r#"{{"{field}": {{"A": "eA==", "PORT": {value}}}}}"#)).unwrap_err();
+                assert!(error.contains("'PORT' is") && error.contains(what) && error.contains("in quotes"), "{error}");
+                assert!(!error.contains("5432"), "{error}");
+            }
+        }
+        assert!(secret_values(r#"{"kind":"Secret"}"#).unwrap().is_empty(), "a Secret without any value");
     }
 
     #[test]
-    fn test_parse_yaml_secret_map_folded_blocks() {
-        let yaml = "stringData:\n  FOLD: >\n    one\n    two\n\n    three\n  FOLD_STRIP: >-\n    a\n    b\n  FOLD_INDENT: >\n    text\n      kept as is\n    more\n";
-        let map = parse_yaml_secret_map(yaml);
-        assert_eq!(map.get("FOLD").map(String::as_str), Some("one two\nthree\n"));
-        assert_eq!(map.get("FOLD_STRIP").map(String::as_str), Some("a b"));
-        assert_eq!(map.get("FOLD_INDENT").map(String::as_str), Some("text\n  kept as is\nmore\n"));
+    fn test_only_this_missing_secret_counts_as_missing() {
+        assert!(is_secret_missing("Error from server (NotFound): secrets \"demo-api\" not found\n", "demo-api"));
+        for other in [
+            "Error from server (NotFound): secrets \"other\" not found",
+            "Error from server (NotFound): namespaces \"rc\" not found",
+            "Error from server (NotFound): the server could not find the requested resource",
+            "error: context \"demo\" does not exist",
+            "sh: 1: kubectl: not found",
+        ] {
+            assert!(!is_secret_missing(other, "demo-api"), "{}", other);
+        }
+    }
+
+    /// The colors stand for removed and added, so they are left out here.
+    fn compared(cluster: &[(&str, &str)], local: &[(&str, &str)]) -> String {
+        let text = compare_values(&values(cluster), &values(local));
+        let parts = text.split('\x1b').enumerate().map(|(i, t)| if i == 0 { t } else { t.split_once('m').map_or(t, |(_, rest)| rest) });
+        parts.collect()
+    }
+
+    #[test]
+    fn test_compare_values_shows_every_difference() {
+        assert_eq!(compared(&[("A", "1")], &[("A", "1")]), "no changes in secret");
+        assert_eq!(compared(&[("A", "1"), ("OLD", "x\ny")], &[("A", "2"), ("NEW", "z")]), "A\n-  1\n+  2\n\nNEW\n+  z\n\nOLD\n-  x\n-  y");
+        assert_eq!(compared(&[("A", "one\ntwo\nthree")], &[("A", "one\n2\nthree")]), "A\n   one\n-  two\n+  2\n   three");
+
+        // The same lines, but `apply` changes the value
+        assert_eq!(
+            compared(&[("A", "x\n")], &[("A", "x")]),
+            "A\n!  only line breaks differ: a line break at the end in the cluster, not in the manifest"
+        );
+        assert!(compared(&[("A", "x")], &[("A", "x\n")]).ends_with("a line break at the end in the manifest, not in the cluster"));
+        assert!(compared(&[("A", "x\r\ny")], &[("A", "x\ny")]).ends_with("Windows line breaks (CRLF) in the cluster, not in the manifest"));
+
+        // Two files that are no text
+        let file = |byte: u8| BTreeMap::from([("KEYSTORE".to_string(), vec![0xff, byte])]);
+        let text = compare_values(&file(1), &file(2));
+        assert_eq!(text.matches("(no text: 2 bytes, sha256 ").count(), 2, "{}", text);
+        assert!(compare_values(&file(1), &file(1)).contains("no changes"));
+    }
+
+    #[test]
+    fn test_compare_long_values() {
+        let lines = |from: usize| (from..from + 3000).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
+        let text = compared(&[("A", &lines(0))], &[("A", &lines(5000))]);
+        assert_eq!((text.matches("-  ").count(), text.matches("+  ").count()), (3000, 3000));
+        // One changed line in a long value is one change
+        let changed = lines(0).replace("\n1500\n", "\nnew\n");
+        let text = compared(&[("A", &lines(0))], &[("A", &changed)]);
+        assert_eq!((text.matches("-  ").count(), text.matches("+  ").count()), (1, 1));
+    }
+
+    #[test]
+    fn test_messages_do_not_show_the_values_of_a_secret() {
+        let refused = |kind: &str| {
+            format!(
+                "Error from server (Invalid): error when applying patch:\n{{\"stringData\":{{\"DB_PASS\":\"hunter2\"}}}}\nto:\n\
+                 Resource: \"/v1, Resource=x\", GroupVersionKind: \"/v1, Kind={}\"\nName: \"demo\", Namespace: \"prod\"\n\
+                 for: \"STDIN\": error when patching \"STDIN\": \"demo\" is invalid: data: Forbidden: field is immutable\n",
+                kind
+            )
+        };
+        let shown = without_secret_values(&refused("Secret"));
+        assert!(!shown.contains("hunter2") && shown.contains("applying patch:\n(left out: values of the Secret)\nto:\n"), "{}", shown);
+        assert!(shown.contains("field is immutable"), "{}", shown);
+        // Anything else is shown in full, and in a list each object by itself
+        assert_eq!(without_secret_values(&refused("ConfigMap")), refused("ConfigMap"));
+        let both = format!("{}{}{}", refused("ConfigMap"), refused("Secret"), refused("SealedSecret"));
+        assert_eq!(without_secret_values(&both).matches("hunter2").count(), 2);
+        // Cut off in the middle
+        assert!(!without_secret_values("error when applying patch:\n{\"DB_PASS\":\"hunter2\"").contains("hunter2"));
+
+        let old_cluster = "Error from server (BadRequest): Secret in version \"v1\" cannot be handled as a Secret: v1.Secret.StringData: \
+                           ReadString: expects \" or n, but found 5, error found in #10 byte of ...|hunter2|...\nnext";
+        let shown = without_secret_values(old_cluster);
+        assert!(!shown.contains("hunter2") && shown.contains("expects \" or n") && shown.ends_with("\nnext"), "{}", shown);
+    }
+
+    fn filled(text: &str) -> String {
+        let known = [("KYML_A", "a"), ("KYML_B", "b"), ("KYML_ON", "true"), ("KYML_EMPTY", "")];
+        let mut value_of = |key: &str| Ok(known.iter().find(|(name, _)| *name == key).map(|(_, value)| value.to_string()));
+        process_block_directives(text, &mut value_of).unwrap()
+    }
+
+    #[test]
+    fn test_directives() {
+        assert_eq!(filled("name: {$KYML_A}\nport: \"{$KYML_X, DEFAULT: 80}\" # note\n"), "name: a\nport: \"80\" # note\n");
+        assert_eq!(filled("one: 1\ntwo: {$KYML_X, DELETE_LINE}\nthree: {$KYML_EMPTY,DELETE_LINE}\nfour: 4"), "one: 1\nfour: 4");
+        let block = |name: &str| filled(&format!("a: #{{${},DELETE_BLOCK}}\n  b: 1\n\n  c:\n    d: 2\ne: 3\n", name));
+        assert_eq!(block("KYML_ON"), "a:\n  b: 1\n\n  c:\n    d: 2\ne: 3\n");
+        assert_eq!(block("KYML_X"), "e: 3\n");
+        assert_eq!(filled("#{$KYML_ON,DELETE_BLOCK}\n  b: 1\n"), "  b: 1\n");
+    }
+
+    #[test]
+    fn test_several_directives_in_a_line_and_commas_in_a_default() {
+        assert_eq!(filled("host: {$KYML_A}-{$KYML_B, DEFAULT:x}.{$KYML_X, DEFAULT:y}"), "host: a-b.y");
+        assert_eq!(filled("a: {$KYML_X}{$KYML_A}|{$KYML_X}|"), "a: a||");
+        assert_eq!(filled("a: {$KYML_A} {$KYML_X, DELETE_LINE}\nb: 1"), "b: 1");
+        assert_eq!(filled("hosts: {$KYML_X, DEFAULT:a.example,b.example}"), "hosts: a.example,b.example");
+        assert_eq!(filled("hosts: {$KYML_X, DEFAULT:a.example, b.example , DELETE_LINE}"), "hosts: a.example, b.example");
+        assert_eq!(filled("a: {$KYML_X, DELETE_LINE, DEFAULT:1,2}"), "a: 1");
+        // Not one of ours, or not closed
+        assert_eq!(filled("a: {$KYML_A} {KYML_B} {$KYML_B"), "a: a {KYML_B} {$KYML_B");
     }
 
     #[test]
