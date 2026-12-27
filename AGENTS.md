@@ -64,7 +64,7 @@ DEVBOX_PROJECT_CWD="$(git rev-parse --show-toplevel)" devbox run --config ~/.dev
 ## Code Quality, Formatting & Security Rules
 
 - **Formatting:** Always respect `rustfmt.toml` (`max_width = 140`, `use_small_heuristics = "Max"`). Run `cargo fmt --check` and `cargo clippy` via Devbox Rust `1.100` before finishing code changes.
-- **Tests:** Run `cargo test -q -- --test-threads=1` via Devbox Rust `1.100` after any change of Rust source or `.taskfile`.
+- **Tests:** Run `cargo test -q -- --test-threads=1` via Devbox Rust `1.100` after any change of Rust source or `.taskfile`. Every test has to pass on macOS and on Linux, because `./.taskfile upload` runs them on both. What is different on macOS: "Tests" in `md/01-cli-overview-and-architecture.md`.
 - **Secrets Hygiene:** Never commit unencrypted `.secret.yml` or `.secret.yaml` files. Encrypted secret files must begin with `# SQUIRREL:ENCRYPTED:v1:` (verified via `sq y-secret`).
 - **`.taskfile`:** Releases are made from a Mac and from Linux. Everything in it has to work with bash 3.2 and the BSD tools of macOS, and with bash 5 and the GNU tools of Linux. Its tests are in `tests/taskfile.rs`.
 - **Release Profile:** Keep `[profile.release]` optimizations (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`) intact for compact CLI binaries.

@@ -4470,7 +4470,8 @@ ConditionTimestamp=Sat 2026-12-12 15:56:00 UTC\n";
         s.docker_installed = true;
         s.docker_running = true;
         let epoch = s.epoch;
-        assert!(find(&review(&s), "container states need root or the docker group (run without --no-sudo)").unchecked);
+        // how to get it depends on whether this machine has sudo (`finding::unchecked`)
+        assert!(find(&review(&s), "container states need root or the docker group (run ").unchecked);
 
         let up = |name: &str| docker::Container { started: Some(epoch - 5 * 86_400), ..container(name, "running") };
         s.containers = Some(vec![up("web"), up("db"), container("job", "created")]);

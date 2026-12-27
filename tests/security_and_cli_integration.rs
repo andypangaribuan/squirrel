@@ -42,8 +42,14 @@ fn sq_bin() -> &'static str {
 
 fn sq_cmd(home: &Path, cwd: &Path) -> Command {
     let mut cmd = Command::new(sq_bin());
-    cmd.current_dir(cwd).env("HOME", home).env("NO_COLOR", "1");
+    without_own_settings(cmd.current_dir(cwd), home).env("NO_COLOR", "1");
     cmd
+}
+
+/// What the person who runs the tests has set stays out: git settings that sign every commit, a cluster, colors.
+fn without_own_settings<'a>(cmd: &'a mut Command, home: &Path) -> &'a mut Command {
+    let kept = ["PATH", "TMPDIR"].into_iter().filter_map(|name| Some((name, std::env::var_os(name)?)));
+    cmd.env_clear().envs(kept).env("HOME", home).env("XDG_CONFIG_HOME", home.join(".config")).env("GIT_CONFIG_NOSYSTEM", "1")
 }
 
 fn run_sq_with_stdin(home: &Path, cwd: &Path, args: &[&str], stdin_bytes: &[u8]) -> Output {
@@ -62,7 +68,7 @@ fn run_sq_with_stdin(home: &Path, cwd: &Path, args: &[&str], stdin_bytes: &[u8])
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Output {
-    let out = Command::new("git")
+    let out = without_own_settings(&mut Command::new("git"), &cwd.join("no-home"))
         .current_dir(cwd)
         .env("GIT_AUTHOR_NAME", "Test User")
         .env("GIT_AUTHOR_EMAIL", "test@example.com")

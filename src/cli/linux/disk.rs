@@ -2997,7 +2997,8 @@ status 0
         let ro = keyed(&f, "read-only:/data").unwrap();
         assert_eq!(ro.level, Level::Fail);
         assert!(
-            ro.message.starts_with("/data is read-only since 2026-12-24 ") && ro.message.contains("programs can't save anything there")
+            // the 23rd in America
+            ro.message.starts_with("/data is read-only since 2026-12-2") && ro.message.contains("programs can't save anything there")
         );
         let (message, text) = (ro.message.clone(), details(ro));
         assert!(text.contains("EXT4-fs (vdb1): Remounting filesystem read-only") && text.contains("Detected aborted journal"), "{}", text);

@@ -440,13 +440,20 @@ fn process_files(pids: &[u32]) -> HashMap<u32, (String, String)> {
         };
         return pids.iter().map(|pid| (*pid, (link(pid, "exe"), link(pid, "cwd")))).collect();
     }
+    asked_process_files(pids)
+}
+
+/// Without `/proc`, as on macOS: from `ps` and `lsof`.
+fn asked_process_files(pids: &[u32]) -> HashMap<u32, (String, String)> {
     let list = pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
-    let exes = capture("ps", &["-ww", "-o", "pid=,comm=", "-p", &list]).unwrap_or_default();
+    // one -o for each column: with a list, some systems take the rest of it for a header text
+    let exes = capture("ps", &["-ww", "-o", "pid=", "-o", "comm=", "-p", &list]).unwrap_or_default();
     let cwds = capture("lsof", &["-a", "-d", "cwd", "-p", &list, "-F", "pn"]).unwrap_or_default();
     parse_process_files(&exes, &cwds)
 }
 
-/// macOS: `ps -o pid=,comm=` prints the full path of the executable, `lsof -d cwd -F pn` the working directory.
+/// macOS: `ps -o comm=` prints the program the way it was started, an app with its full path, and `lsof -d cwd -F pn` the
+/// working directory.
 fn parse_process_files(ps: &str, lsof: &str) -> HashMap<u32, (String, String)> {
     let mut files: HashMap<u32, (String, String)> = HashMap::new();
     for line in ps.lines() {
@@ -687,6 +694,12 @@ mod tests {
         assert_eq!(describe_files("/home/andyx/server", "/", home), "/home/andyx/server");
         assert_eq!(describe_files("", "/home/andy", home), "in ~");
         assert_eq!(describe_files("", "", home), "");
+
+        // the real `ps`: every system has it, and prints at least the first letters of the name of this test program
+        let me = std::process::id();
+        let exe = asked_process_files(&[me]).remove(&me).unwrap_or_default().0;
+        let name: String = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().chars().take(8).collect();
+        assert!(exe.rsplit('/').next().unwrap().starts_with(&name), "{:?} is not {}", exe, name);
 
         assert_eq!(full_name("partner-dashboa", "/srv/partner-dashboard (deleted)"), "partner-dashboard");
         assert_eq!(full_name("MainThread", "/usr/bin/python3"), "MainThread");

@@ -64,7 +64,8 @@ function main {
 
   case "$selected" in
     check) __run_devbox sh -c 'cargo check && cargo build && cargo clippy && cargo fmt --check' ;;
-    test)  __run_devbox cargo test -q -- --test-threads=1 ;;
+    # all of them, also after a failure: one run tells everything that is wrong on this machine
+    test)  __run_devbox cargo test -q --no-fail-fast -- --test-threads=1 ;;
     spell) spell-rs ;;
     docs)  devbox run --config docs/guide/devbox.json -- "$PWD/docs/guide/build.sh" ;;
     clean) __run_devbox cargo clean ;;

@@ -204,7 +204,7 @@ fn test_upload_only_takes_binaries_built_from_this_code() {
     let build = |instead_of_a_build: &str| {
         lab.functions(&format!(
             "__run_devbox() {{ mkdir -p \"${{built%/*}}\" && cp \"$SQ\" \"$built\"; {}; }}; __verify_macos_portable() {{ :; }}; \
-             __build_release \"$(__native_asset)\"",
+             codesign() {{ :; }}; __build_release \"$(__native_asset)\"",
             instead_of_a_build
         ))
     };

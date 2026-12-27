@@ -351,8 +351,9 @@ fn local_addresses(bind: &str, port: u16) -> Vec<std::net::SocketAddr> {
 fn probe(bind: &str, port: u16, patience: Duration, go_on: &dyn Fn() -> bool) -> Probe {
     let connect = |a| TcpStream::connect_timeout(&a, Duration::from_millis(300)).ok();
     let Some(mut stream) = local_addresses(bind, port).into_iter().find_map(connect) else { return Probe::Refused };
+    // macOS refuses that for a connection which the other side has reset by now
     if stream.set_read_timeout(Some(Duration::from_millis(100))).is_err() {
-        return Probe::Open;
+        return Probe::Closed;
     }
     let until = Instant::now() + patience;
     while Instant::now() < until && go_on() {
@@ -368,11 +369,20 @@ fn probe(bind: &str, port: u16, patience: Duration, go_on: &dyn Fn() -> bool) ->
 
 /// Does another program have the local port? The worker would take its answers for those of the tunnel.
 fn port_in_use(item: &TunnelItem) -> bool {
+    port_taken(item, cfg!(target_os = "linux"))
+}
+
+/// `by_opening`: whoever can open the port himself is the only one who has it. That is only true on Linux: elsewhere, one
+/// program can have it on every address and another one on a single address. macOS would also ask the user whether sq may
+/// take connections from other machines. So there, a connection has to tell whether somebody answers.
+fn port_taken(item: &TunnelItem, by_opening: bool) -> bool {
     let answers = || probe(&item.local_bind, item.local_port, Duration::ZERO, &|| true) != Probe::Refused;
+    if !by_opening {
+        return answers();
+    }
     let bind = item.bind_address();
     match TcpListener::bind((bind.trim_matches(['[', ']']), item.local_port)) {
-        // elsewhere than on Linux, one program can have the port on every address and another one on a single address
-        Ok(_) => !cfg!(target_os = "linux") && answers(),
+        Ok(_) => false,
         Err(e) if e.kind() == ErrorKind::AddrInUse => true,
         Err(_) => answers(),
     }
@@ -949,10 +959,11 @@ mod tests {
         }
         assert_eq!(is_served(port), cfg!(target_os = "linux").then_some(true));
         let item = TunnelItem { local_bind: "127.0.0.1".into(), local_port: port, ..Default::default() };
-        assert!(port_in_use(&item));
+        // both ways on every system, so that a mistake in the one for macOS shows on Linux too
+        assert!(port_taken(&item, true) && port_taken(&item, false) && port_in_use(&item));
         drop(listener);
         assert_eq!(probe("127.0.0.1", port, patience, &|| true), Probe::Refused);
-        assert!(!port_in_use(&item));
+        assert!(!port_taken(&item, true) && !port_taken(&item, false) && !port_in_use(&item));
         assert_eq!(is_served(port), cfg!(target_os = "linux").then_some(false));
     }
 

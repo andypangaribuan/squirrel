@@ -219,6 +219,8 @@ impl Home {
 
     fn sq(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sq"));
+        // nothing that the person who runs the tests has set: colors, another Docker
+        c.env_clear().envs(std::env::var_os("TMPDIR").map(|dir| ("TMPDIR", dir)));
         c.arg("tunnel").args(args).env("HOME", self.dir.join("home")).env("SQ_STAGE", self.dir.join("stage")).env("NO_COLOR", "1");
         c.env("PATH", format!("{}:/usr/bin:/bin", self.dir.join("bin").display())).stdin(Stdio::null());
         c
@@ -304,9 +306,10 @@ impl Database {
 
 fn ask(port: u16) -> String {
     let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    // before anything is sent: macOS refuses it once the connection is over
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     c.write_all(b"hello").unwrap();
     let mut answer = String::new();
-    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let _ = c.read_to_string(&mut answer);
     answer
 }
@@ -571,10 +574,11 @@ fn docker_opens_its_port_on_the_host_only() {
     } else {
         assert!(!run.contains("--network"), "{}", run);
     }
-    let container: i32 = home.seen("container-sql").parse().unwrap_or(0);
+    let container: i32 = home.seen("container-sq-tunnel-sql").parse().unwrap();
+    assert!(alive(container));
     let (code, text) = home.run(&["stop", "sql"]);
     assert_eq!(code, 0, "{}", text);
-    assert!(container == 0 || !alive(container));
+    assert!(!alive(container));
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
 
     // Docker refuses to share the network: the old way still works

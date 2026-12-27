@@ -138,7 +138,7 @@ DEVBOX_PROJECT_CWD="${root_dir}" devbox run --config ~/.devbox/global/rust-1.100
 | Task | Action |
 | :--- | :--- |
 | `./.taskfile check` | Runs `cargo check && cargo build && cargo clippy && cargo fmt --check` via Devbox `rust-1.100` |
-| `./.taskfile test` | Runs `cargo test -q -- --test-threads=1` via Devbox `rust-1.100`: unit tests and `tests/*.rs` (see [Tests](#tests)) |
+| `./.taskfile test` | Runs `cargo test -q --no-fail-fast -- --test-threads=1` via Devbox `rust-1.100`: unit tests and `tests/*.rs` (see [Tests](#tests)). It goes on after a failure, so one run shows everything that is wrong on this machine |
 | `./.taskfile debug` | Builds debug binary (`target/debug/sq`) |
 | `./.taskfile release` | macOS only (refuses on Linux: use `release-linux`). Builds portable macOS release binary (using native `/usr/bin/cc` + Apple SDK, `MACOSX_DEPLOYMENT_TARGET=11.0`, `-Wl,-dead_strip_dylibs`), verifies system-only dylibs via `otool -L`, ad-hoc signs with `codesign`, moves to `.releases/sq-darwin-arm64` (see [Release binaries](#release-binaries)), cleans `target/` |
 | `./.taskfile release-linux [x86_64\|aarch64]` | Cross-compiles static musl binaries (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`; both by default) to `.releases/sq-linux-<arch>` via `cross`, always the same version of it, on every machine (`CROSS_REV` in `.taskfile`) (see [Release binaries](#release-binaries)) |
@@ -164,6 +164,13 @@ DEVBOX_PROJECT_CWD="${root_dir}" devbox run --config ~/.devbox/global/rust-1.100
 | `tests/tunnel.rs` | `sq tunnel` from start to stop, with the test program itself in place of `ssh` and `docker` |
 
 No test reads the real home folder, reaches a cluster, a container or the internet, or changes this machine. They run on macOS and Linux; a few that need Linux tools (`timeout`, `setsid`, `find -printf`, `/proc`) are left out on macOS.
+
+`upload` runs all of them on the machine it is started on, so a test that only works on Linux stops a release from the Mac. What is different there:
+
+- A path has at most 1,023 bytes, upper and lower case are the same in file names, and the temporary folder is behind a link (`/var` → `/private/var`).
+- Two programs can have the same port, one on every address (`0.0.0.0`) and one on a single address.
+- There is no `/proc`, and `sh` and `bash` are bash 3.2.
+- The person who runs the tests has settings of their own: Docker Desktop or a Docker context, git settings, variables like `KUBECONFIG` and `SQ_COLOR`, another time zone. No test may depend on them.
 
 ### Release binaries
 

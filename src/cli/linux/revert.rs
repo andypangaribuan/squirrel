@@ -963,7 +963,8 @@ mod tests {
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("units")).unwrap();
             std::fs::create_dir_all(root.join("revert/ssh")).unwrap();
-            Lab { root }
+            // the kernel names an open file by its real path, and the temporary folder can be behind a link
+            Lab { root: root.canonicalize().unwrap() }
         }
 
         fn path(&self, name: &str) -> String {

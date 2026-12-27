@@ -303,17 +303,27 @@ mod tests {
         std::fs::write(root.join("conf/long"), "x".repeat(300_000)).unwrap();
         let found = files("text", &["/conf/long".to_string(), "/etc/b.conf".to_string()]);
         assert_eq!((found.list.len(), found.cut), (2, true));
-        // the limits hold for all parts together, not for each of them
-        let deep = format!("{}/", "x".repeat(200)).repeat(10);
-        std::fs::create_dir_all(root.join(&deep)).unwrap();
-        std::fs::write(root.join(&deep).join("a"), "y".repeat(200_000)).unwrap();
-        (0..50).for_each(|i| std::fs::write(root.join(&deep).join(format!("{}.x", i)), "x").unwrap());
-        let long = |tail: String| format!("/{}{}", deep, tail);
-        let found = files("text", &(0..100).map(|i| long(format!("[a{}]", i % 10))).collect::<Vec<_>>());
+        // the limits hold for all parts together, not for each of them. The patterns are long, the paths are not: macOS
+        // has no path with more than 1,023 bytes
+        std::fs::create_dir(root.join("part")).unwrap();
+        std::fs::write(root.join("part/big"), "y".repeat(200_000)).unwrap();
+        let long = |last: &str| format!("/part/{}{}", "*".repeat(2_000), last);
+        let patterns = vec![long("big"); 100];
+        assert!(portions(&patterns).len() > 3);
+        let found = files("text", &patterns);
         let size: usize = found.list.iter().map(|f| f.content.len()).sum();
         assert!(found.cut && (MAX_BYTES - 600_000..=MAX_BYTES).contains(&size), "{} files, {} bytes", found.list.len(), size);
-        let found = files("text", &(0..60).map(|i| long(format!("*[{}x]", i % 10))).collect::<Vec<_>>());
+        // the number of files the same way, with a stand-in for the script that finds 50 for each pattern
+        let asked = std::cell::RefCell::new(Vec::new());
+        let fifty_each = |args: &[String]| {
+            let (mark, most) = (&args[0], args[3].parse::<usize>().unwrap());
+            asked.borrow_mut().push(most);
+            let all: Vec<String> = args[5..].iter().flat_map(|p| vec![format!("\n{} file {}\t/x\nx", mark, p); 50]).collect();
+            all.iter().take(most).cloned().collect::<String>() + &if all.len() > most { String::new() } else { format!("\n{} end\n", mark) }
+        };
+        let found = read_files_with("", "text", &vec![long("x"); 60], &fifty_each);
         assert_eq!((found.list.len(), found.cut), (MAX_FOUND, true));
+        assert_eq!(asked.into_inner(), [MAX_FOUND, MAX_FOUND - 29 * 50]);
 
         // more paths than fit into one command
         let many: Vec<String> = (0..1_999).map(|i| format!("/{}/{}", "folder".repeat(20), i)).chain(["/etc/b.conf".to_string()]).collect();

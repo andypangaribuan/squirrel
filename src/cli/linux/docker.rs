@@ -131,6 +131,10 @@ pub fn installed() -> bool {
 fn endpoint() -> &'static str {
     static ONCE: OnceLock<String> = OnceLock::new();
     ONCE.get_or_init(|| {
+        if cfg!(test) {
+            // whoever runs the tests may have Docker Desktop, or a context for another server
+            return String::new();
+        }
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         if let Some(host) = var("DOCKER_HOST") {
             return host;

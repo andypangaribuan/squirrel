@@ -275,6 +275,10 @@ fn is_executable_file(path: &std::path::Path) -> bool {
 }
 
 fn custom_kube_timeout_secs() -> Option<u64> {
+    if cfg!(test) {
+        // whoever runs the tests may have set one
+        return None;
+    }
     let val = std::env::var("SQ_KUBE_TIMEOUT").or_else(|_| std::env::var("KYML_KUBE_TIMEOUT")).ok()?;
     let cleaned = val.trim().trim_end_matches('s').trim();
     let parsed = cleaned.parse::<u64>().ok()?;

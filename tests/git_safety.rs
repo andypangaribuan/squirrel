@@ -880,7 +880,7 @@ fn test_y_secret_is_only_green_when_everything_was_checked() {
     fs::remove_file(lab.repo.join("far")).unwrap();
 
     // Root can read everything
-    if fs::metadata("/proc/self").is_ok_and(|m| std::os::unix::fs::MetadataExt::uid(&m) != 0) {
+    if unsafe { libc::geteuid() } != 0 {
         let locked = lab.repo.join("locked");
         fs::create_dir(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
