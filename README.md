@@ -1,6 +1,6 @@
 # Squirrel (`sq`)
 
-`sq` (Squirrel) is a fast, single-binary Rust CLI toolkit (`v2.1.35`) for Kubernetes operations, YAML templating & local secret encryption, SSH/GCP tunnel management, Linux host / VPS review & configuration (ssh, firewall, updates, certificates, backups, …), formatted Docker output, `fzf` menu selection, and `.taskfile` execution.
+`sq` (Squirrel) is a fast, single-binary Rust CLI toolkit (`v2.1.36`) for Kubernetes operations, YAML templating & local secret encryption, SSH/GCP tunnel management, Linux host / VPS review & configuration (ssh, firewall, updates, certificates, backups, …), formatted Docker output, `fzf` menu selection, and `.taskfile` execution.
 
 ## Documentation
 

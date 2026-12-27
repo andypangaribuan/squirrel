@@ -21,7 +21,7 @@
 | `sq tunnel` | Interactive TUI and background auto-reconnecting daemon for SSH, GCloud IAP, and Cloud SQL Proxy tunnels: `start` waits until the tunnel works, `restart`, `stop`, and `boot` (start with the server) | `ssh`, `docker` (for GCloud IAP / Cloud SQL Proxy) |
 | `sq update` | Updates `sq` itself to the latest GitHub release, whose signature it checks: `--check` only compares versions, `--force` reinstalls even when the installed `sq` is the same or newer, `--no-checksum` goes on when GitHub gives no checksum, `--verify <folder>` checks the files of a release you downloaded yourself | `curl`, built-in (`sha2`, `ed25519-compact`, `serde_json`) |
 | `sq y-secret` | Recursively scans directories for unencrypted `.secret.yml`/`.secret.yaml` files and optionally encrypts them. Exit code `0` only if everything was checked and is encrypted | Built-in (`aes-gcm`, `pbkdf2`, `sha2`) |
-| `sq version` | Prints the current CLI version (`2.1.35`) — aliases: `--version`, `-v` | Built-in |
+| `sq version` | Prints the current CLI version (`2.1.36`) — aliases: `--version`, `-v` | Built-in |
 | `sq -i` | Opens an interactive `fzf` grouped command launcher (`--interactive`) with section headers, blank separators, and live search, up to 90% of the terminal height. Shares its menu engine (`src/cli/menu.rs`) with `sq choose` | `fzf` (≥ 0.52) |
 | `sq help` | Prints categorized top-level command usage — aliases: `--help`, `-h` | Built-in |
 
@@ -55,7 +55,7 @@ Optimized for small, fast-starting binaries:
 
 ### `src/main.rs`
 
-- Defines `const VERSION: &str = "2.1.35";`.
+- Defines `const VERSION: &str = "2.1.36";`.
 - Parses the arguments manually (no heavy CLI parser crate) and routes the first one to the matching `src/cli/*` module.
 - **A mistake is never success:** an unknown command ends with exit code 1 and names the closest one (`did you mean sq linux?`, `util::closest_word`), and so does an unknown action of a command. An argument that is not UTF-8 is refused, because it could only be handed on changed.
 - `sq … | head` ends quietly (exit code 141) when the pipe closes early.

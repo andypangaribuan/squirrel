@@ -12,7 +12,7 @@ mod color;
 mod temp;
 mod util;
 
-const VERSION: &str = "2.1.35";
+const VERSION: &str = "2.1.36";
 
 const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
     ("git", &[("git", "interactive git workflow (-z/-d/-s/-p/-r/-b/-l) & encrypted PAT manager")]),

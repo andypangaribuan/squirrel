@@ -5,3 +5,4 @@
 # `./.taskfile upload` creates the first key and adds its public half below. The private half stays on the machines
 # that publish releases and never goes into this repository. A new key gets its own line, next to the old one: see
 # "Signed Releases" in md/01-cli-overview-and-architecture.md before you change or delete a line.
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA6qsfDekmf7tYg+Iv22naQOXFPiu4i6DRaxXEN6orKO squirrel-release 2026-12-27
