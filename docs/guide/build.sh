@@ -19,7 +19,14 @@ trap 'rm -rf "$tmp"' EXIT
 
 pandoc md/[0-9][0-9]-*.md --from gfm --to html5 --no-highlight --toc --toc-depth=1 \
   --template docs/guide/template.html --metadata title="Squirrel (sq)" \
-  -V version="$version" -V edition="$edition" -V rust="$rust" --output "$tmp/guide.html"
+  -V version="$version" -V edition="$edition" -V rust="$rust" --output "$tmp/chapters.html"
+# all chapters are one document here: a link into another chapter is a link within it
+sed -E 's|href="(\./)?[0-9][0-9]-[a-z-]+\.md#|href="#|g' "$tmp/chapters.html" > "$tmp/guide.html"
+# any other relative link would lead into the temporary folder, whose name makes every PDF a different file
+if grep -oE 'href="[^#"][^"]*"' "$tmp/guide.html" | grep -vE '"(https?|mailto):' >&2; then
+  echo "❌ these links lead nowhere in the PDF" >&2
+  exit 1
+fi
 weasyprint --quiet --stylesheet docs/guide/style.css "$tmp/guide.html" "$tmp/guide.pdf"
 mv "$tmp/guide.pdf" docs/squirrel-guide.pdf
 echo "✅ docs/squirrel-guide.pdf (v$version)"

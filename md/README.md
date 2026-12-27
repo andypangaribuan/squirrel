@@ -32,7 +32,6 @@ squirrel/
 ├── tests/              # Integration tests: the `sq` binary, and `.taskfile`
 ├── src/                # Rust source code
 │   ├── main.rs         # CLI entry point, version constant (`2.1.36`), top-level command dispatch
-│   ├── release_key.pub # Public keys that sign releases, built into `sq` (one per line)
 │   ├── color.rs        # ANSI terminal color helpers & YAML syntax colorizer
 │   ├── temp.rs         # Temporary files and folders that are gone afterwards, also after Ctrl+C
 │   ├── util.rs         # Shell/kubectl execution (one cluster per run), timeouts, retries, docker exec wrapper, quoting, safe printing of foreign text, table parser/printer
@@ -48,12 +47,11 @@ squirrel/
 │       ├── ls.rs       # `sq ls` — colorized tree-formatted directory & size listing
 │       ├── port.rs     # `sq port` — listening ports (local / public / interface) with their process, container or service; `%` search
 │       ├── prereq.rs   # `sq prereq` — check (`--check`) & install (`--install` checklist) the third-party CLIs sq uses
-│       ├── release_key.rs # The release keys & the check of an `ssh-keygen -Y sign` signature (used by `sq update`)
 │       ├── ssh.rs        # `sq ssh` — fzf-powered SSH host selector grouped by ~/.ssh/config & config.d
 │       ├── ssh_tunnel.rs # `sq ssh-tunnel` — interactive foreground SSH port-forward tunnel with port conflict killer & auto-retry
 │       ├── taskfile.rs   # `sq taskfile` — `.taskfile` task parser & bash executor
 │       ├── tmux.rs       # `sq tmux` — tmux session, split & pane resize shortcuts
-│       ├── update.rs     # `sq update` — self-update from the latest GitHub release (signature & SHA-256 checked, atomic swap; helpers shared with `sq prereq`)
+│       ├── update.rs     # `sq update` — self-update from the latest GitHub release (SHA-256 checked, atomic swap; helpers shared with `sq prereq`)
 │       ├── y_secret.rs # `sq y-secret` — recursive unencrypted `.secret.yml` scanner & encryptor
 │       ├── kube/       # `sq kube` — pods viewer, YAML template renderer, apply/diff/delete, checks of cluster / namespace / app, questions, secret crypto
 │       ├── linux/      # `sq linux` — Linux host / VPS: 16 topics (one file or folder each), the overall review, accept, watch, history & undo, the auto-revert
@@ -92,7 +90,7 @@ All build and test commands use the global Devbox `rust-1.100` toolchain (`~/.de
 ## Documentation Index (`./md/`)
 
 1. **[01-cli-overview-and-architecture.md](./01-cli-overview-and-architecture.md)**
-   - Top-level commands, module layout, `util.rs` command execution & `kubectl` timeout/retry/container-exec architecture, `color.rs` ANSI helpers, the `sq update` self-update (GitHub release, signature and SHA-256 check, atomic swap), signed releases (how they work, the first one, the second machine, a new, lost or stolen key), `.taskfile` workflows incl. publishing a release, and build configuration.
+   - Top-level commands, module layout, `util.rs` command execution & `kubectl` timeout/retry/container-exec architecture, `color.rs` ANSI helpers, the `sq update` self-update (GitHub release, SHA-256 check, atomic swap), `.taskfile` workflows incl. publishing a release, and build configuration.
 2. **[02-kube-and-secrets.md](./02-kube-and-secrets.md)**
    - Complete specification of `sq kube pods`, `sq kube action` (`apply`, `yml`, `diff`, `delete`, `conf`, `secret`, `pods` subcommands), argument rules, cluster / namespace / app checks, confirmation, `KYML_*` environment & `.cm.yml`/`.secret.yml` substitution, template lookup hierarchy, block directives (`DELETE_LINE`, `DELETE_BLOCK`, `DEFAULT`), AES-256-GCM secret encryption, and `sq y-secret`.
 3. **[03-tunnel-manager.md](./03-tunnel-manager.md)**

@@ -42,8 +42,6 @@ rand = "0.8"
 base64 = "0.22"
 rpassword = "7.3"
 sha2 = "0.10"
-# checks the signature of a release (sq update): no dependencies of its own without the default features
-ed25519-compact = { version = "2.6.1", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ratatui = "0.29"

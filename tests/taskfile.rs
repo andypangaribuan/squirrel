@@ -1,7 +1,8 @@
 /*
  * Tests for `.taskfile`: what it deletes, what it refuses, and which binaries it would publish.
  * Every test works on a copy of the file in a temporary folder with a `$HOME` of its own. Nothing runs in this repository,
- * and nothing is sent anywhere: `upload` only runs with `--dry-run`, against a GitHub that exists in the test.
+ * and nothing is sent anywhere: `upload` pushes to a repository in that folder, and the GitHub it talks to is a function
+ * of the test.
  */
 
 use std::fs;
@@ -39,7 +40,6 @@ impl Lab {
         lab.write("repo/Cargo.lock", "");
         lab.write("repo/src/main.rs", &format!("{}\"{}\";\n", VERSION_LINE, sq_version()));
         lab.write("repo/src/old.rs", "");
-        lab.write("repo/src/release_key.pub", "# no key\n");
         lab.write("repo/AGENTS.md", &format!("- **`sq` (`squirrel`):** `{}`\n", sq_version()));
         lab.write("repo/.gitignore", ".releases/*\ntarget/*\n");
         fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/.taskfile"), lab.path("repo/.taskfile")).unwrap();
@@ -70,7 +70,7 @@ impl Lab {
                 cmd.env_remove(name);
             }
         }
-        for name in ["DEVBOX_SHELL_ENABLED", "SQ_RELEASE_KEY", "TASKFILE_ONLY_FUNCTIONS", "XDG_CONFIG_HOME"] {
+        for name in ["DEVBOX_SHELL_ENABLED", "TASKFILE_ONLY_FUNCTIONS", "XDG_CONFIG_HOME"] {
             cmd.env_remove(name);
         }
         for (name, value) in [("GIT_AUTHOR_NAME", "test"), ("GIT_COMMITTER_NAME", "test"), ("GIT_CONFIG_NOSYSTEM", "1")] {
@@ -103,6 +103,16 @@ impl Lab {
 
 fn text(out: &Output) -> String {
     format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+/// The name of the release binary for this machine. `None` when there is none, as for an Intel Mac: the test is skipped.
+fn native_asset(lab: &Lab) -> Option<String> {
+    let name = text(&lab.functions("__native_asset")).trim().to_string();
+    if name.is_empty() || cfg!(all(target_os = "macos", not(target_arch = "aarch64"))) {
+        eprintln!("skipped: there is no release binary for this machine");
+        return None;
+    }
+    Some(name)
 }
 
 /// What the sq of this test run prints as its version.
@@ -189,9 +199,7 @@ fn test_rmd_only_deletes_in_the_repository() {
 #[test]
 fn test_upload_only_takes_binaries_built_from_this_code() {
     let Some(lab) = Lab::new() else { return };
-    if !cfg!(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))) {
-        return eprintln!("skipped: there is no release binary for this machine");
-    }
+    let Some(native) = native_asset(&lab) else { return };
     // the sq of this test run stands in for what cargo or cross would build
     let build = |instead_of_a_build: &str| {
         lab.functions(&format!(
@@ -204,7 +212,7 @@ fn test_upload_only_takes_binaries_built_from_this_code() {
         let out = lab.functions(&format!("__stale_reason \"$(__native_asset)\" {} \"$(__source_id)\"", version));
         text(&out).trim().to_string()
     };
-    let binary = lab.path("repo/.releases").join(text(&lab.functions("__native_asset")).trim());
+    let binary = lab.path("repo/.releases").join(native);
     let version = sq_version();
 
     assert!(reason(&version).ends_with("is missing"));
@@ -246,7 +254,7 @@ fn test_upload_dry_run_checks_and_tests_first() {
     let Some(lab) = Lab::new() else { return };
     // devbox writes down what it is asked to run. The others only have to be there: nothing here may reach the network
     lab.write("bin/devbox", "#!/bin/sh\necho \"$*\" >> \"$LAB/log\"\ncase \"$*\" in *\"$FAIL\"*) exit 1 ;; esac\n");
-    for tool in ["curl", "jq", "plutil", "ssh-keygen"] {
+    for tool in ["curl", "jq", "plutil"] {
         lab.write(&format!("bin/{}", tool), "#!/bin/sh\necho \"$0 was called\" >&2\nexit 1\n");
     }
     lab.bash_ok("bin", "chmod +x *");
@@ -279,23 +287,112 @@ fn test_upload_dry_run_checks_and_tests_first() {
     // nothing was written, committed or created
     assert_eq!(lab.bash_ok("repo", "git status --porcelain --ignored && git rev-list --count --all"), "1");
     assert_eq!(lab.tree("home"), ".");
+}
 
-    // the last release has a key that is gone now: whoever installed it could not update any more
-    fs::remove_file(lab.path("bin/ssh-keygen")).unwrap();
-    if Command::new("ssh-keygen").args(["-l", "-f", "/dev/null"]).output().is_err() {
-        return eprintln!("skipped: ssh-keygen is not installed here");
+/// The binaries of a release: name, first bytes of the file. Real ones are only there for this machine.
+const BINARIES: [(&str, &[u8]); 3] = [
+    ("sq-darwin-arm64", b"\xcf\xfa\xed\xfe\x0c\0\0\x01"),
+    ("sq-linux-x86_64", b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x03\0\x3e\0"),
+    ("sq-linux-aarch64", b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x03\0\xb7\0"),
+];
+
+/// From the question to the published release, on any machine that can push: nothing but the repository, the binaries and
+/// the GitHub token is needed.
+#[test]
+fn test_upload_publishes_the_three_binaries() {
+    let Some(lab) = Lab::new() else { return };
+    let Some(native) = native_asset(&lab) else { return };
+    // the docs task gives a new PDF, the others have nothing to do
+    lab.write("bin/devbox", "#!/bin/sh\ncase \"$*\" in *docs/guide*) echo new > docs/squirrel-guide.pdf ;; esac\n");
+    for tool in ["curl", "jq", "plutil"] {
+        lab.write(&format!("bin/{}", tool), "#!/bin/sh\necho \"$0 was called\" >&2\nexit 1\n");
     }
-    lab.write("repo/src/release_key.pub", "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFxczBojc5OedjNSR5MzNSpuMOqg0RdilB9RRBZdtlXH lost\n");
-    lab.bash_ok(
-        "repo",
-        "git commit -q -a -m two && git tag v0.0.2 && git checkout -q v0.0.1 src/release_key.pub && git commit -q -a -m three",
-    );
-    lab.bash_ok("repo", "git push -q origin HEAD v0.0.2");
-    let warning = "every installed sq v0.0.2 only accepts a release signed with SHA256:+vyluWDW9Hh9CnOzXIBYylVEfv8XgmOE8E2MggIenXI";
-    let (out, _) = dry_run("v0.0.2", "nothing fails");
-    assert!(out.status.success() && text(&out).contains("create the key"), "{}", text(&out));
-    assert!(text(&out).contains(warning), "{}", text(&out));
-    let (out, _) = dry_run("v0.0.1", "nothing fails");
-    assert!(out.status.success() && !text(&out).contains("every installed sq"), "{}", text(&out));
+    lab.bash_ok("bin", "chmod +x *");
+    for file in ["README.md", "md/01.md", "docs/squirrel-guide.pdf"] {
+        lab.write(&format!("repo/{}", file), "old\n");
+    }
+    lab.bash_ok("repo", "git add -A && git commit -q -m docs && git push -q");
+
+    // GitHub: writes down what it is asked for, and gives the checksum of a file it got (`$SPOILT`: a wrong one)
+    let github = r#"
+        __gh_call() {
+          echo "$1 ${2##*/}" >> "$LAB/calls"
+          __GH_STATUS=200 DIGEST=""
+          case "$1 $2" in
+            GET*/git/ref/tags/*) __GH_STATUS=404 ;;
+            POST*) __GH_STATUS=201 ;;
+            DELETE*) __GH_STATUS=204 ;;
+          esac
+          if [[ "$2" == *name=* ]]; then
+            for file in "$@"; do :; done
+            DIGEST="sha256:$(__sha256_of "${file#@}")"
+            [[ "$2" == *"name=$SPOILT" ]] && DIGEST="sha256:0"
+          fi
+        }
+        __json() {
+          case "$1" in
+            tag_name) echo v0.0.1 ;;
+            id) echo 7 ;;
+            upload_url) echo "https://example.com/assets{?name,label}" ;;
+            digest) echo "$DIGEST" ;;
+            html_url) echo "https://example.com/v" ;;
+          esac
+        }"#;
+    let upload = |answer: &str, spoilt: &str| {
+        let _ = fs::remove_file(lab.path("calls"));
+        let script = format!("export GITHUB_TOKEN=none SPOILT='{}'; {}; printf '\\n{}\\n' | __upload", spoilt, github, answer);
+        let out = lab.functions(&script);
+        assert!(!text(&out).contains("was called"), "{}", text(&out));
+        (out, fs::read_to_string(lab.path("calls")).unwrap())
+    };
+    let commits = || lab.bash_ok("repo", "git log --format=%s origin/HEAD..HEAD; git status --porcelain; git log --format=%s -2 @{u}");
+    lab.bash_ok("repo", "git remote set-head origin -a");
+
+    // where it was built from is noted next to each file, as `release` and `release-linux` do it
+    let version = sq_version();
+    let put = |name: &str, head: &[u8]| {
+        let file = lab.path("repo/.releases").join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        if name == native {
+            fs::copy(env!("CARGO_BIN_EXE_sq"), &file).unwrap();
+        } else {
+            fs::write(&file, [head, version.as_bytes()].concat()).unwrap();
+        }
+        let note = r#"printf 'source %s\nsha256 %s\n' "$(__source_id)" "$(__sha256_of "$f")" > "$f.build""#;
+        assert!(lab.functions(&format!("f=.releases/{}; {}", name, note)).status.success());
+    };
+
+    // only a yes starts it: Enter alone changes nothing
+    let (out, calls) = upload("", "");
+    assert!(out.status.success() && text(&out).contains("cancelled: nothing changed"), "{}", text(&out));
+    assert!(calls.lines().all(|c| c.starts_with("GET ")), "{}", calls);
+    assert_eq!(commits(), "docs\none");
+
+    // not on a Mac, and nobody brought its binary: everything up to the push is done, nothing is released
+    let (mac, linux) = (BINARIES[0], &BINARIES[1..]);
+    linux.iter().for_each(|(name, head)| put(name, head));
+    let released = format!("release v{}\ndocs", version);
+    if cfg!(target_os = "linux") {
+        let (out, calls) = upload("y", "");
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        for part in ["pause: sq-darwin-arm64", "not an error", "git pull && ./.taskfile upload"] {
+            assert!(text(&out).contains(part), "{}", text(&out));
+        }
+        assert!(calls.lines().all(|c| c.starts_with("GET ")), "{}", calls);
+        assert_eq!(commits(), released);
+    }
+
+    // an upload that goes wrong leaves no release behind
+    put(mac.0, mac.1);
+    let start = format!("GET squirrel\nGET latest\nGET v{}\nPOST releases\nPOST assets?name=sq-darwin-arm64\n", version);
+    let (out, calls) = upload("y", "sq-linux-x86_64");
+    assert!(!out.status.success() && text(&out).contains("upload of sq-linux-x86_64 failed"), "{}", text(&out));
+    assert_eq!(calls, format!("{}POST assets?name=sq-linux-x86_64\nDELETE 7\n", start));
+
+    // all three are there: published, in the end and not before
+    let (out, calls) = upload("y", "");
+    assert!(out.status.success() && text(&out).contains(&format!("published v{}", version)), "{}", text(&out));
+    assert_eq!(calls, format!("{}POST assets?name=sq-linux-x86_64\nPOST assets?name=sq-linux-aarch64\nPATCH 7\n", start));
+    assert_eq!(commits(), released);
     assert_eq!(lab.tree("home"), ".");
 }

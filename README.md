@@ -30,8 +30,6 @@ sq update --check   # only show the installed and the latest version
 
 `sq update` downloads the binary for your OS / CPU from the latest GitHub release, checks its SHA-256, tries it out next to the installed `sq`, then puts it in its place in one step (using `sudo` when `/usr/local/bin` isn't writable). When anything is wrong, the installed `sq` stays as it is.
 
-The checksums of a release are signed with a key that is not on GitHub. `sq` has the public half built in and refuses a release without the right signature, so nobody can slip in another binary through the GitHub account alone. An `sq` built before there was a release key can't check that: it uses the checksum GitHub gives, and says so. How it works, and how to check a download by hand (e.g. the first install): [Signed Releases](./md/01-cli-overview-and-architecture.md#signed-releases).
-
 On a server that mounts `/tmp` with `noexec`, an older `sq` stops with `Permission denied`. Update it once with `TMPDIR=~ sq update`; later versions don't need that.
 
 ## Usage
@@ -57,7 +55,7 @@ sq --version
 | `sq taskfile` | Parses and executes `#: ` documented functions in `.taskfile` |
 | `sq tmux` | Ergonomic `tmux` shortcuts (`+`/`++` session, `.` detach, `-` kill, `--sb`/`--st`/`--sl`/`--sr` split, `--w`/`--h` resize) |
 | `sq tunnel` | Interactive TUI (`--min`) and background daemon for SSH, GCloud IAP, and Cloud SQL Proxy tunnels: `ls`, `start` (waits until the tunnel works, and says why if not), `stop`, `restart` (one, several or `--all`), `boot` (start with the server) |
-| `sq update` | Updates `sq` itself to the latest GitHub release (`--check` to only compare versions, `--force` to reinstall, `--verify <folder>` to check a release you downloaded yourself) |
+| `sq update` | Updates `sq` itself to the latest GitHub release (`--check` to only compare versions, `--force` to reinstall) |
 | `sq y-secret` | Recursively scans for unencrypted `.secret.yml` files (`-x` to encrypt with AES-256-GCM; the password needs 8 or more characters). Exit code `0` only if everything was checked and is encrypted |
 
 ### Looking after a server: `sq linux`
@@ -115,7 +113,7 @@ This project uses Rust `1.100.0` via global Devbox (`~/.devbox/global/rust-1.100
 ./.taskfile release     # Build the macOS release binary, on a Mac (.releases/sq-darwin-arm64)
 ./.taskfile release-linux [x86_64|aarch64]  # Static musl binaries via cross (.releases/sq-linux-<arch>, both by default)
 ./.taskfile cp-release  # Install this machine's release binary (macOS or Linux) to /usr/local/bin/sq
-./.taskfile upload [--dry-run]  # Publish a GitHub release (tests, version prompt, docs & PDF, build, sign, commit, push, upload)
+./.taskfile upload [--dry-run]  # Publish a GitHub release (tests, version prompt, docs & PDF, build, commit, push, upload)
 ./.taskfile help        # List all tasks
 ```
 
@@ -130,20 +128,18 @@ We use [SemVer](http://semver.org/) for versioning. For the versions available, 
 1. Runs `check` (with clippy and fmt) and the tests, and stops when something fails. `--dry-run` does this too.
 2. Shows the latest release on GitHub, `VERSION` in `src/main.rs`, and a recommended version (`VERSION` when it is newer than the latest release, otherwise the next patch), then asks `version [2.1.24]:`.
 3. Shows the plan and asks `publish v2.1.24? [y/N]`. `--dry-run` stops here.
-   - The first time, it creates the key that signs releases and builds its public half into `sq`: see [Signed Releases](./md/01-cli-overview-and-architecture.md#signed-releases).
    - When the version differs from `VERSION`, it is set in `src/main.rs`.
    - The docs follow: the version is updated in `AGENTS.md`, `README.md` and `md/`, and `docs/squirrel-guide.pdf` is rebuilt.
    - The 3 binaries (`sq-darwin-arm64`, `sq-linux-x86_64`, `sq-linux-aarch64`) are rebuilt, unless `.releases` already has them, built from exactly this code (`.releases/<binary>.build` says from which). A binary with another version than `VERSION`, for another system, or changed after its build is never used.
-   - The checksums of the binaries are signed (`SHA256SUMS`, `SHA256SUMS.sig`; `ssh-keygen` asks for the passphrase), and the new `sq` checks the signature the way `sq update` will.
-   - Whatever changed (`VERSION`, docs, PDF, public key) is committed together as `release v2.1.24`, and the branch is pushed if needed. If the docs, a build or the signature fail, nothing is committed, and the command to undo the changes is shown.
-4. Creates the release as a **draft**, uploads the binaries and the signed checksums, checks each SHA-256 against what GitHub stored, then publishes it as the latest release. If an upload fails, the draft is deleted, so `sq update` never sees a release with a missing file.
+   - Whatever changed (`VERSION`, docs, PDF) is committed together as `release v2.1.24`, and the branch is pushed if needed. If the docs or a build fail, nothing is committed, and the command to undo the changes is shown.
+4. Creates the release as a **draft**, uploads the binaries, checks each SHA-256 against what GitHub stored, then publishes it as the latest release. If an upload fails, the draft is deleted, so `sq update` never sees a release with a missing file.
 
-The macOS binary can only be built on a Mac. On Linux, `upload` goes as far as the push, then stops (exit code 1) and shows the two ways to go on:
+Any machine that can push to the repository can publish. Only the macOS binary has to be built on a Mac: on Linux, `upload` goes as far as the push, then pauses (exit code 1: nothing is released yet) and shows the two ways to go on:
 
-- on the Mac: `git pull && ./.taskfile upload` (it needs the signing key too);
+- on the Mac: `git pull && ./.taskfile upload`;
 - or build it there (`git pull && ./.taskfile release`), copy `.releases/sq-darwin-arm64` and `.releases/sq-darwin-arm64.build` to the Linux machine, and run `./.taskfile upload` there again.
 
-It refuses before changing anything when there are uncommitted or untracked files, the branch is behind its upstream, this machine doesn't have the key that `sq` expects, the version isn't newer than the latest release, or the tag already exists. The GitHub token is `$GITHUB_TOKEN` or the one `git push` uses (`git credential fill`, e.g. the macOS keychain or `sq git`), and it is passed to curl on stdin, never on the command line. Besides Devbox it needs `git`, `curl`, `ssh-keygen` (OpenSSH 8.1 or later), and on Linux `jq`.
+It refuses before changing anything when there are uncommitted or untracked files, the branch is behind its upstream, the version isn't newer than the latest release, or the tag already exists. The GitHub token is `$GITHUB_TOKEN` or the one `git push` uses (`git credential fill`, e.g. the macOS keychain or `sq git`), and it is passed to curl on stdin, never on the command line. Besides Devbox it needs `git`, `curl`, and on Linux `jq`.
 
 ## Contributions
 

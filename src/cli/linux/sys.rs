@@ -1608,10 +1608,9 @@ pub fn parse_btime(text: &str) -> Option<i64> {
 
 /// `2026-12-24 21:55` in this server's time zone.
 pub fn local_time(epoch: i64) -> String {
-    let time = epoch as libc::time_t;
     let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
     // SAFETY: both pointers are valid for the call; localtime_r fills the buffer or returns null.
-    if unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) }.is_null() {
+    if unsafe { libc::localtime_r(&epoch, tm.as_mut_ptr()) }.is_null() {
         return "?".to_string();
     }
     // SAFETY: filled just now.

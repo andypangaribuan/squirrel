@@ -21,8 +21,8 @@ function __repo_root {
 
 REPO_ROOT=$(__repo_root)
 
-# the state of `cross` that builds the Linux binaries. They get signed, so it is a fixed one and not the newest of the day.
-# A newer one: the first commit on https://github.com/cross-rs/cross/commits/main
+# the state of `cross` that builds the Linux binaries: a fixed one and not the newest of the day, so every machine builds
+# them with the same. A newer one: the first commit on https://github.com/cross-rs/cross/commits/main
 CROSS_REV="17db83221de3a263e30ffadd82f8f87ba80fd25b" # 2026-12-15
 
 
@@ -43,7 +43,7 @@ function main {
     "debug          build the debug version of sq cli"
     "cp-release     copy the sq release version into local machine"
     "cp-debug       copy sq debug version into local machine"
-    "upload         publish a GitHub release: test, version, docs, build, sign, commit, push, upload   [opt]: --dry-run"
+    "upload         publish a GitHub release: test, version, docs, build, commit, push, upload   [opt]: --dry-run"
     "# environment"
     "shell          open devbox shell        [opt]: --fresh (reset the global .cargo and .rustup first)"
   )
@@ -316,149 +316,13 @@ function __stale_reason {
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# signed releases: SHA256SUMS holds the checksums of the binaries, SHA256SUMS.sig the signature over it. sq has the public
-# keys built in (src/release_key.pub), so `sq update` knows a release of ours from one somebody else put on GitHub.
-# ---------------------------------------------------------------------------------------------------------------------
-
-RELEASE_KEYS="src/release_key.pub"
-DEFAULT_SIGNING_KEY="$HOME/.config/squirrel/release-signing-key"
-
-# the private keys that sign a release, one path per line. SQ_RELEASE_KEY can name more than one (new:old): while a key is
-# being replaced, a release is signed with both
-function __signing_keys {
-  tr ':' '\n' <<< "${SQ_RELEASE_KEY:-$DEFAULT_SIGNING_KEY}" | grep .
-}
-
-# "ssh-ed25519 AAAA…" for every line of the public key file on stdin
-function __public_keys {
-  awk 'NF && $1 !~ /^#/ { print $1, $2 }'
-}
-
-# the same for a private key (ssh-keygen asks for its passphrase when there is no .pub file next to it)
-function __public_half {
-  if [[ -f "$1.pub" ]]; then __public_keys < "$1.pub"; else ssh-keygen -y -f "$1" | __public_keys; fi
-}
-
-# the fingerprints of the public keys on stdin, on one line
-function __fingerprints {
-  local key all=""
-  while IFS= read -r key; do
-    all="$all, $(ssh-keygen -l -f - <<< "$key" | awk '{ print $2 }')"
-  done
-  echo "${all:2}"
-}
-
-# can this machine sign a release? → __SIGN: "ready"; or, while there is no key in the code: "add" the one of this machine
-# to it, or "create" one first. Anything else is explained, with exit code 1
-function __signing_state {
-  local in_code key half known=""
-  in_code=$(__public_keys < "$RELEASE_KEYS")
-  __SIGN="ready"
-  while IFS= read -r key <&3; do
-    if [[ "$(cd -P -- "$(dirname "$key")" 2>/dev/null && pwd)/" == "$REPO_ROOT/"* ]]; then
-      echo "❌ the signing key $key is inside the repository: move it out, or it ends up on GitHub"
-      return 1
-    fi
-    if [[ ! -f "$key" ]]; then
-      if [[ -z "$in_code" && $(__signing_keys | wc -l) -eq 1 ]]; then __SIGN="create"; return 0; fi
-      echo "❌ $key not found: this machine can't sign a release"
-      [[ -n "$in_code" ]] && echo "   sq accepts releases signed with $(__fingerprints <<< "$in_code")"
-      echo "   copy the key, and the .pub file next to it, from the machine that has it. No machine has it: see"
-      echo "   \"Signed Releases\" in md/01-cli-overview-and-architecture.md"
-      return 1
-    fi
-    half=$(__public_half "$key")
-    if [[ "$half" != "ssh-ed25519 "* ]]; then
-      echo "❌ $key is not an ed25519 key: sq can't check a signature of another kind"
-      return 1
-    fi
-    grep -qxF "$half" <<< "$in_code" && known=1
-  done 3< <(__signing_keys)
-
-  if [[ -z "$in_code" ]]; then
-    __SIGN="add"
-  elif [[ -z "$known" ]]; then
-    echo "❌ sq only accepts releases signed with $(__fingerprints <<< "$in_code")"
-    echo "   (see $RELEASE_KEYS), and this machine has another key. To change the key: see \"Signed Releases\" in"
-    echo "   md/01-cli-overview-and-architecture.md"
-    return 1
-  fi
-}
-
-# An installed sq knows the keys that were in the code of its release. → the keys that release $1 (a tag) asks for when
-# none of them signs now: everybody who has it could not update any more. Empty: they can
-function __keys_left_behind {
-  local wanted key
-  wanted=$(git show "$1:$RELEASE_KEYS" 2>/dev/null | __public_keys)
-  [[ -z "$wanted" ]] && return 0
-  while IFS= read -r key <&3; do
-    [[ -f "$key" ]] && grep -qxF "$(__public_half "$key")" <<< "$wanted" && return 0
-  done 3< <(__signing_keys)
-  __fingerprints <<< "$wanted"
-}
-
-# the first key: made here when there is none, and its public half added to the code. Before the build, because sq holds it
-function __prepare_signing_key {
-  local key half
-  key=$(__signing_keys | head -1)
-  if [[ ! -f "$key" ]]; then
-    echo
-    echo "🔑 creating the key that signs releases: $key"
-    echo "   Whoever has this file and its passphrase can make a release that every sq installs. So it stays on the"
-    echo "   machines you publish from, never goes to GitHub, and gets a passphrase you don't use elsewhere."
-    echo
-    (umask 077 && mkdir -p "$(dirname "$key")") && ssh-keygen -t ed25519 -C squirrel-release -f "$key" || return 1
-    echo
-    echo "⚠️  save a copy of $key and its passphrase now, for example in your password manager:"
-    echo "   without them, every installed sq has to be replaced by hand one day"
-    echo
-  fi
-  half=$(__public_half "$key")
-  [[ "$half" == "ssh-ed25519 "* ]] || return 1
-  if [[ -n "$(tail -c 1 "$RELEASE_KEYS")" ]]; then echo >> "$RELEASE_KEYS"; fi # the last line has no line break
-  echo "$half squirrel-release $(date +%Y-%m-%d)" >> "$RELEASE_KEYS" || return 1
-  echo "✅ sq accepts releases signed with $(__fingerprints <<< "$half") ($RELEASE_KEYS)"
-}
-
-# write the checksums of the binaries in .releases, and sign them with every key
-function __sign_checksums {
-  local version="$1" key all tries
-  # the first line ties the checksums to this version: an old release can't be published again as a new one
-  (cd .releases && { echo "# sq $version" && __sha256 "${UPLOAD_ASSETS[@]}"; } > SHA256SUMS) || return 1
-  all=$(mktemp) || return 1
-  while IFS= read -r key <&3; do
-    if ssh-keygen -y -P "" -f "$key" >/dev/null 2>&1; then
-      echo "⚠️  $key has no passphrase: whoever can read it can sign releases (ssh-keygen -p -f $key)"
-    fi
-    rm -f .releases/SHA256SUMS.sig # ssh-keygen asks before it replaces a file
-    tries=1
-    until ssh-keygen -Y sign -n squirrel-release -f "$key" .releases/SHA256SUMS; do
-      # a typo in the passphrase must not cost the builds: with somebody at the terminal, three tries
-      if [[ ! -t 0 ]] || (( tries == 3 )); then
-        rm -f "$all" .releases/SHA256SUMS.sig
-        return 1
-      fi
-      tries=$((tries + 1))
-    done
-    cat .releases/SHA256SUMS.sig >> "$all" || return 1
-  done 3< <(__signing_keys)
-  cat "$all" > .releases/SHA256SUMS.sig && rm -f "$all"
-}
-
-# the same, and then the new sq checks it the way `sq update` does on every machine
-function __sign_release {
-  __sign_checksums "$1" && ".releases/$(__native_asset)" update --verify .releases
-}
-
-
-# ---------------------------------------------------------------------------------------------------------------------
 # task upload: publish .releases/* as a GitHub release, from the Mac or from Linux
 # ---------------------------------------------------------------------------------------------------------------------
 
 UPLOAD_REPO="andypangaribuan/squirrel"
 UPLOAD_ASSETS=(sq-darwin-arm64 sq-linux-x86_64 sq-linux-aarch64)
 # everything a release changes and commits
-UPLOAD_CHANGES=(src/main.rs "$RELEASE_KEYS" AGENTS.md README.md md docs/squirrel-guide.pdf)
+UPLOAD_CHANGES=(src/main.rs AGENTS.md README.md md docs/squirrel-guide.pdf)
 
 # curl with the GitHub token. The token goes in on stdin (-K -), so it never appears in the process list.
 function __gh {
@@ -537,7 +401,7 @@ function __upload {
 
   local tool json=jq
   __is_mac && json=plutil
-  for tool in git curl devbox ssh-keygen "$json"; do
+  for tool in git curl devbox "$json"; do
     command -v "$tool" >/dev/null 2>&1 || { echo "❌ $tool not found"; return 1; }
   done
 
@@ -576,15 +440,14 @@ function __upload {
     return 1
   fi
 
-  # 3. the latest release, and the key: can this machine sign what it is going to publish?
-  local latest="" __SIGN=""
+  # 3. the latest release
+  local latest=""
   __gh_call GET "$api/releases/latest"
   case "$__GH_STATUS" in
     200) latest=$(__json tag_name); latest="${latest#v}" ;;
     404) latest="" ;;
     *) echo "❌ cannot read the latest release (HTTP $__GH_STATUS): $(__json message)"; return 1 ;;
   esac
-  __signing_state || return 1
 
   # 4. the code: no release without the checks and the tests, not even a planned one
   echo "running check, clippy, fmt and the tests"
@@ -626,10 +489,9 @@ function __upload {
   fi
 
   # 6. the plan, confirmed once
-  local docs_version source asset why all_new="" reason="" build=() elsewhere="" steps=() left_behind=""
+  local docs_version source asset why all_new="" reason="" build=() elsewhere="" steps=()
   docs_version=$(__docs_version)
   [[ "$version" != "$current" ]] && all_new="VERSION changes"
-  [[ "$__SIGN" != "ready" ]] && all_new="the release key is built into sq"
   source=$(__source_id) || { echo "❌ the source code can't be read"; return 1; }
   for asset in "${UPLOAD_ASSETS[@]}"; do
     why="${all_new:-$(__stale_reason "$asset" "$version" "$source")}"
@@ -641,17 +503,6 @@ function __upload {
       reason="$why"
     fi
   done
-  if [[ -n "$latest" ]]; then
-    git fetch -q origin "refs/tags/v$latest:refs/tags/v$latest" 2>/dev/null
-    if ! git rev-parse -q --verify "v$latest^{commit}" >/dev/null; then
-      echo "❌ tag v$latest was not found: sq can't tell which release key its users have (git fetch --tags)"
-      return 1
-    fi
-    left_behind=$(__keys_left_behind "v$latest")
-  fi
-
-  [[ "$__SIGN" == "create" ]] && steps+=("create the key that signs releases: $(__signing_keys)")
-  [[ "$__SIGN" != "ready" ]] && steps+=("add its public half to $RELEASE_KEYS")
   [[ "$version" != "$current" ]] && steps+=("set VERSION in src/main.rs: $current → $version")
   if [[ "$docs_version" != "$version" ]]; then
     steps+=("set the version in AGENTS.md, README.md and md/ ($docs_version → $version), rebuild docs/squirrel-guide.pdf")
@@ -663,13 +514,11 @@ function __upload {
   elif [[ -z "$elsewhere" ]]; then
     steps+=("use the binaries already in .releases (built for $version from this code)")
   fi
+  steps+=("commit \"release v$version\" if anything changed, push $branch to ${upstream%%/*}")
   if [[ -n "$elsewhere" ]]; then
-    steps+=("commit \"release v$version\", push $branch to ${upstream%%/*}")
-    steps+=("stop there: $elsewhere has to be built on the Mac from that commit. The next steps are shown then")
+    steps+=("pause: $elsewhere can only be built on a Mac. How to go on is shown then")
   else
-    steps+=("sign the checksums of the binaries, and check the signature with the new sq")
-    steps+=("commit \"release v$version\" if anything changed, push $branch to ${upstream%%/*}")
-    steps+=("create the GitHub release v$version as a draft, upload the ${#UPLOAD_ASSETS[@]} binaries and the signed checksums, publish it")
+    steps+=("create the GitHub release v$version as a draft, upload the ${#UPLOAD_ASSETS[@]} binaries, check their sha256, publish it")
   fi
   echo
   echo "plan for v$version:"
@@ -678,29 +527,17 @@ function __upload {
     echo "  $((i + 1)). ${steps[i]}"
   done
   echo
-  local question="publish v$version? [y/N] "
-  if [[ -n "$left_behind" ]]; then
-    echo "⚠️  every installed sq v$latest only accepts a release signed with $left_behind,"
-    echo "   and that key does not sign this one: all of them will refuse it and have to be replaced by hand."
-    echo "   While you still have that key, sign with both: SQ_RELEASE_KEY=<new>:<old> ./.taskfile upload"
-    echo
-    question="publish v$version, although no installed sq can update to it? [y/N] "
-  fi
   if [[ -n "$dry_run" ]]; then
     echo "dry run: nothing changed"
     return 0
   fi
-  local answer
+  local answer question="publish v$version? [y/N] "
+  [[ -n "$elsewhere" ]] && question="prepare v$version, up to the pause? [y/N] "
   read -r -p "$question" answer
   [[ "$answer" =~ ^[Yy]([Ee][Ss])?$ ]] || { echo "cancelled: nothing changed"; return 0; }
 
-  # 7. key, version, docs & build (a failure leaves the changes uncommitted; nothing else was uncommitted, see step 1)
+  # 7. version, docs & build (a failure leaves the changes uncommitted; nothing else was uncommitted, see step 1)
   local undo="   to undo the changes: git checkout -- ${UPLOAD_CHANGES[*]}"
-  if [[ "$__SIGN" != "ready" ]] && ! __prepare_signing_key; then
-    echo "❌ there is no key to sign the release with: nothing was committed, pushed or released"
-    echo "$undo"
-    return 1
-  fi
   if [[ "$version" != "$current" ]]; then
     __edit "s/^const VERSION: &str = \"[^\"]+\";/const VERSION: \\&str = \"$version\";/" src/main.rs
     if [[ "$(__code_version)" != "$version" ]]; then
@@ -719,8 +556,8 @@ function __upload {
     echo "$undo"
     return 1
   fi
-  if [[ -z "$elsewhere" ]] && ! { __check_assets "$version" && __sign_release "$version"; }; then
-    echo "❌ the release can't be signed: nothing was committed, pushed or released"
+  if [[ -z "$elsewhere" ]] && ! __check_assets "$version"; then
+    echo "❌ the binaries don't fit: nothing was committed, pushed or released"
     echo "$undo"
     return 1
   fi
@@ -744,10 +581,10 @@ function __upload {
   fi
   if [[ -n "$elsewhere" ]]; then
     echo
-    echo "⏸  v$version is pushed but not released: $elsewhere can only be built on a Mac. Either finish there"
-    echo "   (that Mac needs the signing key too: $(__signing_keys | head -1) and its .pub file):"
+    echo "⏸  not an error, only half way: v$version is pushed, but not released yet. $elsewhere is missing, and it can"
+    echo "   only be built on a Mac. Finish on the Mac, which builds what it needs and publishes:"
     echo "     git pull && ./.taskfile upload"
-    echo "   or build it there and finish here:"
+    echo "   or only build the missing one there, and publish from here:"
     echo "     1. on the Mac:  git pull && ./.taskfile release"
     echo "     2. copy .releases/$elsewhere and .releases/$elsewhere.build from there to $PWD/.releases/"
     echo "     3. here:        ./.taskfile upload"
@@ -775,7 +612,7 @@ function __build_assets {
   esac
 }
 
-# the last look before something is signed or uploaded: every binary is there and was built from this code
+# the last look before something is committed or uploaded: every binary is there and was built from this code
 function __check_assets {
   local version="$1" asset source why
   source=$(__source_id) || return 1
@@ -799,7 +636,7 @@ function __publish {
   release_id=$(__json id)
   upload_url=$(__json upload_url)
   upload_url="${upload_url%%\{*}"
-  for asset in "${UPLOAD_ASSETS[@]}" SHA256SUMS SHA256SUMS.sig; do
+  for asset in "${UPLOAD_ASSETS[@]}"; do
     file=".releases/$asset"
     want="sha256:$(__sha256_of "$file")"
     __gh_call POST "${upload_url}?name=${asset}" -H 'Content-Type: application/octet-stream' --data-binary "@$file"
